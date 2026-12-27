@@ -2224,19 +2224,19 @@ adding dependencies.
 
 ## Appendix B --- First vertical slice checklist
 
--   [ ] Create workspace and CI.
--   [ ] Implement `OsInfo`, `Evidence`, `Finding`, and `ScanSummary`.
--   [ ] Parse `/etc/os-release` and kernel release without shelling out.
--   [ ] Collect total memory and CPU model from bounded procfs/sysfs
+-   [x] Create workspace and CI.
+-   [x] Implement `OsInfo`, `Evidence`, `Finding`, and `ScanSummary`.
+-   [x] Parse `/etc/os-release` and kernel release without shelling out.
+-   [x] Collect total memory and CPU model from bounded procfs/sysfs
     reads.
--   [ ] Persist scan, evidence, and finding in SQLite.
--   [ ] Add rule `system.os.unsupported_distribution` with explicit
+-   [x] Persist scan, evidence, and finding in SQLite.
+-   [x] Add rule `system.os.unsupported_distribution` with explicit
     supported-platform policy.
--   [ ] Add rule `system.memory.low_available` using a documented
+-   [x] Add rule `system.memory.low_available` using a documented
     threshold and confidence.
 -   [ ] Render findings in QML with severity, confidence, evidence, and
     timestamp.
--   [ ] Add tests for missing files, malformed content, stale evidence,
+-   [x] Add tests for missing files, malformed content, stale evidence,
     and database failure.
 -   [ ] Confirm the application starts and scans without root
     privileges.

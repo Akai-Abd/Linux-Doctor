@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Added `migrations/0001_initial.sql` implementing all 15 canonical `ADR-010` SQLite tables (`INTEGER` Unix-ms timestamps, foreign keys enabled, hash-chained `audit_events`, and `repair_approvals` without any token column).
+- Added `crates/ld-rules` with the `DiagnosticRule` trait, `RuleContext`, freshness/deduplication helpers, and the first two Appendix B deterministic rules: `system.os.unsupported_distribution` (`24h` freshness) and `system.memory.low_available` (`5s` freshness, `<20%` medium / `<10%` high, missing/stale → `Unknown`, hardware disclaimer), plus golden tests.
+- Added `crates/ld-storage` with `ScanRepository`, `SqliteStorage` (bundled SQLite via `rusqlite`, `0700`/`0600` permissions, WAL mode, `busy_timeout = 5000`, transactional SHA-256 checksum-verified migrations refusing mismatch), and integration tests.
 - Added `crates/ld-platform` with read-only, non-shelling-out host discovery (`PlatformProvider`, `LinuxPlatformProvider`, `PlatformCapabilities`), freedesktop `os-release` parser (with `/usr/lib/os-release` fallback), bounded UTF-8 file reader (`DEFAULT_MAX_FILE_BYTES = 256 KiB`), init-system & package-manager marker detection, and 7 fixture tests.
 - Added `crates/ld-collectors` with the `Collector` trait, `CollectorContext`, `CpuMemoryCollector` (`system.cpu_memory`), `parse_cpuinfo` (`x86_64` & `aarch64`), `parse_meminfo` (checked KiB-to-bytes conversion without fabricating missing fields), timeout enforcement, and 6 fixture tests.
 - Added canonical ADR suite in `docs/adr/` (`ADR-001` through `ADR-012` + `docs/adr/README.md` crosswalk) resolving cross-spec conflicts across workspace layout, domain enums/IDs/timestamps, SQLite schema, D-Bus/REST contracts, YAML playbooks, Qt 6/QML selection, WAL mode, and ADR numbering.
