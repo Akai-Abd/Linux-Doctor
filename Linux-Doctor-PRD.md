@@ -1,0 +1,844 @@
+# Linux Doctor
+
+## Product Requirements Document (PRD)
+
+**Version:** 1.0\
+**Status:** Draft for engineering planning\
+**Product type:** Cross-distribution Linux desktop diagnostics,
+troubleshooting, repair, and recovery platform
+
+------------------------------------------------------------------------
+
+## 1. Executive Summary
+
+Linux Doctor is a modular desktop application intended to help Linux
+users detect, understand, troubleshoot, repair, and prevent
+operating-system, hardware, driver, package, network, storage, audio,
+graphics, boot, and application problems.
+
+The product combines: - Local system inventory and diagnostics. -
+Distribution-aware troubleshooting. - A controlled, auditable repair
+engine. - Backup, rollback, and recovery workflows. - A searchable,
+versioned knowledge base. - Optional AI-assisted explanations and
+solution discovery. - An accessible GUI for beginners and advanced
+users.
+
+**Product promise:** maximize the number of issues that can be safely
+diagnosed and resolved, while clearly identifying problems that require
+manual intervention, vendor support, or physical hardware replacement.
+
+A universal 100% repair guarantee is not technically achievable. Linux
+Doctor must never claim a repair succeeded without verification, and
+must never disguise uncertainty as certainty.
+
+## 2. Product Vision and Goals
+
+### 2.1 Vision
+
+Become a trusted Linux system health and recovery platform that makes
+complex troubleshooting safer and more understandable.
+
+### 2.2 Primary goals
+
+1.  Detect supported hardware and software conditions accurately.
+2.  Identify likely root causes using evidence from the local system.
+3.  Recommend distribution- and version-compatible remedies.
+4.  Execute approved repairs through narrowly scoped privileged
+    operations.
+5.  Verify outcomes and provide rollback or recovery guidance.
+6.  Work offline for core diagnostics and locally available repairs.
+7.  Improve coverage through reviewed, versioned community knowledge.
+8.  Support additional distributions and modules without redesigning the
+    core.
+
+### 2.3 Non-goals
+
+-   Guaranteeing repair of every possible Linux problem.
+-   Replacing hardware service or vendor firmware tools.
+-   Acting as an unrestricted root shell.
+-   Automatically applying arbitrary internet or AI-generated scripts.
+-   Replacing distribution package managers.
+-   Silently changing boot, storage, security, or network
+    configurations.
+
+## 3. Target Users
+
+  -----------------------------------------------------------------------
+  User group                          Needs
+  ----------------------------------- -----------------------------------
+  Beginner desktop users              Clear explanations and guided
+                                      repair
+
+  Advanced Linux users                Detailed evidence, logs, controls,
+                                      and manual options
+
+  Developers                          Toolchain, container, package, and
+                                      environment diagnostics
+
+  System administrators               Repeatable reports, audit trails,
+                                      and fleet-oriented capabilities
+
+  Linux community maintainers         Structured, reviewable repair
+                                      knowledge
+  -----------------------------------------------------------------------
+
+## 4. Supported Platforms and Compatibility
+
+### 4.1 Initial distribution targets
+
+-   Ubuntu and derivatives
+-   Debian
+-   Fedora
+-   Linux Mint
+-   Arch Linux and derivatives
+-   openSUSE
+-   Pop!\_OS
+-   Rocky Linux and AlmaLinux
+
+Later targets may include NixOS, Gentoo, Alpine, Kali, Raspberry Pi OS,
+and other distributions.
+
+### 4.2 Compatibility discovery
+
+At startup, collect and normalize: - `/etc/os-release` identity and
+version - Kernel release and architecture - Init system and service
+manager - Package manager and package database - Desktop environment and
+display server - CPU and GPU identity - Driver and firmware state where
+discoverable - Filesystem and mount information - Bootloader and Secure
+Boot state where accessible
+
+Each module must declare its supported distributions, versions,
+architectures, kernel ranges, dependencies, and capability limitations.
+Unsupported combinations must produce an explicit "not supported" result
+rather than attempting a potentially unsafe operation.
+
+## 5. Product Scope and Functional Requirements
+
+Priority definitions: - **P0:** required for a safe initial production
+release. - **P1:** important follow-on capability. - **P2:** advanced or
+later capability.
+
+### 5.1 Dashboard and system overview --- P0
+
+-   Display detected distribution, kernel, architecture, uptime, and
+    desktop environment.
+-   Show CPU, memory, storage, GPU, and network status when available.
+-   Summarize critical issues, warnings, and informational findings.
+-   Show recent scans, repairs, and pending actions.
+-   Provide links to relevant diagnostic modules.
+-   Show data freshness and unavailable sensors clearly.
+-   Never calculate a misleading single "health score" without exposing
+    its inputs and methodology.
+
+### 5.2 One-click diagnostic scan --- P0
+
+-   Run a read-only baseline scan.
+-   Allow users to select scan categories.
+-   Display progress, elapsed time, and cancellable tasks.
+-   Avoid excessive disk, CPU, or network load.
+-   Save scan results locally.
+-   Allow export of a redacted diagnostic report.
+-   Clearly separate confirmed findings from suspicions and unavailable
+    checks.
+
+### 5.3 Hardware Doctor --- P0/P1
+
+Inventory and diagnostics for: - CPU, cores, threads, frequency, and
+load - RAM capacity, use, pressure, and available error evidence - GPU
+vendor, model, driver, rendering APIs, and utilization where available -
+Motherboard and chipset where exposed - SATA, NVMe, SSD, and HDD
+devices - SMART and NVMe health data where supported - Battery,
+charging, and cycle information where exposed - Temperature and fan
+sensors where available - USB and PCI devices - Wi-Fi, Ethernet,
+Bluetooth, and audio devices - Camera, keyboard, mouse, printer, and
+display devices
+
+Requirements: - Identify missing drivers and firmware only when evidence
+supports the finding. - Distinguish device absence, permission
+limitations, driver failure, and hardware failure. - Do not infer
+physical hardware health from utilization or inventory data alone. -
+Provide links to the relevant subsystem diagnostics.
+
+### 5.4 CPU and memory diagnostics --- P0
+
+-   Identify sustained high CPU use and responsible processes.
+-   Report load average, frequency, and throttling evidence where
+    available.
+-   Inspect CPU governor and power-management configuration.
+-   Report memory use, pressure, swap, ZRAM, and OOM events.
+-   Identify likely memory pressure and suspicious process growth.
+-   Offer optional, clearly labeled memory tests.
+-   Never represent a software-level memory snapshot as proof that
+    physical RAM is healthy.
+
+### 5.5 GPU and graphics diagnostics --- P1
+
+Support common NVIDIA, AMD, and Intel configurations. - Identify GPU and
+active driver. - Inspect kernel module and firmware status. - Check
+OpenGL and Vulkan availability where tools exist. - Diagnose rendering
+and hardware-acceleration failures. - Detect likely driver/kernel
+compatibility problems. - Inspect hybrid graphics configuration. -
+Provide distribution-specific, reversible repair plans. - Do not switch
+drivers or graphics stacks without informed approval and recovery
+guidance.
+
+### 5.6 Display diagnostics --- P1
+
+-   Detect connected displays and available modes.
+-   Inspect resolution, refresh rate, EDID, scaling, and display server.
+-   Troubleshoot black screens, missing outputs, tearing, and external
+    display issues.
+-   Preserve known-good display configuration.
+-   Provide recovery instructions before risky changes.
+
+### 5.7 Audio Doctor --- P0
+
+-   Detect ALSA devices and PipeWire/PulseAudio availability.
+-   Inspect audio services, default devices, routes, and relevant logs.
+-   Diagnose missing output/input devices, muted routes, service
+    failures, and common Bluetooth audio problems.
+-   Provide safe service restart and configuration repair playbooks.
+-   Verify device and server availability after repair.
+-   Do not claim audible output is verified unless an appropriate test
+    is performed or the user confirms it.
+
+### 5.8 Storage Doctor --- P0
+
+-   Inventory disks, partitions, filesystems, mounts, and free space.
+-   Report inode exhaustion, read-only mounts, and I/O errors.
+-   Read SMART/NVMe health information where supported.
+-   Detect common mount and filesystem configuration problems.
+-   Identify large files and safe cleanup candidates.
+-   Recognize LVM, RAID, Btrfs, encryption, and other complex storage
+    arrangements.
+-   Offer filesystem checks only with correct preconditions.
+-   Never automatically format, repartition, discard, or delete user
+    data.
+-   Never run a repair on a mounted filesystem when the operation
+    requires it to be unmounted.
+-   Recommend backup or imaging before potentially destructive recovery.
+
+### 5.9 Network Doctor --- P0
+
+-   Inspect interfaces, addresses, routes, DNS, DHCP, gateway, and link
+    state.
+-   Diagnose Wi-Fi, Ethernet, VPN, proxy, firewall, IPv4, and IPv6
+    conditions.
+-   Test local gateway, DNS resolution, and external reachability
+    separately.
+-   Report latency and packet loss with measurement context.
+-   Distinguish local host, router, DNS provider, ISP, and
+    remote-service failures.
+-   Avoid changing firewall or network configuration without approval.
+-   Do not transmit diagnostic data to remote services without consent.
+
+### 5.10 Software and package management --- P0
+
+Adapters for APT/dpkg, DNF/RPM, Pacman, Zypper, APK, Nix, and Portage as
+supported. - Detect interrupted package transactions and dependency
+issues. - Inspect repository availability and signature errors. -
+Identify package conflicts and missing dependencies. - Diagnose Flatpak,
+Snap, and AppImage issues where applicable. - Detect stale metadata and
+package cache problems. - Provide version and downgrade compatibility
+analysis. - Never mix package-manager commands across distributions. -
+Never remove essential packages without explicit review of the
+transaction plan.
+
+### 5.11 System files and configuration --- P1
+
+-   Inspect selected critical configuration files.
+-   Detect invalid syntax where a reliable validator exists.
+-   Identify broken links, missing files, and permission anomalies.
+-   Inspect dynamic linker and shared-library errors.
+-   Diagnose `/etc/fstab`, hosts, resolver, and selected environment
+    configuration.
+-   Back up files before changes.
+-   Show diffs before applying edits.
+-   Never apply broad recursive ownership or permission changes.
+-   Never replace system files with files from a different distribution
+    or release.
+
+### 5.12 Kernel and boot diagnostics --- P1
+
+-   Identify installed and running kernels.
+-   Inspect module loading, DKMS, initramfs, firmware, and boot logs.
+-   Diagnose failed boot services and boot delays.
+-   Inspect bootloader configuration without modifying it by default.
+-   Provide recovery guidance for emergency mode and failed updates.
+-   Support distribution-specific kernel downgrade plans.
+-   Preserve the current working kernel and at least one viable fallback
+    where the distribution supports it.
+-   Require explicit approval and recovery preparation before bootloader
+    or kernel changes.
+
+### 5.13 Services and logs --- P0
+
+-   Inspect systemd service state where systemd is present.
+-   Display relevant journal entries with time and source context.
+-   Identify failed units and dependency failures.
+-   Distinguish intentionally disabled services from failures.
+-   Provide bounded log collection and redaction.
+-   Avoid changing service enablement without user approval.
+
+### 5.14 Security Doctor --- P1
+
+-   Inspect firewall state, SSH configuration, update status, package
+    signatures, Secure Boot, and selected permission risks.
+-   Identify exposed services and suspicious startup entries as findings
+    requiring review.
+-   Provide remediation guidance with impact descriptions.
+-   Never delete files or disable services based solely on heuristic
+    detection.
+-   Do not claim to be a complete antivirus or endpoint detection
+    product.
+
+### 5.15 Power and battery --- P1
+
+-   Inspect battery status, charging, suspend/resume, hibernation, and
+    power profiles.
+-   Identify available ACPI and power-management evidence.
+-   Offer reversible power configuration recommendations.
+-   Do not promise battery capacity restoration through software.
+
+### 5.16 Performance Doctor --- P1
+
+-   Correlate CPU, memory, disk I/O, network, and thermal evidence.
+-   Identify boot delays and resource-heavy processes.
+-   Detect possible bottlenecks and regressions.
+-   Recommend changes only when measurements support them.
+-   Provide before/after measurements for approved optimizations.
+
+### 5.17 Additional specialist modules --- P2
+
+-   Printer/CUPS
+-   Camera and media devices
+-   USB and Bluetooth
+-   Firmware and BIOS/UEFI information
+-   Virtualization: KVM/QEMU and other supported platforms
+-   Containers: Docker and Podman
+-   Developer environments: Python, Node.js, Rust, GCC
+-   Gaming: Steam, Proton, Vulkan
+-   Desktop environments: GNOME, KDE Plasma, XFCE
+-   Remote access: SSH, VNC, RDP
+-   Time synchronization and RTC
+-   Backup integrity and restore verification
+-   Accessibility technology
+
+## 6. Diagnostic Engine
+
+### 6.1 Processing pipeline
+
+1.  Discover platform and capabilities.
+2.  Collect only required evidence.
+3.  Normalize observations into a common schema.
+4.  Run deterministic diagnostic rules.
+5.  Correlate related findings and logs.
+6.  Rank plausible root causes.
+7.  Match compatible, reviewed remediation playbooks.
+8.  Evaluate risk and preconditions.
+9.  Present a repair plan for approval.
+10. Execute approved operations.
+11. Verify postconditions.
+12. Record outcome and offer rollback or next steps.
+
+### 6.2 Finding schema
+
+Each finding must contain: - Unique finding ID - Category and title -
+Severity and confidence - Evidence and evidence timestamps - Affected
+component - Likely causes - Alternative explanations - Supported
+platform range - Recommended next action - Risk and expected impact -
+Verification procedure - References to relevant playbooks
+
+Confidence must be derived from documented evidence and calibrated
+against test data. Do not invent confidence percentages.
+
+### 6.3 Diagnostic principles
+
+-   Prefer read-only checks.
+-   Minimize collection of personal information.
+-   Explain missing permissions and unavailable tools.
+-   Avoid treating correlation as causation.
+-   Record tool versions and command exit status.
+-   Bound execution time, output size, and resource use.
+-   Support offline operation.
+
+## 7. Repair Engine
+
+### 7.1 Repair modes
+
+1.  **Diagnose only:** no system changes.
+2.  **Guided repair:** explain each step and request confirmation.
+3.  **Approved safe repair:** execute low-risk, reversible operations
+    under user policy.
+4.  **Advanced repair:** explicit confirmation, backup checks, and
+    detailed impact review.
+5.  **Recovery workflow:** offline or bootable recovery guidance for
+    systems that cannot start normally.
+
+### 7.2 Repair playbook contract
+
+Every playbook must declare: - Stable ID and version - Description and
+category - Supported distributions, versions, architectures, and
+kernels - Preconditions and required capabilities - Required privilege
+level - Evidence that justifies the repair - Exact allowlisted operation
+identifiers - Validated arguments - Timeout and cancellation behavior -
+Risk classification - Backup requirements - Expected side effects -
+Rollback procedure - Post-repair verification - Test coverage and review
+status - Deprecation and supersession metadata
+
+Playbooks must not contain arbitrary shell strings that are executed
+directly. They should invoke typed, allowlisted operations with strict
+argument schemas.
+
+### 7.3 Risk levels
+
+-   **Informational:** no change.
+-   **Low:** reversible user-level or service-level action.
+-   **Medium:** system configuration or package changes.
+-   **High:** boot, kernel, driver, filesystem, or security changes.
+-   **Critical:** partitioning, formatting, encryption, data deletion,
+    or other potentially irreversible operations.
+
+Critical operations should be excluded from unattended automation. If
+supported at all, they require specialized workflows, explicit
+confirmation, and verified backups.
+
+### 7.4 Transaction lifecycle
+
+`planned -> preflight -> approved -> executing -> verifying -> succeeded | failed | rolled_back | needs_manual_intervention`
+
+Every state transition must be persisted. Interrupted operations must be
+detectable after application restart.
+
+## 8. Backup, Rollback, and Recovery
+
+-   Create configuration backups before edits.
+-   Record package state before package transactions.
+-   Capture relevant boot configuration before boot changes.
+-   Integrate with Btrfs snapshots, Timeshift, Snapper, or LVM only when
+    the host configuration supports them.
+-   Verify backup integrity where possible.
+-   Clearly state what a snapshot does and does not cover.
+-   Do not imply that a configuration backup is a full-system backup.
+-   Provide recovery instructions if automatic rollback is impossible.
+-   Preserve logs and transaction state after failure.
+
+## 9. AI Assistant
+
+### 9.1 Capabilities
+
+-   Translate natural-language problem descriptions into diagnostic
+    intents.
+-   Ask only necessary follow-up questions.
+-   Explain evidence and Linux terminology.
+-   Search the approved knowledge base.
+-   Summarize logs after redaction.
+-   Compare compatible repair plans.
+-   Explain risks and expected outcomes.
+-   Draft a repair plan using existing playbook IDs.
+-   Help interpret verification failures.
+
+### 9.2 Restrictions
+
+-   AI must not execute arbitrary generated commands.
+-   AI must not bypass the repair engine or authorization layer.
+-   AI must not invent packages, device identities, or system state.
+-   AI must not present unverified community content as authoritative.
+-   AI must not claim a repair succeeded without verification.
+-   Remote AI processing requires explicit disclosure and consent.
+-   Provide a non-AI path for core diagnostics and repairs.
+
+## 10. Community Knowledge Platform
+
+### 10.1 Capabilities
+
+-   Search by error signature, distribution, version, kernel, hardware,
+    and application.
+-   Submit issues and proposed solutions.
+-   Publish reviewed repair playbooks.
+-   Track compatibility and known regressions.
+-   Collect anonymized success/failure feedback.
+-   Deprecate outdated solutions.
+-   Attribute sources and licenses.
+
+### 10.2 Review workflow
+
+`submitted -> automated_checks -> sandbox_tests -> maintainer_review -> published -> monitored -> deprecated`
+
+Community ratings alone are not sufficient evidence of safety.
+Community-provided scripts must never execute automatically.
+
+### 10.3 Source governance
+
+Respect source terms, licenses, rate limits, attribution, and API
+policies when integrating documentation, wikis, issue trackers, and
+repositories.
+
+## 11. GUI and User Experience
+
+### 11.1 Main navigation
+
+-   Dashboard
+-   One-Click Scan
+-   Hardware
+-   Drivers
+-   Audio
+-   Graphics
+-   Display
+-   CPU & Memory
+-   Storage
+-   Network
+-   Software & Packages
+-   System Files
+-   Kernel & Boot
+-   Services & Logs
+-   Security
+-   Performance
+-   AI Assistant
+-   Community Knowledge
+-   Repair Center
+-   Recovery Center
+-   Reports
+-   Settings
+
+### 11.2 Finding presentation
+
+Every issue view should show: - Title and severity - Confirmed
+evidence - What is known and unknown - Likely causes - Recommended
+action - Compatibility status - Risk and expected impact - Backup and
+rollback details - Repair and verification status - Links to trustworthy
+references
+
+### 11.3 UX requirements
+
+-   Dark, light, and system themes
+-   Search across modules
+-   Keyboard navigation and shortcuts
+-   Screen-reader support
+-   Scalable text and high contrast
+-   Clear progress and cancellation
+-   Beginner and advanced detail levels
+-   Accessible charts and status indicators
+-   Localization-ready text resources
+-   No color-only communication of severity
+
+## 12. Technical Architecture
+
+### 12.1 Recommended initial approach
+
+Use a modular monolith with explicit module boundaries. Split into
+network services only when scaling requirements justify the operational
+complexity.
+
+### 12.2 Candidate technology stack
+
+  Layer                     Candidate
+  ------------------------- --------------------------------------------------------------
+  Core language             Rust
+  Desktop GUI               Qt 6/QML or GTK 4
+  Alternative UI            Tauri
+  Local database            SQLite
+  Remote database           PostgreSQL
+  Privilege authorization   Polkit
+  Desktop IPC               D-Bus
+  Remote API                HTTPS REST; WebSocket for live updates where needed
+  Packaging                 Native packages and Flatpak
+  CI                        Automated build, test, security, and compatibility pipelines
+
+Choose one primary GUI framework before implementation. Do not combine
+multiple UI frameworks without a specific, justified boundary.
+
+### 12.3 Logical components
+
+-   Desktop UI
+-   Application state and configuration
+-   Platform discovery service
+-   Diagnostic orchestrator
+-   Evidence normalization layer
+-   Distribution adapters
+-   Hardware adapters
+-   Repair orchestrator
+-   Privileged system agent
+-   Backup and recovery manager
+-   Local knowledge cache
+-   Optional cloud API client
+-   Audit and reporting subsystem
+
+### 12.4 Privileged agent
+
+-   Run the GUI as the logged-in user.
+-   Use Polkit for authorization.
+-   Expose narrowly scoped D-Bus methods.
+-   Validate every operation and argument.
+-   Use an allowlist of operation IDs.
+-   Apply timeouts and cancellation.
+-   Log actor, request, authorization, arguments, result, and
+    timestamps.
+-   Never expose a general-purpose root command execution API.
+
+## 13. Data Model
+
+### 13.1 Local SQLite entities
+
+-   `system_profiles`
+-   `hardware_devices`
+-   `diagnostic_scans`
+-   `diagnostic_findings`
+-   `evidence_records`
+-   `repair_playbooks_cache`
+-   `repair_transactions`
+-   `repair_steps`
+-   `backup_records`
+-   `rollback_records`
+-   `application_logs`
+-   `notifications`
+-   `user_settings`
+-   `knowledge_cache`
+
+### 13.2 Remote PostgreSQL entities
+
+Where cloud features are enabled: - Accounts and organizations -
+Community submissions - Reviewed playbooks and versions - Compatibility
+records - Issue reports - Moderation decisions - Feedback and outcome
+metrics - Audit events
+
+Core local diagnostics must not require an account or cloud database.
+
+## 14. Privacy and Security
+
+-   Data minimization by default.
+-   Local-first diagnostics.
+-   Explicit consent before remote uploads.
+-   Redact usernames, home paths, IP addresses, serial numbers, tokens,
+    and secrets where applicable.
+-   Never upload personal files by default.
+-   Encrypt network traffic.
+-   Sign application updates and repair definitions.
+-   Verify package and artifact integrity.
+-   Protect local databases and logs with appropriate file permissions.
+-   Apply secure update and dependency-management practices.
+-   Threat-model the privileged agent and update mechanism.
+-   Provide a security contact and vulnerability disclosure process.
+-   Maintain a tamper-evident audit trail where feasible.
+
+## 15. Performance and Reliability Targets
+
+Initial targets to validate on reference hardware: - Cold application
+startup: under 3 seconds. - Idle memory: target under 150 MB, excluding
+optional embedded services. - Idle CPU: target under 1% average on
+reference hardware. - Typical UI response: under 100 ms for local
+interactions. - Baseline diagnostic scan: target under 30 seconds. -
+Full scan: target under 5 minutes on reference systems. - Offline
+diagnostics: required. - Long-running scans: cancellable and
+resource-bounded.
+
+Targets are not guarantees. Hardware, storage, distribution, tool
+availability, and scan scope affect duration and resource use.
+
+## 16. Testing and Quality Assurance
+
+### 16.1 Test categories
+
+-   Unit tests for rules, schemas, and state transitions
+-   Integration tests for system adapters
+-   GUI and accessibility tests
+-   Privilege-boundary and authorization tests
+-   Distribution compatibility tests
+-   Repair playbook sandbox tests
+-   Backup and rollback tests
+-   Failure-injection and interruption tests
+-   Performance and resource-use tests
+-   Security review and penetration testing
+-   Regression tests for previously fixed issues
+
+### 16.2 Test matrix
+
+Include representative supported releases and kernels across Ubuntu,
+Debian, Fedora, Arch, Mint, and openSUSE. Test X11 and Wayland,
+NVIDIA/AMD/Intel graphics, UEFI and BIOS where practical, Secure Boot
+states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
+
+### 16.3 Mandatory failure scenarios
+
+-   Package transaction interrupted
+-   Disk nearly full
+-   DNS or DHCP failure
+-   Audio service unavailable
+-   GPU driver/kernel mismatch
+-   Missing firmware
+-   Kernel module build failure
+-   Boot configuration error
+-   Filesystem errors
+-   Power loss during repair
+-   User cancels an operation
+-   Privileged agent crashes
+-   Network unavailable during cloud-dependent actions
+
+## 17. Packaging, Updates, and Release Engineering
+
+-   Provide signed release artifacts.
+-   Support native packages for prioritized distributions.
+-   Evaluate Flatpak for GUI distribution while documenting required
+    host integrations and permissions.
+-   Keep privileged components separately reviewable.
+-   Maintain release channels: stable, beta, and development.
+-   Publish checksums and provenance.
+-   Support safe application updates and rollback.
+-   Version APIs, database migrations, and repair playbooks
+    independently.
+-   Publish compatibility notes and known limitations.
+
+## 18. Observability and Support
+
+-   Structured local logs.
+-   Diagnostic bundle export with preview and redaction.
+-   Repair transaction timeline.
+-   Crash reporting only with consent.
+-   Clear error codes and support references.
+-   Version and platform information in reports.
+-   No silent telemetry.
+-   Documented support lifecycle and security update policy.
+
+## 19. Roadmap
+
+### Phase 1 --- Foundation
+
+-   Architecture and threat model
+-   GUI shell
+-   Distribution detection
+-   Hardware inventory
+-   Read-only diagnostic framework
+-   Local SQLite storage
+-   Diagnostic report export
+
+### Phase 2 --- Core diagnostics
+
+-   CPU and memory
+-   Audio
+-   Storage
+-   Network
+-   Package managers
+-   Services and logs
+-   Initial GPU and display detection
+
+### Phase 3 --- Safe repair
+
+-   Privileged agent
+-   Polkit authorization
+-   Typed operation registry
+-   Repair playbook format
+-   Backup and transaction tracking
+-   Verification and rollback framework
+
+### Phase 4 --- Advanced recovery
+
+-   Kernel and boot workflows
+-   Driver recovery
+-   Filesystem recovery guidance
+-   Package downgrade workflows
+-   Offline recovery support
+
+### Phase 5 --- Intelligence
+
+-   Root-cause correlation
+-   Local knowledge search
+-   Optional AI assistant
+-   Evidence-based recommendations
+
+### Phase 6 --- Community platform
+
+-   Submission and moderation
+-   Sandbox testing
+-   Reviewed playbook publishing
+-   Compatibility and outcome tracking
+
+### Phase 7 --- Production maturity
+
+-   Broad compatibility matrix
+-   External security audit
+-   Accessibility review
+-   Release automation
+-   Documentation and support processes
+
+## 20. Acceptance Criteria and Definition of Done
+
+A feature is not complete merely because its screen exists. It is
+complete only when: - Supported platforms and limitations are
+documented. - Detection is tested against representative fixtures and
+real systems. - Findings include evidence and provenance. - Repair
+operations have validated preconditions. - Privileged actions require
+appropriate authorization. - Backup and rollback behavior is documented
+and tested where applicable. - Postconditions are verified. - Failures
+and cancellations are handled safely. - Sensitive data is minimized and
+redacted. - Automated tests and user documentation exist. -
+Accessibility requirements are met.
+
+## 21. Product Success Metrics
+
+Measure: - Detection precision and recall by issue category - Percentage
+of findings with actionable evidence - Repair success rate by playbook
+and platform - Rollback success rate - Repeated-issue rate -
+False-positive rate - Time to diagnose - User-reported resolution rate -
+Compatibility coverage - Crash-free sessions - Security vulnerabilities
+and time to remediation - Community solution review and deprecation time
+
+Do not optimize for the raw number of "issues fixed." A safe refusal to
+perform an uncertain or destructive repair is a successful safety
+outcome.
+
+## 22. Key Risks and Mitigations
+
+  -----------------------------------------------------------------------
+  Risk                                Mitigation
+  ----------------------------------- -----------------------------------
+  Distribution differences            Versioned adapters and
+                                      compatibility declarations
+
+  Privileged agent compromise         Narrow D-Bus API, Polkit, audit,
+                                      security review
+
+  Destructive repair                  Preflight, approval, backups,
+                                      rollback, exclusion of unsafe
+                                      automation
+
+  Incorrect AI advice                 AI limited to evidence
+                                      interpretation and approved
+                                      playbooks
+
+  Stale community content             Review, versioning, compatibility
+                                      checks, deprecation
+
+  Hardware data unavailable           Report capability limitations
+                                      clearly
+
+  Interrupted repair                  Durable transaction state and
+                                      recovery handling
+
+  Excessive scope                     Phased roadmap and measurable
+                                      release gates
+  -----------------------------------------------------------------------
+
+## 23. Open Decisions Before Implementation
+
+1.  Select the primary GUI framework: Qt 6/QML, GTK 4, or Tauri.
+2.  Select the first supported distributions and release versions.
+3.  Decide whether the first release is entirely offline or includes
+    optional cloud services.
+4.  Define the privileged agent boundary and threat model.
+5.  Define the repair playbook schema and operation registry.
+6.  Choose the initial hardware and package-manager adapters.
+7.  ~~Decide the licensing model and community governance.~~ **License
+    decided (2026-12-28):** MIT License (`LICENSE`, Copyright (c) 2026
+    Abdurrahman). Community governance remains open before Phase 6.
+8.  Establish reference hardware and CI test environments.
+
+## 24. Final Product Principle
+
+Linux Doctor should be a reliable system diagnosis and recovery
+platform, not a "magic fixer" that makes unsupported promises.
+
+Its operating principle is:
+
+**Detect with evidence. Explain uncertainty. Repair only within verified
+boundaries. Preserve user data. Verify every result. Recover safely when
+a repair fails.**

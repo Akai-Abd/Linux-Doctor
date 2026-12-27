@@ -1,0 +1,255 @@
+<div align="center">
+
+<img src="assets/linux-doctor-banner.svg" alt="Linux Doctor Banner" width="100%" />
+
+<br />
+<br />
+
+# Linux Doctor
+
+**Evidence-led Linux diagnostics, distribution-aware troubleshooting, typed repair playbooks, verification, and safe recovery.**
+
+<p>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-10b981?style=for-the-badge&logo=open-source-initiative&logoColor=white" alt="License: MIT" /></a>
+  <img src="https://img.shields.io/badge/Status-Spec%20%26%20Plan%20Baseline-06b6d4?style=for-the-badge&logo=blueprint&logoColor=white" alt="Status: Spec & Plan Baseline" />
+  <img src="https://img.shields.io/badge/Rust-Edition%202024-f97316?style=for-the-badge&logo=rust&logoColor=white" alt="Rust Edition 2024" />
+  <img src="https://img.shields.io/badge/GUI-Qt%206%20%2F%20QML-22c55e?style=for-the-badge&logo=qt&logoColor=white" alt="GUI: Qt 6 / QML" />
+  <img src="https://img.shields.io/badge/IPC-D--Bus%20%2B%20Polkit-3b82f6?style=for-the-badge&logo=linux&logoColor=white" alt="IPC: D-Bus + Polkit" />
+  <img src="https://img.shields.io/badge/Storage-SQLite%20WAL-64748b?style=for-the-badge&logo=sqlite&logoColor=white" alt="Storage: SQLite" />
+</p>
+
+<p>
+  <a href="#overview">Overview</a> •
+  <a href="#architecture">Architecture</a> •
+  <a href="#capabilities">Capabilities</a> •
+  <a href="#supported-platforms">Platforms</a> •
+  <a href="#security--privacy">Security</a> •
+  <a href="#documentation-hub">Specs &amp; Plans</a> •
+  <a href="#roadmap">Roadmap</a>
+</p>
+
+</div>
+
+---
+
+> [!NOTE]
+> **Project Status:** Linux Doctor is currently at the **specification & implementation-planning baseline** (`v1.0` draft specs + coverage-verified engineering plans). The Rust workspace crates, Qt 6/QML desktop app, and privileged D-Bus agent have **not yet been implemented**.
+
+> [!IMPORTANT]
+> **Operating Principle:** *Detect with evidence. Explain uncertainty. Repair only within verified boundaries. Preserve user data. Verify every result. Recover safely when a repair fails.*
+
+---
+
+## Overview
+
+**Linux Doctor** is a modular, local-first desktop platform built to help beginners, advanced users, developers, and system administrators diagnose, understand, troubleshoot, repair, and recover Linux systems without exposing an unrestricted root shell.
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>🔍 Evidence-Led</h3>
+      <p>Every finding cites timestamped, source-tagged observations from read-only collectors. Missing, stale, or permission-restricted checks are labeled honestly — never disguised as healthy.</p>
+    </td>
+    <td width="33%" valign="top">
+      <h3>🛡️ Least Privilege</h3>
+      <p>The GUI runs strictly as the logged-in user. Mutations pass through a minimal privileged agent (<code>org.linuxdoctor.Agent1</code>) gated by Polkit and compiled allowlisted operation IDs.</p>
+    </td>
+    <td width="33%" valign="top">
+      <h3>↩️ Recoverable</h3>
+      <p>Repairs follow a durable state machine with preflight rechecks, scoped backups, postcondition verification, rollback handling, and explicit manual recovery instructions.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <h3>📴 Offline-First</h3>
+      <p>Core discovery, baseline scans, local history, and locally available repairs run entirely offline using SQLite — no user account or cloud connection required.</p>
+    </td>
+    <td width="33%" valign="top">
+      <h3>🔐 Privacy by Design</h3>
+      <p>Data minimization by default, zero silent telemetry, previewable exports with automatic redaction (usernames, home paths, IPs, serials, tokens), and explicit consent before any upload.</p>
+    </td>
+    <td width="33%" valign="top">
+      <h3>🧩 Modular &amp; Safe AI</h3>
+      <p>Optional AI and community knowledge assist with explanations and playbook search only — neither can execute commands, mint tokens, or bypass local validation.</p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Architecture
+
+Linux Doctor uses a **modular monolith** desktop application paired with an isolated, narrowly scoped **privileged system agent**.
+
+```mermaid
+flowchart TB
+    subgraph Desktop["Unprivileged Desktop Session"]
+        UI["GUI · Qt 6 / QML"]
+        CORE["Application Core"]
+        SCAN["Diagnostic Orchestrator"]
+        RULES["Deterministic Rule Engine"]
+        REPAIR["Repair Orchestrator"]
+        DB[("SQLite Local DB")]
+        REPORT["Redaction &amp; Reporting"]
+        KB["Knowledge Client (Optional)"]
+        AI["AI Assistant Adapter (Optional)"]
+
+        UI <--> CORE
+        CORE --> SCAN --> RULES --> DB
+        CORE --> REPAIR --> DB
+        CORE --> REPORT
+        CORE --> KB
+        CORE --> AI
+    end
+
+    subgraph Boundary["Privilege &amp; OS Boundary"]
+        RO["Read-Only OS Collectors"]
+        DBUS["D-Bus · org.linuxdoctor.Agent1"]
+        PK["Polkit Authorization"]
+        AGENT["Privileged Agent (ld-agent)"]
+        REG["Typed Operation Registry"]
+        OS["Linux Kernel · Services · Packages · Filesystems"]
+    end
+
+    SCAN --> RO --> OS
+    REPAIR --> DBUS --> PK --> AGENT --> REG --> OS
+
+    subgraph Cloud["Optional Remote Platform"]
+        API["HTTPS REST · /api/v1"]
+        PG[("PostgreSQL")]
+        API --> PG
+    end
+
+    KB -. opt-in .-> API
+    AI -. consented, redacted .-> API
+    REPORT -. consented upload .-> API
+```
+
+### The Trusted Repair Path
+
+```text
+User intent → evidence collection → deterministic diagnosis → compatible reviewed playbook
+  → local preflight → explicit authorization → typed operation → verification → audit & recovery
+```
+
+- **No arbitrary root execution:** There is no `RunCommand`, `ExecuteShell`, or `write_arbitrary_file` API anywhere in the agent.
+- **Declarative playbooks:** Playbooks reference compiled, reviewed operation IDs — never raw shell scripts.
+- **Durable transactions:** Every state transition is persisted before side effects so crashes or power loss are detected safely on restart instead of replaying mutations.
+
+---
+
+## Capabilities
+
+| Priority | Domain | Scope |
+| :---: | :--- | :--- |
+| **P0** | **Dashboard &amp; One-Click Scan** | Host summary, freshness/unavailable states, read-only baseline scan, category selection, cancellation, redacted export |
+| **P0** | **CPU, Memory &amp; Hardware** | Inventory, load, governors, pressure, swap/ZRAM, OOM events, sensor/firmware/driver evidence (opt-in stress tests only) |
+| **P0** | **Audio Doctor** | ALSA, PipeWire/PulseAudio, user-session service state, routes, Bluetooth audio (never claims audible output without test/confirmation) |
+| **P0** | **Storage Doctor** | Disks, partitions, inodes, read-only mounts, I/O errors, SMART/NVMe, LVM/RAID/Btrfs/LUKS; blocks unsafe mounted repairs |
+| **P0** | **Network Doctor** | Interfaces, routes, DNS, DHCP, gateway vs external reachability separation, Wi-Fi/VPN/proxy/firewall, zero silent uploads |
+| **P0** | **Software &amp; Packages** | APT/dpkg, DNF/RPM, Pacman, Zypper (plus planned APK/Nix/Portage), Flatpak/Snap/AppImage, lock respect, transaction previews |
+| **P0** | **Services &amp; Logs** | systemd unit state, dependency failures, intentionally disabled vs failed distinction, bounded redacted journal queries |
+| **P1** | **GPU &amp; Display** | NVIDIA/AMD/Intel drivers, modules, firmware, OpenGL/Vulkan, hybrid GPUs, EDID/modes/scaling, prior-config preservation |
+| **P1** | **System Files &amp; Kernel/Boot** | `/etc/fstab`/hosts/resolver/linker checks with diff previews &amp; backups; DKMS, initramfs, fallback kernel preservation |
+| **P1** | **Security, Power &amp; Performance** | Firewall/SSH/Secure Boot/update posture (no heuristic deletion), battery/ACPI/suspend, correlated bottleneck analysis |
+| **P2** | **Specialist Modules** | CUPS, Camera, USB/BT, Firmware/UEFI, KVM/QEMU, Docker/Podman, Dev tools, Gaming/Proton, DEs, SSH/VNC/RDP, Time/RTC, Backup check, Accessibility |
+
+> **What Linux Doctor never does:** promise 100% repair coverage, claim unverified repair success, auto-format/repartition/delete user data, forcibly clear package-manager locks, mix package commands across distros, or execute unreviewed community/AI scripts.
+
+---
+
+## Supported Platforms
+
+| Tier | Target Distributions | Notes |
+| :--- | :--- | :--- |
+| **Initial Targets** | Ubuntu &amp; derivatives, Debian, Fedora, Linux Mint, Arch Linux &amp; derivatives, openSUSE, Pop!\_OS, Rocky Linux, AlmaLinux | Exact release matrix &amp; CI reference hardware finalized prior to Phase 1 coding |
+| **Planned Later** | NixOS, Gentoo, Alpine, Kali, Raspberry Pi OS | Added once distinct init/package/operational adapters are designed and tested |
+| **Unsupported Hosts** | Unknown / malformed `/etc/os-release` | Placed in restricted compatibility mode; unsafe repairs explicitly blocked |
+
+- **Architectures:** `x86_64` initially; `ARM64` where dependencies and hardware adapters permit.
+- **Display servers:** X11 and Wayland (Qt 6/QML baseline per `LD-TDD-001` §1.3).
+- **Init systems:** `systemd` initially; OpenRC/SysV require explicit adapters.
+
+---
+
+## Security &amp; Privacy
+
+- **Privilege boundary:** GUI process is unprivileged; mutating calls cross D-Bus (`org.linuxdoctor.Agent1` at `/org/linuxdoctor/Agent1`) and require Polkit authorization.
+- **Input &amp; path safety:** Agent independently validates typed JSON arguments, derives caller identity from the bus daemon, rejects unknown enum values, enforces `1 MiB` request limits, and uses safe directory-fd path resolution.
+- **No secrets in storage or logs:** Short-lived capability tokens live strictly in memory (never written to SQLite or logs); redaction scrubs usernames, home paths, IP/MAC addresses, serials, tokens, and API keys before export.
+- **Local database hygiene:** `${XDG_STATE_HOME:-~/.local/state}/linux-doctor/linux-doctor.db` (`0600` file, `0700` directory, foreign keys enabled, checksum-verified immutable migrations).
+- **No silent telemetry:** Crash reporting, remote AI, and diagnostic bundle uploads are strictly opt-in with preview and explicit consent.
+
+---
+
+## Documentation Hub
+
+All canonical specifications and coverage-verified implementation plans live directly in this repository:
+
+| Document | Purpose |
+| :--- | :--- |
+| [Linux-Doctor-PRD.md](Linux-Doctor-PRD.md) | Product Requirements Document (`v1.0`) — vision, scope, P0–P2 modules, UX, roadmap, metrics, §23 decisions |
+| [Linux-Doctor-SAD.md](Linux-Doctor-SAD.md) | Software Architecture Document (`LD-SAD-001` v1.0) — trust boundaries, crates, IPC, events, ADRs, deployment |
+| [Linux-Doctor-SRS.md](Linux-Doctor-SRS.md) | Software Requirements Specification (`LD-SRS-001` v1.0) — 314 normative IDs (`FR`, `NFR`, `ARCH`, `API`, `UI`, `EPIC`, `TASK`, `TC`) |
+| [Linux-Doctor-TDD.md](Linux-Doctor-TDD.md) | Technical Design Document (`LD-TDD-001` v1.0) — Rust contracts, migrations `0001`–`0003`, QML tree, fault injection |
+| [AGENTS.md](AGENTS.md) | Engineering rules, workflow standards, and mandatory documentation update policy |
+| [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog history (`[Unreleased]`) |
+
+<details>
+<summary><strong>Implementation Plans (docs/superpowers/plans/)</strong></summary>
+
+<br />
+
+| Plan | Coverage |
+| :--- | :--- |
+| [PRD Implementation Plan](docs/superpowers/plans/2026-12-28-linux-doctor-prd-plan.md) | Sections 1–24, Phases 1–7, all 22 nav views, 13 failure scenarios |
+| [SAD Implementation Plan](docs/superpowers/plans/2026-12-28-linux-doctor-sad-plan.md) | 21 crates, `ADR-001`–`ADR-007`, 5 sequence diagrams, Phases A–G |
+| [SRS Implementation Plan](docs/superpowers/plans/2026-12-28-linux-doctor-srs-plan.md) | 314/314 IDs (`ARCH`, `API`, `FR`, `NFR`, `UI`, `EPIC`, `TASK`, `TC`) |
+| [TDD Implementation Plan](docs/superpowers/plans/2026-12-28-linux-doctor-tdd-plan.md) | Exact Rust DTOs/traits, migrations, `TDD-001`–`TDD-018`, `ADR-001`–`ADR-008` |
+
+</details>
+
+---
+
+## Roadmap
+
+| Phase | Milestone | Focus | Status |
+| :---: | :--- | :--- | :---: |
+| **0** | Specs &amp; Plans | PRD, SAD, SRS, TDD baseline + 4 coverage-verified plans + MIT license | ✅ Done |
+| **1** | Foundation | Reconcile ADR conflicts, Cargo workspace, CI, platform discovery, SQLite, GUI shell, redacted report export | ⏳ Planned |
+| **2** | Core Diagnostics | CPU/memory, hardware, audio, storage, network, packages, services/logs, initial GPU/display | ⏳ Planned |
+| **3** | Safe Repair | Privileged D-Bus agent, Polkit, typed operation registry, signed playbooks, backup/rollback/verification | ⏳ Planned |
+| **4** | Advanced Recovery | System files, kernel/boot workflows, driver recovery, package downgrades, offline recovery guides | ⏳ Planned |
+| **5** | Intelligence | Root-cause correlation, local knowledge search, optional isolated AI assistant | ⏳ Planned |
+| **6** | Community Platform | Optional HTTPS REST API + PostgreSQL, sandbox testing, maintainer review &amp; deprecation workflow | ⏳ Planned |
+| **7** | Production Maturity | Broad VM/hardware matrix, external security audit, accessibility review, signed packages (`.deb`, `.rpm`, Arch, Flatpak) | ⏳ Planned |
+
+---
+
+## Planned Prerequisites &amp; Development
+
+Once Phase 1 workspace scaffolding lands, development will target:
+
+- **Toolchain:** Stable Rust (edition `2024`, pinned in `rust-toolchain.toml`)
+- **Desktop UI:** Qt 6 / QML development libraries
+- **System deps:** SQLite 3, D-Bus, Polkit, `systemd` (initial target)
+- **Runtime state dir:** `$XDG_STATE_HOME/linux-doctor/` (defaults to `~/.local/state/linux-doctor/`)
+- **Testing:** `cargo test`, fixture-driven collector/rule tests, and disposable VMs for any mutating repair tests
+
+> Cross-spec conflicts (GUI/crate names, enum values, SQLite column types, D-Bus method sets, REST envelopes, and ADR numbering) are tracked inside the implementation plans and will be reconciled in `docs/adr/` before scaffolding code.
+
+---
+
+## License
+
+This project is licensed under the **[MIT License](LICENSE)** — Copyright (c) 2026 Abdurrahman.
+
+---
+
+<div align="center">
+
+<sub>Built with safety, honesty, and Linux users in mind.</sub>
+
+**All right Reserved "Build by Abdurrahman"**
+
+</div>

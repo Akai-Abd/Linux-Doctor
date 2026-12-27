@@ -1,0 +1,39 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Qt / QML / C++ build output
+/build/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.so
+*.a
+
+# Local SQLite databases & runtime state
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+
+# Logs & temp files
+*.log
+*.tmp
+*.swp
+*~
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

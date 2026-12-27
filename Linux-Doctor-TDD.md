@@ -1,0 +1,2238 @@
+# Linux Doctor --- Technical Design Document (TDD)
+
+**Document ID:** LD-TDD-001\
+**Version:** 1.0\
+**Status:** Engineering baseline\
+**Audience:** Rust engineers, GUI engineers, QA, security reviewers,
+release engineers\
+**Parent documents:** Product Requirements Document (PRD), Software
+Requirements Specification (SRS), Software Architecture Document (SAD)
+
+------------------------------------------------------------------------
+
+## 1. Purpose and implementation baseline
+
+This document defines implementation-level contracts for Linux Doctor.
+It is intended to be sufficiently precise that engineers can create the
+workspace, implement vertical slices, and write contract tests without
+inventing core behavior.
+
+### 1.1 Product boundary
+
+Linux Doctor is a Linux desktop diagnostics and guided-repair
+application. It discovers system capabilities, gathers bounded evidence,
+evaluates deterministic diagnostic rules, explains findings, and offers
+approved repair playbooks.
+
+It is not a universal repair guarantee. Some faults are unobservable,
+hardware failures cannot be repaired in software, and some repairs
+require vendor-specific tools or a reboot. Every result must
+distinguish:
+
+-   **Detected:** evidence supports the finding.
+-   **Suspected:** evidence is suggestive but incomplete.
+-   **Not detected:** checks completed and did not find the condition.
+-   **Unknown:** a check could not run or its result is inconclusive.
+-   **Repaired and verified:** the repair ran and postconditions passed.
+-   **Repair attempted, not verified:** the operation ran but
+    verification did not establish success.
+-   **Repair failed / rolled back:** execution failed or rollback was
+    performed.
+
+### 1.2 Normative language
+
+The words **MUST**, **MUST NOT**, **SHOULD**, **SHOULD NOT**, and
+**MAY** are normative requirements.
+
+### 1.3 Baseline technology decisions
+
+  -----------------------------------------------------------------------
+  Area                                Baseline
+  ----------------------------------- -----------------------------------
+  Language                            Stable Rust; pin toolchain in
+                                      `rust-toolchain.toml`
+
+  GUI                                 Qt 6 / QML with a Rust backend
+                                      bridge
+
+  Privilege boundary                  Small root-owned D-Bus agent,
+                                      Polkit authorization
+
+  Local persistence                   SQLite, WAL mode, foreign keys
+                                      enabled
+
+  Serialization                       Serde; JSON for D-Bus payloads and
+                                      remote REST
+
+  Async runtime                       Tokio in backend services; do not
+                                      block the GUI thread
+
+  Logging                             `tracing` + structured JSON/file
+                                      subscriber
+
+  Configuration                       TOML for local configuration; JSON
+                                      for protocol payloads
+
+  Tests                               `cargo test`, property tests,
+                                      integration tests in disposable VMs
+
+  Packaging                           Distribution-specific packages;
+                                      systemd user/system services as
+                                      needed
+  -----------------------------------------------------------------------
+
+Qt/QML is the selected GUI baseline for this TDD. GTK is not a parallel
+implementation target. If the project later changes GUI framework,
+record an architecture decision and preserve the backend contracts.
+
+### 1.4 Repository layout
+
+``` text
+linux-doctor/
+├── Cargo.toml
+├── rust-toolchain.toml
+├── rustfmt.toml
+├── clippy.toml
+├── crates/
+│   ├── ld-domain/
+│   ├── ld-contracts/
+│   ├── ld-config/
+│   ├── ld-platform/
+│   ├── ld-capabilities/
+│   ├── ld-collectors/
+│   ├── ld-diagnostics/
+│   ├── ld-rules/
+│   ├── ld-playbooks/
+│   ├── ld-repair/
+│   ├── ld-agent-protocol/
+│   ├── ld-agent-client/
+│   ├── ld-agent/
+│   ├── ld-operation-registry/
+│   ├── ld-backup/
+│   ├── ld-storage/
+│   ├── ld-reporting/
+│   ├── ld-knowledge/
+│   └── ld-app-service/
+├── apps/
+│   ├── desktop/
+│   │   ├── qml/
+│   │   └── src/
+│   └── privileged-agent/
+├── migrations/
+├── playbooks/
+│   ├── catalog/
+│   └── schemas/
+├── rules/
+│   ├── catalog/
+│   └── schemas/
+├── packaging/
+│   ├── systemd/
+│   ├── polkit/
+│   └── distro/
+├── docs/
+└── tests/
+    ├── fixtures/
+    ├── integration/
+    └── vm/
+```
+
+### 1.5 Workspace dependency direction
+
+`ld-domain` MUST have no operating-system, GUI, database, or network
+dependencies. `ld-contracts` may depend on domain types. Collectors
+depend on domain and platform abstractions. Rules depend on domain and
+diagnostics evidence. Repair orchestration depends on contracts,
+playbooks, and the agent client abstraction. The privileged agent
+depends on the operation registry and platform adapters. The GUI depends
+only on the app-service facade and generated/validated DTOs.
+
+The privileged agent MUST NOT depend on the GUI crate. The domain crate
+MUST NOT depend on the agent crate.
+
+------------------------------------------------------------------------
+
+## 2. Domain model: exact Rust contracts
+
+The following code is the canonical initial contract. Implementations
+may add private helper methods, but public field names and serialized
+enum values are compatibility-sensitive.
+
+### 2.1 Common identifiers and timestamps
+
+``` rust
+// crates/ld-domain/src/ids.rs
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+macro_rules! uuid_id {
+    ($name:ident) => {
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, Hash,
+            Serialize, Deserialize
+        )]
+        #[serde(transparent)]
+        pub struct $name(pub Uuid);
+
+        impl $name {
+            pub fn new() -> Self { Self(Uuid::new_v4()) }
+        }
+    };
+}
+
+uuid_id!(DeviceId);
+uuid_id!(ScanId);
+uuid_id!(FindingId);
+uuid_id!(EvidenceId);
+uuid_id!(RepairPlanId);
+uuid_id!(RepairTransactionId);
+uuid_id!(RepairStepId);
+uuid_id!(BackupId);
+uuid_id!(ProfileId);
+uuid_id!(NotificationId);
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UnixMillis(pub i64);
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SchemaVersion(pub u32);
+```
+
+IDs are opaque identifiers. Never encode hostnames, usernames, serial
+numbers, or other personal data into IDs.
+
+### 2.2 Severity, confidence, and status
+
+``` rust
+// crates/ld-domain/src/severity.rs
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Info,
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Confidence {
+    Low,
+    Medium,
+    High,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingStatus {
+    Open,
+    Acknowledged,
+    Resolved,
+    Suppressed,
+    Stale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultStatus {
+    Detected,
+    Suspected,
+    NotDetected,
+    Unknown,
+    Skipped,
+}
+```
+
+Severity describes impact, not certainty. Confidence MUST be stored
+separately. A high-severity finding with low confidence must not be
+presented as a confirmed critical failure.
+
+### 2.3 Platform and device types
+
+``` rust
+// crates/ld-domain/src/platform.rs
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsInfo {
+    pub id: String,                 // e.g. "ubuntu", "fedora"
+    pub name: String,
+    pub version_id: Option<String>,
+    pub pretty_name: Option<String>,
+    pub kernel_release: String,
+    pub architecture: String,
+    pub init_system: InitSystem,
+    pub package_managers: Vec<PackageManagerKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InitSystem { Systemd, OpenRc, SysV, Unknown }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PackageManagerKind { Apt, Dnf, Zypper, Pacman, Apk, Flatpak, Snap, Unknown }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Device {
+    pub id: DeviceId,
+    pub class: DeviceClass,
+    pub vendor: Option<String>,
+    pub model: Option<String>,
+    pub driver: Option<String>,
+    pub pci_id: Option<String>,
+    pub usb_id: Option<String>,
+    pub kernel_path: Option<String>,
+    pub attributes: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceClass {
+    Cpu, Memory, Pci, Gpu, Audio, Network, Storage,
+    Display, Battery, Usb, Bluetooth, Other,
+}
+```
+
+Hardware identifiers can be sensitive in combination with other data.
+Local collection is allowed, but remote upload MUST be opt-in and
+minimize fields.
+
+### 2.4 Evidence and findings
+
+``` rust
+// crates/ld-domain/src/finding.rs
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Evidence {
+    pub id: EvidenceId,
+    pub scan_id: ScanId,
+    pub collector_id: String,
+    pub key: String,
+    pub value: Value,
+    pub unit: Option<String>,
+    pub observed_at: UnixMillis,
+    pub source: EvidenceSource,
+    pub redaction: RedactionLevel,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceSource { Procfs, Sysfs, Journal, Command, Dbus, PackageDb, UserInput, RemoteKnowledge }
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RedactionLevel { Public, LocalOnly, Sensitive }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Finding {
+    pub id: FindingId,
+    pub scan_id: ScanId,
+    pub rule_id: String,
+    pub rule_version: String,
+    pub title: String,
+    pub summary: String,
+    pub explanation: String,
+    pub severity: Severity,
+    pub confidence: Confidence,
+    pub status: FindingStatus,
+    pub result: ResultStatus,
+    pub evidence_ids: Vec<EvidenceId>,
+    pub remediation_ids: Vec<String>,
+    pub detected_at: UnixMillis,
+    pub updated_at: UnixMillis,
+    pub deduplication_key: String,
+    pub limitations: Vec<String>,
+}
+```
+
+A finding MUST cite the evidence IDs supporting it. Rules must not place
+secrets or raw unbounded logs in a finding summary.
+
+### 2.5 Scans
+
+``` rust
+// crates/ld-domain/src/scan.rs
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanRequest {
+    pub profile_id: Option<ProfileId>,
+    pub scope: ScanScope,
+    pub requested_collectors: Vec<String>,
+    pub timeout_ms: u64,
+    pub include_sensitive_local_evidence: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanScope {
+    pub categories: Vec<DiagnosticCategory>,
+    pub device_ids: Vec<DeviceId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticCategory {
+    System, CpuMemory, GpuDisplay, Audio, Storage, Network,
+    Packages, BootKernel, Services, Security, Power, Performance,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanSummary {
+    pub id: ScanId,
+    pub status: ScanStatus,
+    pub started_at: UnixMillis,
+    pub completed_at: Option<UnixMillis>,
+    pub collectors_total: u32,
+    pub collectors_completed: u32,
+    pub findings_total: u32,
+    pub errors_total: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScanStatus { Queued, Running, Completed, CompletedWithErrors, Cancelled, Failed }
+```
+
+### 2.6 Repair model
+
+``` rust
+// crates/ld-domain/src/repair.rs
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepairPlan {
+    pub id: RepairPlanId,
+    pub playbook_id: String,
+    pub playbook_version: String,
+    pub finding_ids: Vec<FindingId>,
+    pub title: String,
+    pub description: String,
+    pub risk: RepairRisk,
+    pub steps: Vec<RepairStepPreview>,
+    pub requires_reboot: bool,
+    pub estimated_duration_seconds: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepairStepPreview {
+    pub id: RepairStepId,
+    pub title: String,
+    pub description: String,
+    pub operation_id: String,
+    pub risk: RepairRisk,
+    pub reversible: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairRisk { ReadOnly, Low, Moderate, High, Destructive }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepairApproval {
+    pub plan_id: RepairPlanId,
+    pub approved_step_ids: Vec<RepairStepId>,
+    pub typed_confirmation: Option<String>,
+    pub authorization_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepairTransaction {
+    pub id: RepairTransactionId,
+    pub plan_id: RepairPlanId,
+    pub state: RepairTransactionState,
+    pub created_at: UnixMillis,
+    pub updated_at: UnixMillis,
+    pub steps: Vec<RepairStepResult>,
+    pub audit_correlation_id: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairTransactionState {
+    Draft, AwaitingApproval, Preflight, Running, Verifying,
+    Succeeded, PartiallySucceeded, Failed, RollingBack,
+    RolledBack, RollbackFailed, Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RepairStepResult {
+    pub step_id: RepairStepId,
+    pub state: RepairStepState,
+    pub started_at: Option<UnixMillis>,
+    pub completed_at: Option<UnixMillis>,
+    pub output_summary: Option<String>,
+    pub error_code: Option<String>,
+    pub verification_passed: Option<bool>,
+    pub backup_id: Option<BackupId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairStepState {
+    Pending, Checking, Ready, Executing, Verifying,
+    Succeeded, Failed, Skipped, RollingBack, RolledBack, RollbackFailed,
+}
+```
+
+The authorization token is a short-lived opaque capability issued by the
+privileged agent after Polkit authorization. It MUST NOT be persisted in
+the database or logs.
+
+### 2.7 Errors
+
+``` rust
+// crates/ld-domain/src/error.rs
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppError {
+    pub code: ErrorCode,
+    pub message: String,
+    pub retryable: bool,
+    pub correlation_id: String,
+    pub details: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ErrorCode {
+    InvalidArgument, UnsupportedPlatform, CapabilityUnavailable,
+    PermissionDenied, AuthorizationExpired, NotFound, Conflict,
+    Timeout, Cancelled, CollectorFailed, RuleEvaluationFailed,
+    UnsafeOperation, PreconditionsFailed, BackupFailed,
+    OperationFailed, VerificationFailed, RollbackFailed,
+    DatabaseUnavailable, DatabaseMigrationFailed, NetworkUnavailable,
+    RateLimited, Internal,
+}
+```
+
+Public error messages MUST be safe to show to users. Raw stderr,
+filesystem paths containing usernames, and command output belong in
+restricted diagnostic logs, not UI error strings.
+
+------------------------------------------------------------------------
+
+## 3. Core traits and service interfaces
+
+### 3.1 Platform abstraction
+
+``` rust
+// crates/ld-platform/src/lib.rs
+use async_trait::async_trait;
+use ld_domain::{AppError, Device, OsInfo};
+
+#[async_trait]
+pub trait PlatformProvider: Send + Sync {
+    async fn os_info(&self) -> Result<OsInfo, AppError>;
+    async fn enumerate_devices(&self) -> Result<Vec<Device>, AppError>;
+    async fn capabilities(&self) -> Result<PlatformCapabilities, AppError>;
+}
+
+#[derive(Debug, Clone)]
+pub struct PlatformCapabilities {
+    pub can_read_journal: bool,
+    pub can_manage_services: bool,
+    pub can_manage_packages: bool,
+    pub can_manage_network: bool,
+    pub supported_package_managers: Vec<String>,
+}
+```
+
+### 3.2 Collector interface
+
+``` rust
+// crates/ld-collectors/src/lib.rs
+use async_trait::async_trait;
+use ld_domain::{AppError, Evidence, ScanRequest};
+
+#[derive(Debug, Clone)]
+pub struct CollectorContext {
+    pub scan_id: ld_domain::ScanId,
+    pub timeout_ms: u64,
+    pub local_sensitive_collection: bool,
+}
+
+#[async_trait]
+pub trait Collector: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn category(&self) -> ld_domain::DiagnosticCategory;
+    async fn collect(
+        &self,
+        request: &ScanRequest,
+        context: &CollectorContext,
+    ) -> Result<Vec<Evidence>, AppError>;
+}
+```
+
+Collectors MUST have explicit timeouts, bounded output, and cancellation
+support. A collector MUST NOT mutate system state. Shelling out is
+permitted only through a fixed executable and fixed argument
+construction in a reviewed adapter; never interpolate untrusted strings
+into a shell command.
+
+### 3.3 Rule interface
+
+``` rust
+// crates/ld-rules/src/lib.rs
+use async_trait::async_trait;
+use ld_domain::{AppError, Evidence, Finding};
+
+#[derive(Debug, Clone)]
+pub struct RuleContext {
+    pub scan_id: ld_domain::ScanId,
+    pub now: ld_domain::UnixMillis,
+    pub platform_id: String,
+}
+
+#[async_trait]
+pub trait DiagnosticRule: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn version(&self) -> &'static str;
+    fn required_evidence_keys(&self) -> &'static [&'static str];
+    async fn evaluate(
+        &self,
+        evidence: &[Evidence],
+        context: &RuleContext,
+    ) -> Result<Vec<Finding>, AppError>;
+}
+```
+
+Rules are deterministic, side-effect-free, and versioned. A rule can
+return `Unknown` when evidence is missing or stale; it must not silently
+interpret missing data as healthy.
+
+### 3.4 Repair operation interface
+
+``` rust
+// crates/ld-operation-registry/src/lib.rs
+use async_trait::async_trait;
+use serde_json::Value;
+use ld_domain::{AppError, RepairRisk};
+
+#[derive(Debug, Clone)]
+pub struct OperationContext {
+    pub transaction_id: ld_domain::RepairTransactionId,
+    pub step_id: ld_domain::RepairStepId,
+    pub correlation_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreflightResult {
+    pub allowed: bool,
+    pub reasons: Vec<String>,
+    pub risk: RepairRisk,
+    pub requires_backup: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct OperationResult {
+    pub summary: String,
+    pub changed_resources: Vec<String>,
+    pub rollback_handle: Option<Value>,
+}
+
+#[async_trait]
+pub trait RepairOperation: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn version(&self) -> &'static str;
+    fn risk(&self) -> RepairRisk;
+    async fn preflight(
+        &self, args: &Value, ctx: &OperationContext
+    ) -> Result<PreflightResult, AppError>;
+    async fn execute(
+        &self, args: &Value, ctx: &OperationContext
+    ) -> Result<OperationResult, AppError>;
+    async fn verify(
+        &self, args: &Value, ctx: &OperationContext
+    ) -> Result<bool, AppError>;
+    async fn rollback(
+        &self, handle: &Value, ctx: &OperationContext
+    ) -> Result<(), AppError>;
+}
+```
+
+Every operation implementation MUST declare a static operation ID,
+schema-validated arguments, risk level, preflight checks, verification
+logic, and rollback behavior or an explicit `rollback_supported = false`
+declaration in its registry metadata.
+
+### 3.5 Storage interface
+
+``` rust
+// crates/ld-storage/src/repository.rs
+use async_trait::async_trait;
+use ld_domain::*;
+
+#[async_trait]
+pub trait ScanRepository: Send + Sync {
+    async fn create_scan(&self, scan: &ScanSummary) -> Result<(), AppError>;
+    async fn finish_scan(&self, scan: &ScanSummary) -> Result<(), AppError>;
+    async fn save_evidence(&self, evidence: &[Evidence]) -> Result<(), AppError>;
+    async fn save_findings(&self, findings: &[Finding]) -> Result<(), AppError>;
+    async fn get_scan(&self, id: ScanId) -> Result<Option<ScanSummary>, AppError>;
+    async fn list_findings(&self, scan_id: ScanId) -> Result<Vec<Finding>, AppError>;
+}
+```
+
+Use repository traits to keep SQLite details out of the domain and
+service layers. Database transactions must be used when persisting a
+scan result and its evidence/findings.
+
+------------------------------------------------------------------------
+
+## 4. API definitions
+
+The desktop process communicates with the privileged agent over a
+versioned D-Bus interface. The optional community service uses HTTPS
+REST. Local desktop-to-service calls should use Rust interfaces or an
+in-process channel; do not add a local unauthenticated HTTP server.
+
+### 4.1 Protocol rules
+
+-   All protocol messages include `protocol_version` and `request_id`.
+-   All timestamps are Unix milliseconds UTC.
+-   All IDs are opaque UUID strings at JSON boundaries.
+-   Unknown optional fields are ignored; unknown enum values must fail
+    closed for privileged operations.
+-   Request bodies are size-limited. Default maximum: 1 MiB; log/journal
+    export endpoints have separate streaming limits.
+-   The agent validates every request independently. Client-side
+    validation is not a security boundary.
+-   D-Bus methods return structured error names mapped to `ErrorCode`.
+
+### 4.2 Shared request/response envelope
+
+``` json
+{
+  "protocol_version": 1,
+  "request_id": "c5b5a11e-4d75-4c2b-b47e-82b6901a7b5f",
+  "payload": {}
+}
+```
+
+Success:
+
+``` json
+{
+  "protocol_version": 1,
+  "request_id": "c5b5a11e-4d75-4c2b-b47e-82b6901a7b5f",
+  "ok": true,
+  "data": {}
+}
+```
+
+Failure:
+
+``` json
+{
+  "protocol_version": 1,
+  "request_id": "c5b5a11e-4d75-4c2b-b47e-82b6901a7b5f",
+  "ok": false,
+  "error": {
+    "code": "PERMISSION_DENIED",
+    "message": "Authorization is required for this operation.",
+    "retryable": false,
+    "correlation_id": "2c4d..."
+  }
+}
+```
+
+### 4.3 D-Bus interface
+
+**Bus name:** `org.linuxdoctor.Agent1`\
+**Object path:** `/org/linuxdoctor/Agent1`\
+**Interface:** `org.linuxdoctor.Agent1`
+
+  ---------------------------------------------------------------------------
+  Method                Input             Output            Notes
+  --------------------- ----------------- ----------------- -----------------
+  `GetAgentInfo`        none              protocol version, Read-only
+                                          agent version,    
+                                          capabilities      
+
+  `GetSystemSnapshot`   category list     bounded snapshot  Read-only
+                                          DTO               
+
+  `CheckOperation`      operation ID,     preflight result  Does not mutate
+                        JSON args                           
+
+  `AuthorizePlan`       plan digest,      short-lived       Triggers Polkit
+                        operation IDs     authorization     
+                                          capability        
+
+  `ExecuteOperation`    capability,       operation result  Revalidates
+                        operation ID,                       capability and
+                        JSON args,                          preconditions
+                        transaction ID                      
+
+  `VerifyOperation`     transaction ID,   boolean + details Read-only
+                        operation ID,                       verification
+                        JSON args                           
+
+  `RollbackOperation`   capability,       rollback result   Authorization
+                        transaction ID,                     required
+                        operation ID,                       
+                        handle                              
+
+  `CancelTransaction`   transaction ID    accepted flag     Cancellation only
+                                                            at safe
+                                                            boundaries
+  ---------------------------------------------------------------------------
+
+Signals:
+
+-   `OperationProgress(transaction_id, step_id, phase, percent)`
+-   `OperationCompleted(transaction_id, result_json)`
+-   `AgentStateChanged(state)`
+
+Agent D-Bus methods MUST use sender credentials from the bus daemon and
+Polkit checks. A caller-provided username or PID is never authoritative.
+
+### 4.4 Rust protocol DTOs
+
+``` rust
+// crates/ld-agent-protocol/src/lib.rs
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct RequestEnvelope<T> {
+    pub protocol_version: u32,
+    pub request_id: String,
+    pub payload: T,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ResponseEnvelope<T> {
+    pub protocol_version: u32,
+    pub request_id: String,
+    pub ok: bool,
+    pub data: Option<T>,
+    pub error: Option<ld_domain::AppError>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CheckOperationRequest {
+    pub operation_id: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CheckOperationResponse {
+    pub allowed: bool,
+    pub risk: ld_domain::RepairRisk,
+    pub reasons: Vec<String>,
+    pub requires_backup: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ExecuteOperationRequest {
+    pub authorization_token: String,
+    pub operation_id: String,
+    pub arguments: serde_json::Value,
+    pub transaction_id: String,
+    pub step_id: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ExecuteOperationResponse {
+    pub summary: String,
+    pub changed_resources: Vec<String>,
+    pub rollback_handle: Option<serde_json::Value>,
+}
+```
+
+### 4.5 Community REST API
+
+Base path: `/api/v1`. TLS is mandatory. The client MUST validate server
+certificates and use explicit user consent before uploading diagnostics.
+
+  -------------------------------------------------------------------------------------
+  Method                  Path                                  Purpose
+  ----------------------- ------------------------------------- -----------------------
+  `GET`                   `/health`                             Service health
+
+  `GET`                   `/knowledge/search`                   Search reviewed
+                                                                troubleshooting content
+
+  `GET`                   `/knowledge/articles/{id}`            Retrieve article
+
+  `POST`                  `/diagnostic-reports`                 Upload consented,
+                                                                redacted report
+
+  `POST`                  `/diagnostic-reports/{id}/feedback`   Submit user feedback
+
+  `GET`                   `/playbooks/{id}`                     Fetch signed playbook
+                                                                metadata/content
+
+  `GET`                   `/playbooks/index`                    Fetch compatible
+                                                                playbook index
+  -------------------------------------------------------------------------------------
+
+#### Search request
+
+``` json
+{
+  "query": "PipeWire no output after update",
+  "platform": {
+    "distribution_id": "fedora",
+    "version_id": "42",
+    "kernel_release": "6.x",
+    "architecture": "x86_64"
+  },
+  "categories": ["audio"],
+  "limit": 10,
+  "language": "en"
+}
+```
+
+#### Search response
+
+``` json
+{
+  "items": [
+    {
+      "id": "kb-audio-0042",
+      "title": "Diagnosing missing PipeWire output devices",
+      "summary": "Checks service state, session manager, and device enumeration.",
+      "source": "Linux Doctor Community",
+      "review_status": "reviewed",
+      "updated_at": 1760000000000,
+      "compatibility": {
+        "distribution_ids": ["fedora"],
+        "min_app_version": "1.0.0"
+      }
+    }
+  ],
+  "next_cursor": null
+}
+```
+
+#### Diagnostic report upload
+
+``` json
+{
+  "consent_receipt": "opaque-consent-id",
+  "report_schema_version": 1,
+  "redaction_profile": "strict",
+  "platform": {
+    "distribution_id": "fedora",
+    "version_id": "42",
+    "kernel_release_major_minor": "6.x",
+    "architecture": "x86_64"
+  },
+  "findings": [
+    {
+      "rule_id": "audio.pipewire.service_unavailable",
+      "severity": "medium",
+      "confidence": "high",
+      "evidence": [
+        {"key": "service.pipewire.user.active", "value": false}
+      ]
+    }
+  ]
+}
+```
+
+Response:
+
+``` json
+{
+  "report_id": "rpt-opaque",
+  "accepted": true,
+  "retention_days": 90
+}
+```
+
+Never upload raw journal logs, usernames, home paths, MAC addresses, IP
+addresses, device serial numbers, or full command output by default. A
+separate, explicit consent step is required for any expanded diagnostic
+bundle.
+
+### 4.6 API compatibility and validation
+
+Use JSON Schema files in `crates/ld-contracts/schemas/` for REST DTOs
+and playbook arguments. CI MUST validate all checked-in examples against
+schemas. D-Bus JSON arguments are parsed into typed DTOs and validated
+against operation-specific schemas before execution.
+
+------------------------------------------------------------------------
+
+## 5. Database design and migration files
+
+SQLite file:
+`${XDG_STATE_HOME:-~/.local/state}/linux-doctor/linux-doctor.db`. Set
+permissions to `0600`; parent directory `0700`. Enable
+`PRAGMA foreign_keys=ON`, `journal_mode=WAL`, and a bounded busy
+timeout.
+
+### 5.1 Migration conventions
+
+-   Files are immutable after release: `0001_initial.sql`,
+    `0002_add_playbook_cache.sql`, etc.
+-   Each migration runs in a transaction where SQLite permits it.
+-   Record applied migrations in
+    `schema_migrations(version, checksum, applied_at)`.
+-   Verify checksum before startup; mismatch is a fatal integrity
+    warning.
+-   Never silently drop user data. Destructive schema changes require
+    copy-forward migration and backup.
+
+### 5.2 `migrations/0001_initial.sql`
+
+``` sql
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE schema_migrations (
+    version INTEGER PRIMARY KEY,
+    checksum TEXT NOT NULL,
+    applied_at INTEGER NOT NULL
+);
+
+CREATE TABLE profiles (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    is_default INTEGER NOT NULL DEFAULT 0 CHECK (is_default IN (0,1)),
+    settings_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX idx_profiles_single_default
+ON profiles(is_default) WHERE is_default = 1;
+
+CREATE TABLE devices (
+    id TEXT PRIMARY KEY,
+    class TEXT NOT NULL,
+    vendor TEXT,
+    model TEXT,
+    driver TEXT,
+    pci_id TEXT,
+    usb_id TEXT,
+    kernel_path TEXT,
+    attributes_json TEXT NOT NULL DEFAULT '{}',
+    first_seen_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL
+);
+
+CREATE TABLE scans (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT REFERENCES profiles(id) ON DELETE SET NULL,
+    status TEXT NOT NULL,
+    scope_json TEXT NOT NULL,
+    started_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    collectors_total INTEGER NOT NULL DEFAULT 0,
+    collectors_completed INTEGER NOT NULL DEFAULT 0,
+    findings_total INTEGER NOT NULL DEFAULT 0,
+    errors_total INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE evidence (
+    id TEXT PRIMARY KEY,
+    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+    collector_id TEXT NOT NULL,
+    evidence_key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    unit TEXT,
+    observed_at INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    redaction TEXT NOT NULL
+);
+
+CREATE INDEX idx_evidence_scan_key ON evidence(scan_id, evidence_key);
+CREATE INDEX idx_evidence_observed_at ON evidence(observed_at);
+
+CREATE TABLE findings (
+    id TEXT PRIMARY KEY,
+    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+    rule_id TEXT NOT NULL,
+    rule_version TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    explanation TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    confidence TEXT NOT NULL,
+    status TEXT NOT NULL,
+    result TEXT NOT NULL,
+    evidence_ids_json TEXT NOT NULL,
+    remediation_ids_json TEXT NOT NULL,
+    detected_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    deduplication_key TEXT NOT NULL,
+    limitations_json TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE INDEX idx_findings_scan ON findings(scan_id);
+CREATE INDEX idx_findings_status_severity ON findings(status, severity);
+CREATE INDEX idx_findings_dedupe ON findings(deduplication_key, detected_at);
+
+CREATE TABLE repair_transactions (
+    id TEXT PRIMARY KEY,
+    plan_id TEXT NOT NULL,
+    playbook_id TEXT NOT NULL,
+    playbook_version TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    audit_correlation_id TEXT NOT NULL
+);
+
+CREATE TABLE repair_steps (
+    id TEXT PRIMARY KEY,
+    transaction_id TEXT NOT NULL REFERENCES repair_transactions(id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    operation_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    arguments_redacted_json TEXT NOT NULL,
+    started_at INTEGER,
+    completed_at INTEGER,
+    output_summary TEXT,
+    error_code TEXT,
+    verification_passed INTEGER,
+    backup_id TEXT,
+    UNIQUE(transaction_id, ordinal)
+);
+
+CREATE TABLE backups (
+    id TEXT PRIMARY KEY,
+    transaction_id TEXT,
+    resource_type TEXT NOT NULL,
+    resource_reference_redacted TEXT NOT NULL,
+    storage_path TEXT NOT NULL,
+    checksum_sha256 TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    restore_status TEXT NOT NULL DEFAULT 'available'
+);
+
+CREATE TABLE audit_events (
+    id TEXT PRIMARY KEY,
+    correlation_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    target_type TEXT,
+    target_id TEXT,
+    outcome TEXT NOT NULL,
+    details_redacted_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX idx_audit_correlation ON audit_events(correlation_id);
+CREATE INDEX idx_audit_created ON audit_events(created_at);
+
+CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE notifications (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    read_at INTEGER,
+    created_at INTEGER NOT NULL
+);
+```
+
+### 5.3 `migrations/0002_knowledge_cache.sql`
+
+``` sql
+CREATE TABLE knowledge_cache (
+    id TEXT PRIMARY KEY,
+    content_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    content_json TEXT NOT NULL,
+    source_url TEXT,
+    review_status TEXT NOT NULL,
+    compatibility_json TEXT NOT NULL DEFAULT '{}',
+    content_hash TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL,
+    expires_at INTEGER
+);
+
+CREATE INDEX idx_knowledge_type_review ON knowledge_cache(content_type, review_status);
+CREATE INDEX idx_knowledge_expiry ON knowledge_cache(expires_at);
+
+CREATE TABLE playbook_cache (
+    id TEXT PRIMARY KEY,
+    version TEXT NOT NULL,
+    content_json TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    signer_id TEXT NOT NULL,
+    compatible_platforms_json TEXT NOT NULL,
+    risk TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0,1)),
+    UNIQUE(id, version)
+);
+```
+
+### 5.4 `migrations/0003_repair_integrity.sql`
+
+``` sql
+ALTER TABLE repair_steps ADD COLUMN rollback_supported INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE repair_steps ADD COLUMN rollback_handle_redacted_json TEXT;
+ALTER TABLE repair_steps ADD COLUMN verification_details_json TEXT NOT NULL DEFAULT '{}';
+
+CREATE TABLE repair_approvals (
+    id TEXT PRIMARY KEY,
+    transaction_id TEXT NOT NULL REFERENCES repair_transactions(id) ON DELETE CASCADE,
+    plan_digest TEXT NOT NULL,
+    approved_steps_json TEXT NOT NULL,
+    authorization_method TEXT NOT NULL,
+    approved_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+```
+
+Do not store the agent authorization capability in `repair_approvals`;
+store only approval metadata and expiry.
+
+### 5.5 Repository transaction behavior
+
+For a completed scan, persist the scan status, evidence, findings, and
+counters atomically. If persistence fails, mark the scan failed in a
+separate best-effort transaction and preserve the error in logs. For
+repair execution, persist each state transition before starting the next
+side effect. This makes crash recovery deterministic.
+
+### 5.6 Retention and cleanup
+
+-   Keep scan summaries and findings by default; make raw evidence
+    retention configurable.
+-   Default raw evidence retention: 30 days.
+-   Keep repair audit records for at least 180 days unless local policy
+    requires longer.
+-   Never delete a backup referenced by a nonterminal repair
+    transaction.
+-   Cleanup runs only after a successful database integrity check.
+-   Exported reports are user-controlled files and are not deleted by
+    database cleanup.
+
+------------------------------------------------------------------------
+
+## 6. GUI wireframes and component specifications
+
+### 6.1 Application shell
+
+``` text
+┌────────────────────────────────────────────────────────────────────┐
+│ Linux Doctor                         [Search] [Notifications] [⚙] │
+├──────────────────┬─────────────────────────────────────────────────┤
+│ Overview         │ Overview                                         │
+│ Diagnostics      │                                                 │
+│ Hardware         │  System health                                  │
+│ CPU & Memory     │  ┌──────────┐ ┌──────────┐ ┌──────────┐         │
+│ GPU & Display    │  │ Findings │ │ Devices  │ │ Last scan│         │
+│ Audio            │  │    4     │ │    12    │ │  2h ago  │         │
+│ Storage          │  └──────────┘ └──────────┘ └──────────┘         │
+│ Network          │                                                 │
+│ Packages         │  Attention required                             │
+│ Boot & Kernel    │  ┌───────────────────────────────────────────┐  │
+│ Repair History   │  │ Medium  Audio service unavailable          │  │
+│ Reports          │  │ Evidence · Explain · View repair options    │  │
+│ Settings         │  └───────────────────────────────────────────┘  │
+│                  │                                                 │
+│                  │  [Run diagnostic scan]                          │
+└──────────────────┴─────────────────────────────────────────────────┘
+```
+
+### 6.2 Screen specifications
+
+  -------------------------------------------------------------------------
+  Screen                  Primary components        Required behavior
+  ----------------------- ------------------------- -----------------------
+  Overview                HealthSummary,            Show last scan age and
+                          FindingList, ScanButton,  incomplete checks
+                          RecentActivity            
+
+  Diagnostics             CategoryGrid,             Start scoped scans;
+                          ScanProgress, ScanHistory cancel safely
+
+  Finding detail          SeverityLabel,            Explain evidence and
+                          ConfidenceLabel,          limitations; no
+                          EvidenceTable,            one-click repair
+                          ExplanationPanel,         without plan review
+                          RepairOptions             
+
+  Hardware                DeviceTree, DeviceDetail, Display detected
+                          DriverStatus              hardware and collection
+                                                    freshness
+
+  CPU & Memory            MetricCards,              Label sampled vs
+                          UsageHistory,             instantaneous metrics
+                          PressureIndicators        
+
+  GPU & Display           GPUList, DisplayTopology, Clearly indicate
+                          DriverInfo                unavailable proprietary
+                                                    telemetry
+
+  Audio                   AudioServerStatus,        Avoid changing default
+                          DeviceList, TestGuidance  devices automatically
+
+  Storage                 FilesystemTable,          Read-only by default;
+                          CapacityChart,            destructive actions
+                          SMARTStatus               isolated
+
+  Network                 InterfaceList,            Redact addresses in
+                          RouteTable, DNSStatus     shareable reports
+
+  Packages                PackageManagerStatus,     Preview package
+                          BrokenDependencyFinding   transaction before
+                                                    applying
+
+  Boot & Kernel           KernelInfo,               No bootloader writes
+                          BootEntryList,            without backup and
+                          ModuleStatus              explicit confirmation
+
+  Repair review           PlanSummary, StepList,    Show exact operations,
+                          RiskNotice,               risk, backups, reboot
+                          ApprovalControls          requirement
+
+  Repair progress         TransactionTimeline,      Show state transitions
+                          StepOutputSummary,        and verification
+                          CancelControl             
+
+  Repair history          TransactionList,          Immutable audit history
+                          TransactionDetail,        
+                          RollbackStatus            
+
+  Reports                 ReportPreview,            Preview what leaves the
+                          RedactionSummary,         machine
+                          ExportControls            
+
+  Settings                PrivacySettings,          Clear consent and reset
+                          RetentionSettings,        controls
+                          UpdateChannel             
+  -------------------------------------------------------------------------
+
+### 6.3 QML component tree
+
+``` text
+ApplicationWindow
+└── AppShell
+    ├── HeaderBar
+    │   ├── GlobalSearch
+    │   ├── NotificationButton
+    │   └── SettingsButton
+    ├── NavigationRail
+    └── StackView
+        ├── OverviewPage
+        │   ├── HealthSummary
+        │   ├── FindingList
+        │   └── RecentActivity
+        ├── DiagnosticsPage
+        │   ├── CategoryGrid
+        │   ├── ScanControls
+        │   └── ScanProgress
+        ├── FindingDetailPage
+        │   ├── FindingHeader
+        │   ├── EvidenceTable
+        │   ├── ExplanationPanel
+        │   └── RepairOptionList
+        ├── RepairReviewPage
+        │   ├── PlanSummary
+        │   ├── RepairStepList
+        │   ├── RiskDisclosure
+        │   └── ApprovalFooter
+        └── RepairProgressPage
+            ├── TransactionTimeline
+            └── VerificationSummary
+```
+
+### 6.4 View-model contract
+
+``` rust
+// apps/desktop/src/view_models/overview.rs
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OverviewViewModel {
+    pub system_name: String,
+    pub last_scan_label: String,
+    pub findings_total: u32,
+    pub high_or_critical_total: u32,
+    pub unknown_checks_total: u32,
+    pub scan_running: bool,
+    pub recent_findings: Vec<FindingListItemVm>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FindingListItemVm {
+    pub id: String,
+    pub title: String,
+    pub severity_label: String,
+    pub confidence_label: String,
+    pub status_label: String,
+    pub summary: String,
+}
+```
+
+View models are presentation DTOs; do not expose SQLite rows or
+privileged agent protocol types directly to QML.
+
+### 6.5 GUI interaction rules
+
+-   Every asynchronous action has loading, success, failure, and
+    cancellation states.
+-   Controls that trigger system changes show a review screen first.
+-   Risk is conveyed in text and iconography, not color alone.
+-   Unknown or unavailable measurements are displayed as "Unavailable"
+    with a reason, never as zero.
+-   A progress bar must not imply percentage certainty when the
+    underlying task has no measurable progress; use indeterminate
+    progress.
+-   Destructive operations require a separate confirmation step and
+    typed confirmation phrase.
+-   Keyboard navigation and screen-reader labels are required for all
+    core workflows.
+
+------------------------------------------------------------------------
+
+## 7. Diagnostic engine algorithms
+
+### 7.1 Scan pipeline
+
+``` text
+Request
+  -> Validate scope and timeout
+  -> Resolve platform capabilities
+  -> Select compatible collectors
+  -> Run collectors concurrently with limits
+  -> Normalize and timestamp evidence
+  -> Persist evidence
+  -> Select rules by evidence requirements
+  -> Evaluate deterministic rules
+  -> Deduplicate findings
+  -> Persist findings and scan summary
+  -> Publish progress/completion events
+```
+
+### 7.2 Collector scheduling
+
+Use bounded concurrency, initially
+`max(4, min(8, available_parallelism))`. Each collector receives a
+deadline and cancellation token. A collector timeout produces a
+collector error and `Unknown` coverage for dependent rules; it does not
+fail the entire scan.
+
+Pseudo-code:
+
+``` rust
+async fn run_scan(
+    request: ScanRequest,
+    collectors: Vec<Arc<dyn Collector>>,
+    rules: Vec<Arc<dyn DiagnosticRule>>,
+    repo: Arc<dyn ScanRepository>,
+) -> Result<ScanSummary, AppError> {
+    validate_request(&request)?;
+    let scan_id = ScanId::new();
+    let started = now_millis();
+
+    let selected = select_collectors(&request, collectors);
+    let evidence = run_collectors_bounded(
+        scan_id, &request, selected, request.timeout_ms
+    ).await;
+
+    repo.save_evidence(&evidence.successful).await?;
+
+    let findings = evaluate_rules_bounded(
+        scan_id, &evidence.successful, rules
+    ).await;
+
+    let deduped = deduplicate_findings(findings);
+    repo.save_findings(&deduped).await?;
+
+    let summary = build_summary(scan_id, started, evidence, deduped);
+    repo.finish_scan(&summary).await?;
+    Ok(summary)
+}
+```
+
+Production implementation must persist the initial `Running` scan row
+before collectors start and publish incremental progress. The simplified
+function above illustrates the data flow, not the full event lifecycle.
+
+### 7.3 Evidence freshness
+
+Every evidence key declares a maximum age. Example defaults:
+
+  Evidence family                  Maximum age
+  ------------------------------ -------------
+  Kernel release, OS metadata         24 hours
+  PCI/USB device inventory          10 minutes
+  Service active state              30 seconds
+  CPU/memory sample                  5 seconds
+  Disk free space                   60 seconds
+  SMART health                      15 minutes
+  Package database consistency      30 minutes
+
+Rules MUST evaluate timestamps. Stale evidence yields `Unknown` or
+triggers a collector refresh; it must not be treated as current.
+
+### 7.4 Rule evaluation
+
+A rule definition includes: - Unique ID and semantic version. - Required
+evidence keys and freshness limits. - Supported platform predicates. -
+Deterministic predicate. - Severity and confidence calculation. -
+Finding template and remediation references. - Test fixtures for
+positive, negative, missing, stale, and malformed evidence.
+
+Example rule:
+
+``` yaml
+id: audio.pipewire.user_service_inactive
+version: 1.0.0
+category: audio
+platforms:
+  init_systems: [systemd]
+requires:
+  - key: service.user.pipewire.active
+    type: boolean
+    max_age_seconds: 30
+when:
+  all:
+    - key: service.user.pipewire.active
+      equals: false
+severity: medium
+confidence: high
+result: detected
+finding:
+  title: "PipeWire user service is inactive"
+  summary: "The user audio service is not active."
+remediation_ids:
+  - audio.restart_pipewire_user_service
+```
+
+The YAML is declarative data, not executable code. Rule operators are
+allowlisted (`equals`, `not_equals`, numeric comparisons, `exists`,
+`all`, `any`, `not`, bounded regex if explicitly approved). No arbitrary
+scripts or dynamic code loading.
+
+### 7.5 Confidence calculation
+
+Do not use a single opaque machine-learning score. Use explicit evidence
+quality:
+
+-   High: direct authoritative evidence, fresh, corroborated where
+    practical.
+-   Medium: direct but incomplete evidence, or one reliable indirect
+    signal.
+-   Low: heuristic, stale, or potentially ambiguous evidence.
+
+Rules may define a confidence table. A finding must include
+human-readable limitations when confidence is below High.
+
+### 7.6 Deduplication
+
+`deduplication_key = hash(rule_id + normalized_device_id + stable_scope)`.
+Repeated scans update the existing logical issue state or create a new
+finding record linked to the same key according to product history
+policy. Do not deduplicate unrelated devices solely because they trigger
+the same rule.
+
+### 7.7 Diagnostic coverage
+
+Track coverage separately from health:
+
+``` rust
+pub struct ScanCoverage {
+    pub requested_checks: u32,
+    pub completed_checks: u32,
+    pub skipped_checks: u32,
+    pub failed_checks: u32,
+    pub unknown_checks: u32,
+}
+```
+
+The UI must never present "100% healthy" when checks were skipped or
+unknown.
+
+------------------------------------------------------------------------
+
+## 8. Repair playbook execution design
+
+### 8.1 Playbook format
+
+Playbooks are signed, versioned declarative documents. They reference
+registered operation IDs; they cannot define new executable operations.
+
+``` yaml
+id: audio.restart_pipewire_user_service
+version: 1.0.0
+title: Restart PipeWire user service
+description: Restarts the current user's PipeWire service after checking its state.
+platforms:
+  distributions: ["fedora", "ubuntu", "debian"]
+  init_systems: ["systemd"]
+risk: low
+requires_reboot: false
+operations:
+  - id: check_service_state
+    operation: systemd.user_service.inspect
+    arguments:
+      service_name: "pipewire"
+    preconditions:
+      - capability: systemd_user_session
+    rollback: none
+  - id: restart_service
+    operation: systemd.user_service.restart
+    arguments:
+      service_name: "pipewire"
+    preconditions:
+      - previous_step_succeeded: check_service_state
+    backup: none
+    verify:
+      operation: systemd.user_service.is_active
+      expected: true
+    rollback:
+      operation: systemd.user_service.restart
+      arguments:
+        service_name: "pipewire"
+```
+
+The agent must independently validate platform compatibility, operation
+IDs, schemas, arguments, risk, and preconditions. A playbook file is
+untrusted input until signature and schema validation succeed.
+
+### 8.2 Operation registry
+
+Each operation is compiled into the agent and registered at startup:
+
+  ----------------------------------------------------------------------------------------
+  Operation ID                       Arguments         Risk              Rollback
+  ---------------------------------- ----------------- ----------------- -----------------
+  `systemd.user_service.inspect`     service name      ReadOnly          N/A
+
+  `systemd.user_service.restart`     service name      Low               Restart previous
+                                                                         state if known
+
+  `systemd.system_service.restart`   service name      Moderate          Restart previous
+                                                                         state if known
+
+  `package.apt.refresh_metadata`     none              Low               Not applicable
+
+  `package.dnf.refresh_metadata`     none              Low               Not applicable
+
+  `file.backup_config`               allowlisted       ReadOnly          N/A
+                                     config ID                           
+
+  `file.restore_config_backup`       backup ID         Moderate          Backup current
+                                                                         version first
+
+  `network.dns.flush_cache`          backend ID        Low               Usually not
+                                                                         needed
+  ----------------------------------------------------------------------------------------
+
+Never provide an operation such as `shell.run`, `command.execute`,
+`write_arbitrary_file`, or `delete_path`.
+
+### 8.3 Transaction state machine
+
+``` text
+Draft
+  -> AwaitingApproval
+  -> Preflight
+  -> Running
+  -> Verifying
+  -> Succeeded
+
+Failure before side effects -> Failed
+Failure after reversible side effect -> RollingBack -> RolledBack
+Rollback failure -> RollbackFailed
+User cancellation -> Cancelled (only at safe step boundary)
+Mixed optional step outcomes -> PartiallySucceeded
+```
+
+Terminal states are immutable except for an appended recovery/audit
+event. A new retry creates a new transaction linked to the prior
+transaction.
+
+### 8.4 Execution algorithm
+
+1.  Load playbook by exact ID and version.
+2.  Verify signature, signer trust, schema, platform compatibility, and
+    app/agent compatibility.
+3.  Build immutable plan digest over normalized playbook, arguments,
+    selected steps, and target resource identifiers.
+4.  Display complete plan and risk disclosure to user.
+5.  Run non-mutating preflight for every selected step.
+6.  Create a repair transaction and persist state `AwaitingApproval`.
+7.  Obtain Polkit authorization from the agent for the plan digest and
+    selected operation set.
+8.  Persist approval metadata; keep the capability token only in memory.
+9.  Before each side effect, re-check preconditions and authorization
+    expiry.
+10. Create required backup and verify backup checksum.
+11. Persist step state `Executing`.
+12. Execute one registered operation.
+13. Persist redacted result and rollback handle.
+14. Run postcondition verification.
+15. If verification passes, mark step succeeded; otherwise stop
+    dependent steps and start rollback where supported.
+16. Persist final transaction state and audit event.
+17. Refresh affected diagnostics and show the verified outcome.
+
+### 8.5 Idempotency and crash recovery
+
+-   Every operation declares whether it is idempotent.
+-   Retrying a non-idempotent operation requires a fresh preflight and
+    explicit user approval.
+-   The agent writes a durable operation journal before a side effect.
+-   On agent restart, transactions in `Executing` are marked
+    `NeedsRecovery`; they are not automatically replayed.
+-   Recovery checks actual system state, determines whether the step
+    ran, and asks the user before any corrective mutation.
+-   A rollback handle must contain only the minimum information needed
+    for rollback and must be redacted before persistence.
+
+### 8.6 Risk policy
+
+  -----------------------------------------------------------------------
+  Risk                                Policy
+  ----------------------------------- -----------------------------------
+  ReadOnly                            No authorization prompt
+
+  Low                                 User confirms plan; agent policy
+                                      may allow standard Polkit
+
+  Moderate                            Explicit authorization and clear
+                                      impact disclosure
+
+  High                                Explicit authorization, backup,
+                                      typed confirmation, recovery
+                                      guidance
+
+  Destructive                         Disabled by default; require
+                                      specialist workflow and stronger
+                                      safeguards
+  -----------------------------------------------------------------------
+
+High-risk and destructive operations must not be offered as automatic
+"fix all" actions. A global repair button may only execute individually
+approved low-risk steps after presenting the full plan.
+
+### 8.7 Backup contract
+
+Backups must be: - Created before mutation. - Stored under an
+application-owned directory with restrictive permissions. - Checksummed
+using SHA-256. - Bound to a resource identifier and transaction ID. -
+Tested for readability before the mutation. - Retained until transaction
+is terminal and retention policy permits deletion.
+
+A backup is not a rollback guarantee. The UI must explain limitations
+such as external state, hardware faults, package repository changes, and
+files that cannot be safely restored while in use.
+
+------------------------------------------------------------------------
+
+## 9. Error handling, logging, and observability
+
+### 9.1 Error-handling policy
+
+-   Use typed `AppError` across crate boundaries.
+-   Add context at boundaries; do not replace a useful error with a
+    generic string.
+-   UI receives safe messages, error code, retryability, and correlation
+    ID.
+-   Logs receive structured diagnostic context after redaction.
+-   Never log authorization tokens, passwords, secret environment
+    variables, full home paths, or unredacted network identifiers.
+-   A timeout is distinct from a permission error.
+-   Partial scan failure is represented as `CompletedWithErrors`, not
+    total failure.
+-   Repair verification failure is not reported as successful repair.
+
+### 9.2 Logging fields
+
+Every structured event SHOULD include:
+
+``` json
+{
+  "timestamp": "2026-01-01T12:00:00.000Z",
+  "level": "INFO",
+  "service": "linux-doctor-agent",
+  "version": "1.0.0",
+  "component": "repair_orchestrator",
+  "event": "operation_completed",
+  "correlation_id": "opaque-id",
+  "transaction_id": "opaque-id",
+  "operation_id": "systemd.user_service.restart",
+  "duration_ms": 1240,
+  "outcome": "success"
+}
+```
+
+Do not log raw command output by default. If a reviewed adapter needs
+stderr for debugging, cap output, redact it, and store it only in a
+local restricted diagnostic record.
+
+### 9.3 Correlation
+
+A scan ID correlates collector, rule, and finding events. A repair
+correlation ID links GUI approval, agent authorization, operation
+execution, verification, backup, rollback, and audit events. Correlation
+IDs are not secrets.
+
+### 9.4 User-facing recovery messages
+
+Every recoverable error should provide: 1. What failed. 2. Whether
+system state may have changed. 3. What Linux Doctor verified. 4. What
+the user can safely do next. 5. A link to relevant local help or
+reviewed knowledge, if available.
+
+Example:
+
+> The service restart request was accepted, but the service did not
+> become active during verification. No success is claimed. Linux Doctor
+> did not continue dependent steps. Review the service status and logs
+> before retrying.
+
+### 9.5 Crash handling
+
+-   Catch panics at process boundaries only to preserve diagnostics; do
+    not continue after a potentially corrupted invariant.
+-   The desktop app may restart without replaying privileged operations.
+-   The agent must recover its durable transaction journal before
+    accepting new mutations.
+-   Database corruption triggers read-only mode and a recovery/export
+    prompt; never silently recreate the database.
+
+------------------------------------------------------------------------
+
+## 10. Security implementation requirements
+
+1.  Root agent has a minimal dependency set and no network access by
+    default.
+2.  Desktop GUI runs unprivileged.
+3.  Polkit authorizes each privileged plan or narrowly scoped operation
+    set.
+4.  Authorization tokens are short-lived, in-memory, single-use where
+    practical, and bound to a plan digest.
+5.  Agent validates every argument against a strict schema and
+    operation-specific allowlist.
+6.  Filesystem operations use directory file descriptors and safe path
+    resolution; reject traversal and symlink escapes.
+7.  No shell interpolation. Prefer direct system APIs or fixed
+    executable plus fixed argument vector.
+8.  Package operations display exact package and transaction previews
+    before execution.
+9.  Playbooks are signed and signature-verified before use.
+10. AI-generated content is explanatory only. AI cannot mint operation
+    IDs, authorization tokens, or invoke repair operations directly.
+11. Remote knowledge is treated as untrusted content and cannot change
+    local operation registry.
+12. Security-sensitive audit events are append-only from the application
+    perspective.
+
+Threat-model review is required before enabling each new privileged
+operation.
+
+------------------------------------------------------------------------
+
+## 11. Module-by-module coding instructions
+
+### Phase 0 --- Build and quality foundation
+
+**Modules:** workspace, CI, formatting, linting, test fixtures.
+
+Tasks: 1. Create workspace and pin stable toolchain. 2. Configure
+`cargo fmt --check`, `cargo clippy -- -D warnings`, and `cargo test`. 3.
+Add dependency audit and license checks. 4. Define minimum supported
+Rust version and distribution matrix. 5. Add CI jobs for x86_64 and
+aarch64 where supported. 6. Establish code owners for privileged agent
+and operation registry.
+
+Exit criteria: clean reproducible build, CI blocks formatting/lint/test
+regressions.
+
+### Phase 1 --- Domain and contracts
+
+**Modules:** `ld-domain`, `ld-contracts`, `ld-config`.
+
+Tasks: 1. Implement identifiers, enums, domain structs, and
+serialization tests. 2. Add JSON schemas for all external DTOs. 3. Add
+protocol version negotiation and compatibility tests. 4. Implement
+configuration parsing with safe defaults. 5. Add redaction primitives
+and tests.
+
+Exit criteria: domain has no OS/GUI/database dependencies; all DTO
+examples round-trip.
+
+### Phase 2 --- Platform discovery and collectors
+
+**Modules:** `ld-platform`, `ld-capabilities`, `ld-collectors`.
+
+Tasks: 1. Parse `/etc/os-release` with robust fallback behavior. 2.
+Detect kernel, architecture, init system, and package manager
+availability. 3. Enumerate devices using sysfs and reviewed system APIs.
+4. Implement read-only collectors for OS, CPU, memory, storage capacity,
+services, audio, GPU, and network. 5. Apply output limits, timeouts, and
+cancellation. 6. Build fixtures for missing files, permission denial,
+malformed data, and unsupported platforms.
+
+Exit criteria: collectors do not mutate state; all collector errors are
+typed; tests run without requiring real hardware.
+
+### Phase 3 --- Diagnostic engine
+
+**Modules:** `ld-diagnostics`, `ld-rules`.
+
+Tasks: 1. Implement scan lifecycle and bounded scheduler. 2. Implement
+evidence freshness and schema validation. 3. Add declarative rule parser
+with allowlisted operators. 4. Implement rule registry and platform
+predicates. 5. Implement finding generation, confidence, limitations,
+and deduplication. 6. Add golden tests for each rule.
+
+Exit criteria: deterministic output for identical evidence;
+missing/stale evidence becomes unknown.
+
+### Phase 4 --- Persistence and reporting
+
+**Modules:** `ld-storage`, `ld-reporting`.
+
+Tasks: 1. Implement migration runner with checksum verification. 2.
+Implement SQLite connection pool and repository traits. 3. Persist
+scan/evidence/finding data transactionally. 4. Implement retention and
+backup behavior. 5. Build redacted report preview and export. 6. Add
+migration upgrade tests from every released schema version.
+
+Exit criteria: crash-safe persistence; migrations tested; report export
+has automated redaction tests.
+
+### Phase 5 --- Privileged agent foundation
+
+**Modules:** `ld-agent-protocol`, `ld-agent-client`, `ld-agent`.
+
+Tasks: 1. Implement D-Bus service and typed DTO decoding. 2. Add agent
+capability discovery and protocol version negotiation. 3. Integrate
+Polkit authorization using sender credentials. 4. Add request size
+limits, timeouts, and structured error mapping. 5. Implement durable
+transaction journal. 6. Add integration tests using a test D-Bus session
+and isolated VM.
+
+Exit criteria: no privileged method can mutate state without agent-side
+authorization and schema validation.
+
+### Phase 6 --- Operation registry and repair engine
+
+**Modules:** `ld-operation-registry`, `ld-playbooks`, `ld-repair`,
+`ld-backup`.
+
+Tasks: 1. Implement compiled operation registry. 2. Define JSON schemas
+for each operation argument set. 3. Implement preflight, execute,
+verify, rollback contracts. 4. Implement signed playbook validation and
+plan digest. 5. Implement transaction state machine and crash recovery.
+6. Implement backup creation, checksum, and restore tests. 7. Add fault
+injection at every transition.
+
+Exit criteria: each operation has a threat review, preflight tests,
+verification tests, and rollback tests or documented non-reversibility.
+
+### Phase 7 --- Desktop GUI
+
+**Modules:** `apps/desktop`, QML components, app-service facade.
+
+Tasks: 1. Build application shell and navigation. 2. Implement typed
+view models and event bridge. 3. Build overview, diagnostics, finding
+detail, hardware, and settings pages. 4. Build repair review and
+progress flows. 5. Add accessible labels, keyboard navigation, and
+screen-reader testing. 6. Add loading, empty, stale, unavailable, error,
+and cancellation states. 7. Test at common display scales and high-DPI
+settings.
+
+Exit criteria: all core user flows work without blocking UI; privileged
+changes always pass through plan review.
+
+### Phase 8 --- Knowledge, updates, and release
+
+**Modules:** `ld-knowledge`, packaging, update client.
+
+Tasks: 1. Implement HTTPS client and reviewed knowledge search. 2.
+Validate remote content schemas and signatures. 3. Implement opt-in
+redacted diagnostic upload. 4. Build distro packages and systemd/Polkit
+policy files. 5. Add SBOM, signing, reproducible-build checks, and
+release notes. 6. Run upgrade, uninstall, rollback, and offline tests.
+
+Exit criteria: packages install/uninstall cleanly; no network upload
+without consent; release artifacts are signed.
+
+------------------------------------------------------------------------
+
+## 12. Testing strategy and acceptance criteria
+
+### 12.1 Test layers
+
+  -----------------------------------------------------------------------
+  Layer                   Test style              Examples
+  ----------------------- ----------------------- -----------------------
+  Domain                  Unit/property           Serialization, state
+                                                  transitions, invariants
+
+  Collectors              Fixture/unit            Missing sysfs,
+                                                  malformed procfs,
+                                                  timeout
+
+  Rules                   Golden/property         Positive, negative,
+                                                  stale, unknown evidence
+
+  Storage                 Integration             Migrations, transaction
+                                                  rollback, corruption
+
+  Agent                   D-Bus integration       Polkit denial, invalid
+                                                  DTO, expired token
+
+  Operations              VM integration          Preflight, execution,
+                                                  verify, rollback
+
+  GUI                     Component/UI            Navigation, error
+                                                  states, accessibility
+
+  Release                 VM/system               Install, upgrade,
+                                                  uninstall, offline
+                                                  startup
+  -----------------------------------------------------------------------
+
+### 12.2 Mandatory repair fault-injection cases
+
+For every mutating operation, inject failure: - Before preflight. -
+After preflight but before authorization. - After authorization but
+before backup. - During backup. - Immediately before mutation. -
+Immediately after mutation. - During verification. - During rollback. -
+During agent shutdown/restart.
+
+Expected behavior must be explicit for each point. The agent must never
+blindly replay a mutation after restart.
+
+### 12.3 Initial release acceptance
+
+-   No arbitrary command execution interface exists.
+-   Every finding links to evidence and indicates confidence.
+-   Every scan indicates completed, skipped, failed, and unknown checks.
+-   No collector can block the GUI thread.
+-   Every privileged operation has schema validation, preflight,
+    authorization, audit, and verification.
+-   Reversible operations have tested rollback.
+-   Database migrations are checksum-verified and upgrade-tested.
+-   Reports are previewed and redacted before export/upload.
+-   User consent is required for remote diagnostics upload.
+-   UI never labels an unverified operation as repaired.
+
+------------------------------------------------------------------------
+
+## 13. Initial implementation backlog
+
+  ------------------------------------------------------------------------
+  ID               Work item                     Priority Depends on
+  ---------------- ---------------- --------------------- ----------------
+  TDD-001          Workspace and CI                    P0 ---
+                   baseline                               
+
+  TDD-002          Domain contracts                    P0 001
+                   and                                    
+                   serialization                          
+
+  TDD-003          SQLite                              P0 002
+                   migrations and                         
+                   repository                             
+
+  TDD-004          Platform                            P0 002
+                   discovery                              
+
+  TDD-005          Read-only system                    P0 004
+                   collectors                             
+
+  TDD-006          Scan scheduler                      P0 003, 005
+                   and lifecycle                          
+
+  TDD-007          Rule engine and                     P0 006
+                   first 10 rules                         
+
+  TDD-008          D-Bus agent                         P0 002
+                   read-only API                          
+
+  TDD-009          Qt/QML shell and                    P0 002
+                   overview                               
+
+  TDD-010          Finding detail                      P0 007, 009
+                   and evidence UI                        
+
+  TDD-011          Polkit                              P0 008
+                   authorization                          
+                   foundation                             
+
+  TDD-012          Operation                           P1 011
+                   registry and one                       
+                   low-risk                               
+                   operation                              
+
+  TDD-013          Repair plan                         P1 012
+                   review and                             
+                   transaction UI                         
+
+  TDD-014          Backup and                          P1 012
+                   rollback                               
+                   framework                              
+
+  TDD-015          Signed playbook                     P1 012
+                   validation                             
+
+  TDD-016          Community                           P2 007
+                   knowledge client                       
+
+  TDD-017          Redacted report                     P2 003, 016
+                   export/upload                          
+
+  TDD-018          Distribution                        P1 009, 011
+                   packaging and                          
+                   release pipeline                       
+  ------------------------------------------------------------------------
+
+Recommended first vertical slice: OS discovery → one read-only collector
+→ one deterministic rule → persisted finding → QML finding detail. Do
+not begin with a broad repair catalog. Prove evidence quality and
+end-to-end observability before adding privileged mutations.
+
+------------------------------------------------------------------------
+
+## 14. Open decisions requiring explicit ADRs
+
+  -----------------------------------------------------------------------
+  ADR                     Decision                Default proposal
+  ----------------------- ----------------------- -----------------------
+  ADR-001                 Minimum supported       Start with Ubuntu LTS
+                          distributions           and Fedora current
+                                                  supported release
+
+  ADR-002                 GUI bridge              Select one maintained
+                          implementation          Qt/Rust integration and
+                                                  pin it
+
+  ADR-003                 D-Bus serialization     Typed D-Bus structs
+                                                  where practical; JSON
+                                                  only for extensible
+                                                  payloads
+
+  ADR-004                 Agent activation        D-Bus/systemd
+                                                  activation; no
+                                                  always-running daemon
+                                                  unless required
+
+  ADR-005                 Playbook signing trust  Embedded release trust
+                          root                    key with rotation
+                                                  mechanism
+
+  ADR-006                 Remote knowledge        Reviewed and signed
+                          governance              content; community
+                                                  submissions are
+                                                  untrusted
+
+  ADR-007                 Telemetry               Disabled by default;
+                                                  explicit opt-in only
+
+  ADR-008                 Backup location and     Application state
+                          retention               directory with
+                                                  user-visible storage
+                                                  controls
+  -----------------------------------------------------------------------
+
+No open decision may be silently resolved in code if it changes security
+boundaries, supported distributions, data retention, or compatibility
+guarantees.
+
+------------------------------------------------------------------------
+
+## 15. Definition of done for an engineering module
+
+A module is complete only when: - Public types and behavior are
+documented. - Errors are typed and safe. - Unit and integration tests
+cover success and failure paths. - Timeouts, cancellation, and resource
+bounds are implemented where applicable. - Logs are structured and
+redacted. - Security review is completed if the module crosses a trust
+boundary or changes system state. - Compatibility and migration
+implications are documented. - UI-facing behavior has loading,
+unavailable, error, and success states. - CI passes on the supported
+build matrix.
+
+------------------------------------------------------------------------
+
+## Appendix A --- Initial Cargo workspace manifest
+
+``` toml
+[workspace]
+resolver = "2"
+members = [
+  "crates/ld-domain",
+  "crates/ld-contracts",
+  "crates/ld-config",
+  "crates/ld-platform",
+  "crates/ld-capabilities",
+  "crates/ld-collectors",
+  "crates/ld-diagnostics",
+  "crates/ld-rules",
+  "crates/ld-playbooks",
+  "crates/ld-repair",
+  "crates/ld-agent-protocol",
+  "crates/ld-agent-client",
+  "crates/ld-agent",
+  "crates/ld-operation-registry",
+  "crates/ld-backup",
+  "crates/ld-storage",
+  "crates/ld-reporting",
+  "crates/ld-knowledge",
+  "crates/ld-app-service",
+  "apps/desktop",
+  "apps/privileged-agent",
+]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "fs"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "serde"] }
+```
+
+Pin exact dependency versions in `Cargo.lock` for application builds.
+Review crate licenses, maintenance status, and supply-chain risk before
+adding dependencies.
+
+## Appendix B --- First vertical slice checklist
+
+-   [ ] Create workspace and CI.
+-   [ ] Implement `OsInfo`, `Evidence`, `Finding`, and `ScanSummary`.
+-   [ ] Parse `/etc/os-release` and kernel release without shelling out.
+-   [ ] Collect total memory and CPU model from bounded procfs/sysfs
+    reads.
+-   [ ] Persist scan, evidence, and finding in SQLite.
+-   [ ] Add rule `system.os.unsupported_distribution` with explicit
+    supported-platform policy.
+-   [ ] Add rule `system.memory.low_available` using a documented
+    threshold and confidence.
+-   [ ] Render findings in QML with severity, confidence, evidence, and
+    timestamp.
+-   [ ] Add tests for missing files, malformed content, stale evidence,
+    and database failure.
+-   [ ] Confirm the application starts and scans without root
+    privileges.
+
+**End of document.**
