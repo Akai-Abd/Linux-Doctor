@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- Addressed 11 review findings on `feat/tdd-tasks-2-5` (`46/46` tests passing):
+- Addressed 11 review findings on `feat/tdd-tasks-2-5` (`49/49` tests passing across 10 crates):
   - `ld-config`: Hardened `redact_text` for `authorization_token`/JSON-quoted/quoted secrets, `Basic` auth, PEM private keys, `/root/...` paths, hyphen-separated MACs, and RFC-compliant IPv6 (`::`, `%zone`, `::ffff:a.b.c.d`) validated with `std::net::Ipv6Addr`.
   - `ld-reporting`: Redacted JSON object keys, sensitive key-name values, `ev.key`/`ev.unit`, and added `LocalOnly` exclusion test coverage.
   - `ld-rules`: Removed `Box::leak` in `YamlRule` by returning borrowed `&str`/`Vec<&str>` from `DiagnosticRule`; rejected non-finite thresholds (`.nan`), contradictory `exists: false` + value comparisons, and undeclared `when` keys; guarded `not_equals` against mismatched JSON types.
@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `ld-diagnostics`: Counted `coverage.unknown_checks` after deduplication and added best-effort `finish_scan(Failed)` transition when persistence fails after `create_scan`.
 
 ### Added
-- Completed TDD Plan Tasks 2–5 on branch `feat/tdd-tasks-2-5` (`40/40` tests passing across 10 crates):
+- Completed TDD Plan Tasks 2–5 on `feat/tdd-tasks-2-5` (merged to `main`):
   - `crates/ld-contracts`: `RequestEnvelope`, `ApiResponseEnvelope`, `EventEnvelope`, `DiagnosticService`/`RepairService` traits, `1 MiB` size validation, and JSON schema (`schemas/request-envelope.schema.json`).
   - `crates/ld-config`: Offline-first TOML `AppConfig` (rejecting zero timeouts and `audit_retention_days < 180`) and `redact_text` masking home paths, IPv4/IPv6, MAC addresses, and secrets.
   - `crates/ld-capabilities`: `ModuleManifest`, `CompatibilityOutcome`, and `CapabilityRegistry`.
