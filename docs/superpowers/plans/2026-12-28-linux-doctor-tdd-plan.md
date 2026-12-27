@@ -137,17 +137,17 @@ Exact TDD §1.4 & Appendix A layout:
 - Consumes: `Collector`, `ScanRepository`, `Evidence`, `Finding`.
 - Produces: Bounded scheduler (`max(4, min(8, available_parallelism))`), freshness evaluator (TDD §7.3 table), allowlisted YAML rule evaluator (`equals`, `not_equals`, numeric comparisons, `exists`, `all`, `any`, `not`), `deduplication_key = hash(rule_id + normalized_device_id + stable_scope)`, calibrated `Confidence` (`High`/`Medium`/`Low` + mandatory limitations when `< High`), and `ScanCoverage`.
 
-- [ ] **Step 1: Write failing golden tests (positive, negative, missing, stale, malformed evidence)**
-  *(Partial: 2 Appendix B rules tested in `606b3c4`; `ld-diagnostics`, YAML parser, and 8 remaining rules pending.)*
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 1: Write failing golden tests (positive, negative, missing, stale, malformed evidence)**
+  *(Done: `rules_tests.rs`, `yaml_rules_tests.rs`, `diagnostics_tests.rs`.)*
+- [x] **Step 2: Run tests to verify failure**
   Run: `cargo test -p ld-diagnostics -p ld-rules`
-  Expected: FAIL.
-- [ ] **Step 3: Implement scheduler, freshness checks, rule parser, and first 10 rules**
-  Persist initial `Running` scan row before collectors start; emit incremental progress events. *(Partial: `system.os.unsupported_distribution` and `system.memory.low_available` done in `606b3c4`.)*
-- [ ] **Step 4: Run tests to verify pass**
+  Expected: FAIL. *(Verified RED on `ld-diagnostics` stubs.)*
+- [x] **Step 3: Implement scheduler, freshness checks, rule parser, and first 10 rules**
+  Persist initial `Running` scan row before collectors start; emit incremental progress events. *(Done: `ld-diagnostics`, `yaml.rs`, `rule.schema.json`, 8 YAML rules + 2 compiled rules = 10 total; incremental event bus lands with `ld-app-service`.)*
+- [x] **Step 4: Run tests to verify pass**
   Run: `cargo test -p ld-diagnostics -p ld-rules`
-  Expected: PASS.
-- [ ] **Step 5: Commit**
+  Expected: PASS. *(8/8 passed; clippy pedantic clean.)*
+- [x] **Step 5: Commit**
   `git add crates/ld-diagnostics crates/ld-rules rules && git commit -m "feat(tdd-006,tdd-007): implement scan scheduler, rule engine, and initial 10 rules"`
 
 ### Task 5: SQLite Migrations `0001`–`0003`, Repository & Reporting (Phase 4 / `TDD-003`, `TDD-017`)

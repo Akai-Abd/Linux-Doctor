@@ -1,0 +1,18 @@
+id: storage.mount.readonly_detected
+version: "1.0.0"
+category: storage
+requires:
+  - key: storage.readonly_mounts
+    max_age_seconds: 60
+when:
+  all:
+    - key: storage.readonly_mounts
+      not_equals: []
+severity: high
+confidence: high
+result: detected
+finding:
+  title: "Read-only filesystem mount detected"
+  summary: "One or more non-virtual filesystems are mounted read-only."
+  limitations:
+    - "Verify whether the mount is intentionally read-only before running offline recovery."

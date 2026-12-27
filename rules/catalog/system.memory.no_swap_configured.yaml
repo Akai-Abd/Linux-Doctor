@@ -1,0 +1,18 @@
+id: system.memory.no_swap_configured
+version: "1.0.0"
+category: cpu_memory
+requires:
+  - key: memory.swap_total_bytes
+    max_age_seconds: 5
+when:
+  all:
+    - key: memory.swap_total_bytes
+      equals: 0
+severity: info
+confidence: high
+result: detected
+finding:
+  title: "No swap space configured"
+  summary: "The kernel reported zero bytes of total swap space."
+  limitations:
+    - "Zero swap may be intentional on systems with ample physical RAM."

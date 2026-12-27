@@ -1,0 +1,22 @@
+id: gpu.drm.no_driver_bound
+version: "1.0.0"
+category: gpu_display
+requires:
+  - key: gpu.device_count
+    max_age_seconds: 600
+  - key: gpu.drivers_bound
+    max_age_seconds: 600
+when:
+  all:
+    - key: gpu.device_count
+      gt: 0
+    - key: gpu.drivers_bound
+      equals: []
+severity: high
+confidence: medium
+result: detected
+finding:
+  title: "GPU device has no bound kernel driver"
+  summary: "DRM card devices exist, but no kernel driver name was exposed via uevent."
+  limitations:
+    - "Some virtualized or restricted environments omit DRIVER in uevent."

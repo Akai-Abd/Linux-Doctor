@@ -1,0 +1,18 @@
+id: audio.alsa.no_cards_detected
+version: "1.0.0"
+category: audio
+requires:
+  - key: audio.alsa_cards_count
+    max_age_seconds: 60
+when:
+  all:
+    - key: audio.alsa_cards_count
+      equals: 0
+severity: medium
+confidence: medium
+result: detected
+finding:
+  title: "No ALSA sound cards detected"
+  summary: "The kernel did not report any ALSA sound cards in /proc/asound/cards."
+  limitations:
+    - "Does not distinguish missing hardware from missing driver/firmware or disabled device."

@@ -1,5 +1,7 @@
 //! Deterministic, side-effect-free diagnostic rules for Linux Doctor.
 
+pub mod yaml;
+
 use async_trait::async_trait;
 use ld_domain::{
     AppError, Confidence, Evidence, EvidenceId, Finding, FindingId, FindingStatus, ResultStatus,
@@ -356,14 +358,14 @@ impl DiagnosticRule for LowAvailableMemoryRule {
     }
 }
 
-fn latest_evidence<'a>(evidence: &'a [Evidence], key: &str) -> Option<&'a Evidence> {
+pub(crate) fn latest_evidence<'a>(evidence: &'a [Evidence], key: &str) -> Option<&'a Evidence> {
     evidence
         .iter()
         .filter(|ev| ev.key == key)
         .max_by_key(|ev| ev.observed_at)
 }
 
-fn unknown_finding(
+pub(crate) fn unknown_finding(
     context: &RuleContext,
     rule_id: &str,
     rule_version: &str,

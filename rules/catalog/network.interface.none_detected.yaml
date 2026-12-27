@@ -1,0 +1,18 @@
+id: network.interface.none_detected
+version: "1.0.0"
+category: network
+requires:
+  - key: network.interface_count
+    max_age_seconds: 30
+when:
+  all:
+    - key: network.interface_count
+      equals: 0
+severity: high
+confidence: high
+result: detected
+finding:
+  title: "No non-loopback network interfaces detected"
+  summary: "Only loopback was found in /proc/net/dev."
+  limitations:
+    - "Does not determine whether the adapter is physically absent, blocked, or missing firmware."

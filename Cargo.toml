@@ -7,6 +7,7 @@ members = [
     "crates/ld-platform",
     "crates/ld-capabilities",
     "crates/ld-collectors",
+    "crates/ld-diagnostics",
     "crates/ld-rules",
     "crates/ld-storage",
 ]
@@ -21,16 +22,20 @@ authors = ["Abdurrahman"]
 
 [workspace.dependencies]
 async-trait = "0.1"
+ld-collectors = { path = "crates/ld-collectors" }
 ld-config = { path = "crates/ld-config" }
 ld-contracts = { path = "crates/ld-contracts" }
 ld-domain = { path = "crates/ld-domain" }
 ld-platform = { path = "crates/ld-platform" }
+ld-rules = { path = "crates/ld-rules" }
+ld-storage = { path = "crates/ld-storage" }
 regex = "1"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_yaml_ng = "0.10"
 sha2 = "0.10"
-tokio = { version = "1", features = ["rt", "time", "macros"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 toml = "0.8"
 uuid = { version = "1", features = ["v4", "serde"] }
 
