@@ -111,17 +111,17 @@ Exact TDD §1.4 & Appendix A layout:
 - Consumes: `ld-domain`, `ld-config`.
 - Produces: `PlatformProvider::{os_info, enumerate_devices, capabilities}` (no shell-out for `/etc/os-release` & kernel release — Appendix B) and read-only `Collector::collect(&ScanRequest, &CollectorContext) -> Result<Vec<Evidence>, AppError>` with timeouts, output caps, and cancellation.
 
-- [ ] **Step 1: Write failing fixture tests (missing files, permission denial, malformed data, unsupported platform)**
-  *(Partial: `ld-platform` & `CpuMemoryCollector` done in `4701d11`; `ld-capabilities` and OS/storage/services/audio/gpu/network collectors pending.)*
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 1: Write failing fixture tests (missing files, permission denial, malformed data, unsupported platform)**
+  *(Done: `ld-platform`, `ld-capabilities`, and `ld-collectors` fixture tests.)*
+- [x] **Step 2: Run tests to verify failure**
   Run: `cargo test -p ld-platform -p ld-capabilities -p ld-collectors`
-  Expected: FAIL.
-- [ ] **Step 3: Implement `PlatformProvider`, capability detection, and read-only collectors**
-  No shell interpolation; fixed executable + fixed arg vector only inside reviewed adapters. *(Partial: `ld-platform` and `CpuMemoryCollector` done in `4701d11`.)*
-- [ ] **Step 4: Run tests to verify pass**
+  Expected: FAIL. *(Verified RED on `ld-capabilities` stubs.)*
+- [x] **Step 3: Implement `PlatformProvider`, capability detection, and read-only collectors**
+  No shell interpolation; fixed executable + fixed arg vector only inside reviewed adapters. *(Done: `os`, `cpu_mem`, `storage`, `services`, `audio`, `gpu`, `network`.)*
+- [x] **Step 4: Run tests to verify pass**
   Run: `cargo test -p ld-platform -p ld-capabilities -p ld-collectors`
-  Expected: PASS.
-- [ ] **Step 5: Commit**
+  Expected: PASS. *(18/18 passed; clippy pedantic clean.)*
+- [x] **Step 5: Commit**
   `git add crates/ld-platform crates/ld-capabilities crates/ld-collectors tests/fixtures && git commit -m "feat(tdd-004,tdd-005): add platform discovery and read-only collectors"`
 
 ### Task 4: Diagnostic Engine, Rule Parser & First 10 Rules (Phase 3 / `TDD-006`, `TDD-007`)

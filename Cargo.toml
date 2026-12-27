@@ -5,6 +5,7 @@ members = [
     "crates/ld-contracts",
     "crates/ld-config",
     "crates/ld-platform",
+    "crates/ld-capabilities",
     "crates/ld-collectors",
     "crates/ld-rules",
     "crates/ld-storage",

@@ -10,6 +10,12 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod system_collectors;
+pub use system_collectors::{
+    AudioCollector, GpuCollector, NetworkCollector, OsCollector, ServicesCollector,
+    StorageCollector,
+};
+
 /// Execution context passed to every collector run (TDD §3.2).
 #[derive(Debug, Clone)]
 pub struct CollectorContext {
@@ -282,6 +288,28 @@ fn parse_kib_to_bytes(raw_value: &str) -> Option<u64> {
     }
 }
 
+pub(crate) fn make_evidence_with_source(
+    scan_id: ScanId,
+    collector_id: &str,
+    key: &str,
+    value: serde_json::Value,
+    unit: Option<&str>,
+    observed_at: UnixMillis,
+    source: EvidenceSource,
+) -> Evidence {
+    Evidence {
+        id: EvidenceId::new(),
+        scan_id,
+        collector_id: collector_id.to_owned(),
+        key: key.to_owned(),
+        value,
+        unit: unit.map(str::to_owned),
+        observed_at,
+        source,
+        redaction: RedactionLevel::Public,
+    }
+}
+
 fn make_evidence(
     scan_id: ScanId,
     key: &str,
@@ -289,20 +317,18 @@ fn make_evidence(
     unit: Option<&str>,
     observed_at: UnixMillis,
 ) -> Evidence {
-    Evidence {
-        id: EvidenceId::new(),
+    make_evidence_with_source(
         scan_id,
-        collector_id: "system.cpu_memory".to_owned(),
-        key: key.to_owned(),
+        "system.cpu_memory",
+        key,
         value,
-        unit: unit.map(str::to_owned),
+        unit,
         observed_at,
-        source: EvidenceSource::Procfs,
-        redaction: RedactionLevel::Public,
-    }
+        EvidenceSource::Procfs,
+    )
 }
 
-fn now_unix_millis() -> UnixMillis {
+pub(crate) fn now_unix_millis() -> UnixMillis {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -311,7 +337,7 @@ fn now_unix_millis() -> UnixMillis {
     UnixMillis(millis)
 }
 
-fn collector_error(code: ErrorCode, message: &str, retryable: bool) -> AppError {
+pub(crate) fn collector_error(code: ErrorCode, message: &str, retryable: bool) -> AppError {
     AppError {
         code,
         message: message.to_owned(),

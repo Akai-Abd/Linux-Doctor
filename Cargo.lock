@@ -216,6 +216,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ld-capabilities"
+version = "0.1.0"
+dependencies = [
+ "ld-domain",
+ "ld-platform",
+]
+
+[[package]]
 name = "ld-collectors"
 version = "0.1.0"
 dependencies = [
