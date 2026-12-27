@@ -270,10 +270,10 @@ fn eval_condition(cond: &Condition, evidence: &[Evidence]) -> bool {
             {
                 return false;
             }
-            if let Some(unexpected) = &leaf.not_equals {
-                if !json_same_type(&ev.value, unexpected) || &ev.value == unexpected {
-                    return false;
-                }
+            if let Some(unexpected) = &leaf.not_equals
+                && (!json_same_type(&ev.value, unexpected) || &ev.value == unexpected)
+            {
+                return false;
             }
             if let Some(threshold) = leaf.gt
                 && ev

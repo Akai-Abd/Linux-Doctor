@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Upgraded `rusqlite` from `0.37` (`libsqlite3-sys 0.35.0`) to `0.44` (SQLite `3.54+`) to resolve `RUSTSEC-2026-0459` (`CVE-2026-119375`, uninitialized WAL page-cache memory exposure). Bumped workspace MSRV from `1.85` to `1.89` as required by the patched `rusqlite`/`libsqlite3-sys` releases.
+
 ### Fixed
 - Addressed 11 review findings on `feat/tdd-tasks-2-5` (`49/49` tests passing across 10 crates):
   - `ld-config`: Hardened `redact_text` for `authorization_token`/JSON-quoted/quoted secrets, `Basic` auth, PEM private keys, `/root/...` paths, hyphen-separated MACs, and RFC-compliant IPv6 (`::`, `%zone`, `::ffff:a.b.c.d`) validated with `std::net::Ipv6Addr`.

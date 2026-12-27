@@ -231,7 +231,7 @@ All canonical specifications and coverage-verified implementation plans live dir
 
 Once Phase 1 workspace scaffolding is complete, development uses:
 
-- **Toolchain:** Stable Rust `1.95.0` (edition `2024`, pinned in `rust-toolchain.toml`, MSRV `1.85`)
+- **Toolchain:** Stable Rust `1.95.0` (edition `2024`, pinned in `rust-toolchain.toml`, MSRV `1.89`)
 - **Desktop UI:** Qt 6 / QML development libraries (`ADR-006`)
 - **System deps:** SQLite 3, D-Bus, Polkit, `systemd` (initial target)
 - **Runtime state dir:** `$XDG_STATE_HOME/linux-doctor/` (defaults to `~/.local/state/linux-doctor/`)
