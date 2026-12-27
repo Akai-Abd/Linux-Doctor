@@ -1,0 +1,1139 @@
+//! Minimal privileged agent core, Polkit boundary, capability tokens, durable journal, and D-Bus server (`ADR-002`, `ADR-003`, `ADR-011`).
+
+use async_trait::async_trait;
+use ld_agent_protocol::{
+    AgentAuditEvent, AgentInfoResponse, AuditPage, AuditQueryRequest, AuthorizePlanRequest,
+    AuthorizePlanResponse, CheckOperationRequest, CheckOperationResponse, ExecuteOperationRequest,
+    ExecuteOperationResponse, MAX_PAYLOAD_BYTES, MAX_PLAN_OPERATIONS, MAX_SNAPSHOT_CATEGORIES,
+    PROTOCOL_VERSION, ResponseEnvelope, RollbackOperationRequest, SnapshotRequest,
+    TransactionIdRequest, VerifyOperationRequest, decode_request, is_valid_operation_id,
+    is_valid_plan_digest,
+};
+use ld_domain::{AppError, ErrorCode, RepairRisk};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
+use uuid::Uuid;
+
+/// Monotonic capability token lifetime (`60 seconds`, in-memory only).
+const TOKEN_TTL: Duration = Duration::from_secs(60);
+/// Maximum concurrent active capability tokens (`DoS` cap).
+const MAX_ACTIVE_TOKENS: usize = 64;
+/// Maximum retained audit events in the ring buffer (`DoS` cap).
+const MAX_AUDIT_EVENTS: usize = 1_000;
+/// Maximum audit page size returned per D-Bus call.
+const MAX_AUDIT_PAGE_LIMIT: usize = 200;
+/// Maximum concurrent in-flight D-Bus calls handled by the agent.
+const MAX_CONCURRENT_REQUESTS: usize = 16;
+/// Maximum journal file size read on startup (`16 MiB`).
+const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum single journal line length (`16 KiB`).
+const MAX_JOURNAL_LINE_BYTES: u64 = 16 * 1024;
+/// Maximum journal entries loaded into memory.
+const MAX_JOURNAL_ENTRIES: usize = 10_000;
+
+/// Static metadata describing a compiled, allowlisted privileged operation (`ADR-003`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationSpec {
+    /// Stable lowercase ASCII operation ID (e.g., `"systemd.user_service.restart"`).
+    pub id: String,
+    /// Explicit Polkit action ID (never inferred via prefix heuristic).
+    pub polkit_action_id: String,
+    /// Canonical risk classification.
+    pub risk: RepairRisk,
+    /// Whether a verified backup is required prior to execution.
+    pub requires_backup: bool,
+}
+
+/// Short-lived Polkit authorization decision returned by an [`Authorizer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthorizationDecision {
+    /// Caller is authorized for the requested action.
+    Authorized,
+    /// Caller was denied authorization.
+    Denied,
+}
+
+/// Abstraction over Polkit caller authorization using bus-daemon sender identity.
+#[async_trait]
+pub trait Authorizer: Send + Sync {
+    /// Evaluates whether bus-verified `bus_sender` is permitted to perform `action_id`.
+    async fn authorize(&self, bus_sender: &str, action_id: &str) -> AuthorizationDecision;
+}
+
+/// Fail-closed default authorizer rejecting every privileged mutation when Polkit is absent.
+#[derive(Debug, Default)]
+pub struct DenyAllAuthorizer;
+
+#[async_trait]
+impl Authorizer for DenyAllAuthorizer {
+    async fn authorize(&self, _bus_sender: &str, _action_id: &str) -> AuthorizationDecision {
+        AuthorizationDecision::Denied
+    }
+}
+
+/// Durable journal record tracking in-flight operation state without secrets or capability tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalEntry {
+    /// Transaction identifier.
+    pub transaction_id: String,
+    /// Step identifier.
+    pub step_id: String,
+    /// Allowlisted operation identifier.
+    pub operation_id: String,
+    /// Persisted state (`"executing"`, `"needs_recovery"`, `"succeeded"`, `"failed"`, `"cancelled"`).
+    pub state: String,
+    /// Event timestamp (UTC Unix milliseconds).
+    pub updated_at_ms: i64,
+    /// Bus-daemon-verified owner sender identity (for cross-user authorization).
+    #[serde(default)]
+    pub owner_sender: String,
+}
+
+#[derive(Debug, Clone)]
+struct CapabilityToken {
+    bus_sender: String,
+    plan_digest: String,
+    operation_ids: HashSet<String>,
+    expires_at: Instant,
+}
+
+struct AgentState {
+    journal_path: PathBuf,
+    journal: Vec<JournalEntry>,
+    tokens: HashMap<String, CapabilityToken>,
+    audit: VecDeque<AgentAuditEvent>,
+}
+
+/// Core privileged-agent service enforcing compiled allowlist, Polkit auth, monotonic single-use
+/// tokens, `O_NOFOLLOW` journal recovery, bounded buffers, and caller-scoped queries.
+#[derive(Clone)]
+pub struct AgentCore {
+    authorizer: Arc<dyn Authorizer>,
+    registry: Arc<HashMap<String, OperationSpec>>,
+    state: Arc<Mutex<AgentState>>,
+}
+
+impl AgentCore {
+    /// Creates an [`AgentCore`] with **zero** registered operations (production foundation).
+    ///
+    /// # Errors
+    ///
+    /// Returns `DatabaseUnavailable` if the journal directory/file fails `O_NOFOLLOW`/ownership checks.
+    pub fn new(journal_path: PathBuf, authorizer: Arc<dyn Authorizer>) -> Result<Self, AppError> {
+        Self::with_operations(journal_path, authorizer, Vec::new())
+    }
+
+    /// Creates an [`AgentCore`] with an explicit compiled allowlist of [`OperationSpec`] entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DatabaseUnavailable` if journal setup/recovery fails, or `InvalidArgument` on invalid spec IDs.
+    pub fn with_operations(
+        journal_path: PathBuf,
+        authorizer: Arc<dyn Authorizer>,
+        specs: Vec<OperationSpec>,
+    ) -> Result<Self, AppError> {
+        let mut registry = HashMap::with_capacity(specs.len());
+        for spec in specs {
+            if !is_valid_operation_id(&spec.id) || spec.polkit_action_id.trim().is_empty() {
+                return Err(agent_error(
+                    ErrorCode::InvalidArgument,
+                    "Registered operation spec has invalid ID or empty Polkit action ID.",
+                ));
+            }
+            registry.insert(spec.id.clone(), spec);
+        }
+
+        ensure_private_journal(&journal_path)?;
+        let mut journal = load_journal(&journal_path)?;
+        let now = now_unix_millis();
+
+        let mut latest_by_step: Vec<((String, String), JournalEntry)> = Vec::new();
+        let mut latest_idx: HashMap<(String, String), usize> = HashMap::new();
+        for entry in &journal {
+            let key = (entry.transaction_id.clone(), entry.step_id.clone());
+            if let Some(&idx) = latest_idx.get(&key) {
+                latest_by_step[idx].1 = entry.clone();
+            } else {
+                latest_idx.insert(key.clone(), latest_by_step.len());
+                latest_by_step.push((key, entry.clone()));
+            }
+        }
+
+        let mut recovered = Vec::new();
+        for (_, entry) in latest_by_step {
+            if entry.state == "executing" {
+                let rec = JournalEntry {
+                    state: "needs_recovery".to_owned(),
+                    updated_at_ms: now,
+                    ..entry
+                };
+                append_journal_entry(&journal_path, &rec)?;
+                recovered.push(rec);
+            }
+        }
+        journal.extend(recovered);
+
+        Ok(Self {
+            authorizer,
+            registry: Arc::new(registry),
+            state: Arc::new(Mutex::new(AgentState {
+                journal_path,
+                journal,
+                tokens: HashMap::new(),
+                audit: VecDeque::with_capacity(MAX_AUDIT_EVENTS.min(128)),
+            })),
+        })
+    }
+
+    /// Returns static agent metadata and currently registered allowlisted operation IDs.
+    pub fn get_agent_info(&self) -> AgentInfoResponse {
+        let mut capabilities: Vec<String> = self.registry.keys().cloned().collect();
+        capabilities.sort();
+        AgentInfoResponse {
+            protocol_version: PROTOCOL_VERSION,
+            agent_version: env!("CARGO_PKG_VERSION").to_owned(),
+            capabilities,
+        }
+    }
+
+    /// Returns bounded read-only system snapshot placeholder (no shell execution).
+    ///
+    /// # Errors
+    /// Returns [`ErrorCode::InvalidArgument`] if `categories` exceeds the limit or contains invalid identifiers.
+    pub fn get_system_snapshot(&self, categories: &[String]) -> Result<Value, AppError> {
+        if categories.len() > MAX_SNAPSHOT_CATEGORIES
+            || categories.iter().any(|c| !is_valid_operation_id(c))
+        {
+            return Err(agent_error(
+                ErrorCode::InvalidArgument,
+                "Snapshot categories exceed limits or contain invalid characters.",
+            ));
+        }
+        Ok(json!({
+            "requested_categories": categories,
+            "operations_registered": self.registry.len(),
+            "mode": if self.registry.is_empty() { "foundation_read_only" } else { "allowlisted_ops" }
+        }))
+    }
+
+    /// Validates an operation ID strictly against the compiled allowlist (non-mutating).
+    pub fn check_operation(&self, req: &CheckOperationRequest) -> CheckOperationResponse {
+        if !is_valid_operation_id(&req.operation_id) {
+            return CheckOperationResponse {
+                allowed: false,
+                risk: RepairRisk::Critical,
+                reasons: vec!["Invalid operation identifier format.".to_owned()],
+                requires_backup: true,
+            };
+        }
+        if let Some(spec) = self.registry.get(&req.operation_id) {
+            return CheckOperationResponse {
+                allowed: true,
+                risk: spec.risk,
+                reasons: Vec::new(),
+                requires_backup: spec.requires_backup,
+            };
+        }
+        CheckOperationResponse {
+            allowed: false,
+            risk: RepairRisk::Critical,
+            reasons: vec![format!(
+                "Operation '{}' is not registered in the privileged agent allowlist.",
+                req.operation_id
+            )],
+            requires_backup: true,
+        }
+    }
+
+    /// Authorizes a plan digest + exact allowlisted operation set via explicit Polkit action IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidArgument`, `UnsafeOperation`, `NotFound`, `PermissionDenied`, or `RateLimited`.
+    pub async fn authorize_plan(
+        &self,
+        bus_sender: &str,
+        req: &AuthorizePlanRequest,
+    ) -> Result<AuthorizePlanResponse, AppError> {
+        validate_sender(bus_sender)?;
+        if !is_valid_plan_digest(&req.plan_digest) {
+            return Err(agent_error(
+                ErrorCode::InvalidArgument,
+                "plan_digest must be canonical 'sha256:<64 lowercase hex>'.",
+            ));
+        }
+        if req.operation_ids.is_empty() || req.operation_ids.len() > MAX_PLAN_OPERATIONS {
+            return Err(agent_error(
+                ErrorCode::InvalidArgument,
+                "operation_ids must contain 1..=64 entries.",
+            ));
+        }
+
+        // Strict allowlist lookup BEFORE calling Polkit or recording unbounded strings.
+        let mut unique_ops = HashSet::with_capacity(req.operation_ids.len());
+        let mut specs = Vec::with_capacity(req.operation_ids.len());
+        for op_id in &req.operation_ids {
+            if !is_valid_operation_id(op_id) {
+                self.record_audit(bus_sender, "authorization.invalid_op", None, "rejected");
+                return Err(agent_error(
+                    ErrorCode::UnsafeOperation,
+                    "Operation ID failed strict ASCII allowlist format check.",
+                ));
+            }
+            let Some(spec) = self.registry.get(op_id) else {
+                self.record_audit(
+                    bus_sender,
+                    "authorization.unregistered",
+                    Some(op_id),
+                    "rejected",
+                );
+                return Err(agent_error(
+                    ErrorCode::NotFound,
+                    "Requested operation is not registered in the privileged agent allowlist.",
+                ));
+            };
+            if unique_ops.insert(op_id.clone()) {
+                specs.push(spec);
+            }
+        }
+
+        for spec in &specs {
+            if self
+                .authorizer
+                .authorize(bus_sender, &spec.polkit_action_id)
+                .await
+                != AuthorizationDecision::Authorized
+            {
+                self.record_audit(bus_sender, "authorization.denied", Some(&spec.id), "denied");
+                return Err(agent_error(
+                    ErrorCode::PermissionDenied,
+                    "Authorization was denied for this operation.",
+                ));
+            }
+        }
+
+        let token = Uuid::new_v4().to_string();
+        let now_instant = Instant::now();
+        let expires_at = now_instant + TOKEN_TTL;
+        let expires_at_ms = now_unix_millis()
+            .saturating_add(i64::try_from(TOKEN_TTL.as_millis()).unwrap_or(60_000));
+
+        let mut guard = self.lock_state()?;
+        guard.tokens.retain(|_, v| v.expires_at > now_instant);
+        if guard.tokens.len() >= MAX_ACTIVE_TOKENS {
+            return Err(agent_error(
+                ErrorCode::RateLimited,
+                "Too many active authorization capabilities; retry shortly.",
+            ));
+        }
+
+        guard.tokens.insert(
+            token.clone(),
+            CapabilityToken {
+                bus_sender: bus_sender.to_owned(),
+                plan_digest: req.plan_digest.clone(),
+                operation_ids: unique_ops,
+                expires_at,
+            },
+        );
+        for spec in &specs {
+            push_audit(
+                &mut guard.audit,
+                make_audit_event(
+                    bus_sender,
+                    "authorization.granted",
+                    Some(&spec.id),
+                    "allowed",
+                ),
+            );
+        }
+
+        Ok(AuthorizePlanResponse {
+            authorization_token: token,
+            expires_at_ms,
+        })
+    }
+
+    /// Revalidates sender, capability token, plan digest, and allowlist before executing an operation.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with `InvalidArgument`, `AuthorizationExpired`, `PermissionDenied`, or `NotFound`.
+    #[allow(clippy::unused_async)]
+    pub async fn execute_operation(
+        &self,
+        bus_sender: &str,
+        req: &ExecuteOperationRequest,
+    ) -> Result<ExecuteOperationResponse, AppError> {
+        validate_sender(bus_sender)?;
+        if !is_valid_operation_id(&req.operation_id) {
+            return Err(agent_error(
+                ErrorCode::UnsafeOperation,
+                "Invalid operation identifier format.",
+            ));
+        }
+        self.consume_and_verify_token(
+            bus_sender,
+            &req.authorization_token,
+            &req.plan_digest,
+            &req.operation_id,
+        )?;
+        self.record_audit(
+            bus_sender,
+            "operation.unregistered",
+            Some(&req.operation_id),
+            "rejected",
+        );
+        Err(agent_error(
+            ErrorCode::NotFound,
+            "No execution handlers are registered in this agent milestone.",
+        ))
+    }
+
+    /// Read-only postcondition verification check against the compiled allowlist.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UnsafeOperation` or `NotFound`.
+    pub fn verify_operation(&self, _tx_id: &str, op_id: &str) -> Result<bool, AppError> {
+        if !is_valid_operation_id(op_id) {
+            return Err(agent_error(
+                ErrorCode::UnsafeOperation,
+                "Invalid operation identifier format.",
+            ));
+        }
+        Err(agent_error(
+            ErrorCode::NotFound,
+            "Operation is not registered for verification.",
+        ))
+    }
+
+    /// Rolls back an authorized operation using a redacted handle.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed with `InvalidArgument`, `AuthorizationExpired`, `PermissionDenied`, or `NotFound`.
+    #[allow(clippy::unused_async)]
+    pub async fn rollback_operation(
+        &self,
+        bus_sender: &str,
+        req: &RollbackOperationRequest,
+    ) -> Result<(), AppError> {
+        validate_sender(bus_sender)?;
+        if !is_valid_operation_id(&req.operation_id) {
+            return Err(agent_error(
+                ErrorCode::UnsafeOperation,
+                "Invalid operation identifier format.",
+            ));
+        }
+        self.consume_and_verify_token(
+            bus_sender,
+            &req.authorization_token,
+            &req.plan_digest,
+            &req.operation_id,
+        )?;
+        self.record_audit(
+            bus_sender,
+            "rollback.unregistered",
+            Some(&req.operation_id),
+            "rejected",
+        );
+        Err(agent_error(
+            ErrorCode::NotFound,
+            "No rollback handlers are registered in this agent milestone.",
+        ))
+    }
+
+    /// Reads the recovered or live journal state for a transaction owned by `bus_sender`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidArgument` on empty sender.
+    pub fn get_operation_status(&self, bus_sender: &str, tx_id: &str) -> Result<Value, AppError> {
+        validate_sender(bus_sender)?;
+        let guard = self.lock_state()?;
+        let entries: Vec<&JournalEntry> = guard
+            .journal
+            .iter()
+            .filter(|e| e.transaction_id == tx_id && e.owner_sender == bus_sender)
+            .collect();
+        Ok(json!({ "transaction_id": tx_id, "entries": entries }))
+    }
+
+    /// Records an idempotent safe-boundary cancellation request for a transaction owned by `bus_sender`.
+    pub fn cancel_transaction(&self, bus_sender: &str, tx_id: &str) -> bool {
+        if validate_sender(bus_sender).is_err() {
+            return false;
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        let owned: Vec<&JournalEntry> = guard
+            .journal
+            .iter()
+            .filter(|e| e.transaction_id == tx_id && e.owner_sender == bus_sender)
+            .collect();
+        if owned.is_empty() {
+            return false;
+        }
+        let already_terminal = owned.iter().any(|e| {
+            matches!(
+                e.state.as_str(),
+                "cancelled" | "succeeded" | "failed" | "rolled_back"
+            )
+        });
+        if already_terminal {
+            return false;
+        }
+        let rec = JournalEntry {
+            transaction_id: tx_id.to_owned(),
+            step_id: "*".to_owned(),
+            operation_id: "transaction.cancel".to_owned(),
+            state: "cancelled".to_owned(),
+            updated_at_ms: now_unix_millis(),
+            owner_sender: bus_sender.to_owned(),
+        };
+        if append_journal_entry(&guard.journal_path, &rec).is_ok() {
+            guard.journal.push(rec);
+            push_audit(
+                &mut guard.audit,
+                make_audit_event(bus_sender, "transaction.cancelled", None, "allowed"),
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Returns a cursor-paginated slice of append-only audit events belonging to `bus_sender`.
+    pub fn get_audit_events(&self, bus_sender: &str, cursor: u64, limit: u32) -> AuditPage {
+        if validate_sender(bus_sender).is_err() {
+            return AuditPage {
+                items: Vec::new(),
+                next_cursor: None,
+            };
+        }
+        let Ok(guard) = self.state.lock() else {
+            return AuditPage {
+                items: Vec::new(),
+                next_cursor: None,
+            };
+        };
+        let owned: Vec<AgentAuditEvent> = guard
+            .audit
+            .iter()
+            .filter(|ev| ev.actor == bus_sender)
+            .cloned()
+            .collect();
+        let start = usize::try_from(cursor).unwrap_or(usize::MAX);
+        let page_size = usize::try_from(limit)
+            .unwrap_or(50)
+            .clamp(1, MAX_AUDIT_PAGE_LIMIT);
+        if start >= owned.len() {
+            return AuditPage {
+                items: Vec::new(),
+                next_cursor: None,
+            };
+        }
+        let end = start.saturating_add(page_size).min(owned.len());
+        let next_cursor = (end < owned.len()).then_some(u64::try_from(end).unwrap_or(0));
+        AuditPage {
+            items: owned[start..end].to_vec(),
+            next_cursor,
+        }
+    }
+
+    /// Lists all durable journal entries (including entries recovered as `"needs_recovery"`).
+    pub fn journal_entries(&self) -> Vec<JournalEntry> {
+        let Ok(guard) = self.state.lock() else {
+            return Vec::new();
+        };
+        guard.journal.clone()
+    }
+
+    /// Builds a D-Bus interface adapter bound to this [`AgentCore`].
+    pub fn into_dbus_interface(self) -> AgentDbusInterface {
+        AgentDbusInterface {
+            core: self,
+            concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+        }
+    }
+
+    fn consume_and_verify_token(
+        &self,
+        bus_sender: &str,
+        token: &str,
+        plan_digest: &str,
+        operation_id: &str,
+    ) -> Result<(), AppError> {
+        let now = Instant::now();
+        let mut guard = self.lock_state()?;
+        // Single-use removal prevents replay and brute-force oracle probing.
+        let Some(entry) = guard.tokens.remove(token) else {
+            push_audit(
+                &mut guard.audit,
+                make_audit_event(bus_sender, "authorization.invalid_token", None, "denied"),
+            );
+            return Err(agent_error(
+                ErrorCode::AuthorizationExpired,
+                "Authorization capability is missing, expired, or already used.",
+            ));
+        };
+        if now > entry.expires_at {
+            push_audit(
+                &mut guard.audit,
+                make_audit_event(bus_sender, "authorization.expired", None, "denied"),
+            );
+            return Err(agent_error(
+                ErrorCode::AuthorizationExpired,
+                "Authorization capability has expired.",
+            ));
+        }
+        if entry.bus_sender != bus_sender
+            || entry.plan_digest != plan_digest
+            || !entry.operation_ids.contains(operation_id)
+        {
+            push_audit(
+                &mut guard.audit,
+                make_audit_event(
+                    bus_sender,
+                    "authorization.mismatch",
+                    Some(operation_id),
+                    "denied",
+                ),
+            );
+            return Err(agent_error(
+                ErrorCode::PermissionDenied,
+                "Authorization capability does not match caller, plan digest, or operation.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn record_audit(&self, actor: &str, event_type: &str, op_id: Option<&str>, outcome: &str) {
+        if let Ok(mut guard) = self.state.lock() {
+            push_audit(
+                &mut guard.audit,
+                make_audit_event(actor, event_type, op_id, outcome),
+            );
+        }
+    }
+
+    fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, AgentState>, AppError> {
+        self.state
+            .lock()
+            .map_err(|_| agent_error(ErrorCode::InternalError, "Agent state lock poisoned."))
+    }
+}
+
+#[allow(missing_docs, clippy::unused_async)]
+mod dbus_iface {
+    use super::{
+        AgentCore, Arc, AuditQueryRequest, AuthorizePlanRequest, CheckOperationRequest, ErrorCode,
+        ExecuteOperationRequest, MAX_PAYLOAD_BYTES, RollbackOperationRequest, Semaphore,
+        SnapshotRequest, TransactionIdRequest, VerifyOperationRequest, agent_error, decode_request,
+        encode_err, encode_ok, header_sender, json,
+    };
+
+    /// `zbus` D-Bus object exposing the 10 canonical `ADR-011` methods and 3 signals.
+    pub struct AgentDbusInterface {
+        pub(super) core: AgentCore,
+        pub(super) concurrency: Arc<Semaphore>,
+    }
+
+    impl AgentDbusInterface {
+        fn try_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+            Arc::clone(&self.concurrency).try_acquire_owned().ok()
+        }
+    }
+
+    #[zbus::interface(name = "org.linuxdoctor.Agent1")]
+    impl AgentDbusInterface {
+        async fn get_agent_info(&self, raw_request: String) -> String {
+            let Some(_permit) = self.try_permit() else {
+                return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
+            };
+            match decode_request::<serde_json::Value>(&raw_request, MAX_PAYLOAD_BYTES) {
+                Ok(req) => encode_ok(req.request_id, self.core.get_agent_info()),
+                Err(err) => encode_err(err),
+            }
+        }
+
+        async fn get_system_snapshot(&self, raw_request: String) -> String {
+            let Some(_permit) = self.try_permit() else {
+                return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
+            };
+            match decode_request::<SnapshotRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
+                Ok(req) => match self.core.get_system_snapshot(&req.payload.categories) {
+                    Ok(val) => encode_ok(req.request_id, val),
+                    Err(err) => encode_err(err),
+                },
+                Err(err) => encode_err(err),
+            }
+        }
+
+        async fn check_operation(&self, raw_request: String) -> String {
+            let Some(_permit) = self.try_permit() else {
+                return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
+            };
+            match decode_request::<CheckOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
+                Ok(req) => encode_ok(req.request_id, self.core.check_operation(&req.payload)),
+                Err(err) => encode_err(err),
+            }
+        }
+
+        async fn authorize_plan(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            raw_request: String,
+        ) -> String {
+            let Some(_permit) = self.try_permit() else {
+                return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
+            };
+            let sender = header_sender(&header);
+            match decode_request::<AuthorizePlanRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
+                Ok(req) => match self.core.authorize_plan(&sender, &req.payload).await {
+                    Ok(data) => encode_ok(req.request_id, data),
+                    Err(err) => encode_err(err),
+                },
+                Err(err) => encode_err(err),
+            }
+        }
+
+        async fn execute_operation(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            raw_request: String,
+        ) -> String {
+            let Some(_permit) = self.try_permit() else {
+                return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
+            };
+            let sender = header_sender(&header);
+            match decode_request::<ExecuteOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
+                Ok(req) => match self.core.execute_operation(&sender, &req.payload).await {
+                    Ok(data) => encode_ok(req.request_id, data),
+                    Err(err) => encode_err(err),
+                },
+                Err(err) => encode_err(err),
+            }
+        }
+
+        async fn verify_operation(&self, raw_request: String) -> String {
+            let Some(_permit) = self.try_permit() else {
+                return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
+            };
+            match decode_request::<VerifyOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
+                Ok(req) => match self
+                    .core
+                    .verify_operation(&req.payload.transaction_id, &req.payload.operation_id)
+                {
+                    Ok(passed) => encode_ok(req.request_id, passed),
+                    Err(err) => encode_err(err),
+                },
+                Err(err) => encode_err(err),
+            }
+        }
+
+        async fn rollback_operation(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            raw_request: String,
+        ) -> String {
+            let Some(_permit) = self.try_permit() else {
+                return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
+            };
+            let sender = header_sender(&header);
+            match decode_request::<RollbackOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
+                Ok(req) => match self.core.rollback_operation(&sender, &req.payload).await {
+                    Ok(()) => encode_ok(req.request_id, json!({ "rolled_back": true })),
+                    Err(err) => encode_err(err),
+                },
+                Err(err) => encode_err(err),
+            }
+        }
+
+        async fn get_operation_status(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            raw_request: String,
+        ) -> String {
+            let Some(_permit) = self.try_permit() else {
+                return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
+            };
+            let sender = header_sender(&header);
+            match decode_request::<TransactionIdRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
+                Ok(req) => match self
+                    .core
+                    .get_operation_status(&sender, &req.payload.transaction_id)
+                {
+                    Ok(status) => encode_ok(req.request_id, status),
+                    Err(err) => encode_err(err),
+                },
+                Err(err) => encode_err(err),
+            }
+        }
+
+        async fn cancel_transaction(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            raw_request: String,
+        ) -> String {
+            let Some(_permit) = self.try_permit() else {
+                return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
+            };
+            let sender = header_sender(&header);
+            match decode_request::<TransactionIdRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
+                Ok(req) => encode_ok(
+                    req.request_id,
+                    self.core
+                        .cancel_transaction(&sender, &req.payload.transaction_id),
+                ),
+                Err(err) => encode_err(err),
+            }
+        }
+
+        async fn get_audit_events(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            raw_request: String,
+        ) -> String {
+            let Some(_permit) = self.try_permit() else {
+                return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
+            };
+            let sender = header_sender(&header);
+            match decode_request::<AuditQueryRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
+                Ok(req) => encode_ok(
+                    req.request_id,
+                    self.core
+                        .get_audit_events(&sender, req.payload.cursor, req.payload.limit),
+                ),
+                Err(err) => encode_err(err),
+            }
+        }
+
+        #[zbus(signal)]
+        async fn operation_progress(
+            emitter: &zbus::object_server::SignalEmitter<'_>,
+            transaction_id: &str,
+            step_id: &str,
+            phase: &str,
+            percent: u32,
+        ) -> zbus::Result<()>;
+
+        #[zbus(signal)]
+        async fn operation_completed(
+            emitter: &zbus::object_server::SignalEmitter<'_>,
+            transaction_id: &str,
+            result_json: &str,
+        ) -> zbus::Result<()>;
+
+        #[zbus(signal)]
+        async fn agent_state_changed(
+            emitter: &zbus::object_server::SignalEmitter<'_>,
+            state: &str,
+        ) -> zbus::Result<()>;
+    }
+}
+
+pub use dbus_iface::AgentDbusInterface;
+
+/// Re-exported audit event type for convenience.
+pub type AuditEventRecord = AgentAuditEvent;
+
+fn validate_sender(bus_sender: &str) -> Result<(), AppError> {
+    if bus_sender.trim().is_empty() {
+        return Err(agent_error(
+            ErrorCode::InvalidArgument,
+            "Verified D-Bus sender identity is required.",
+        ));
+    }
+    Ok(())
+}
+
+fn push_audit(buffer: &mut VecDeque<AgentAuditEvent>, event: AgentAuditEvent) {
+    if buffer.len() >= MAX_AUDIT_EVENTS {
+        buffer.pop_front();
+    }
+    buffer.push_back(event);
+}
+
+fn header_sender(header: &zbus::message::Header<'_>) -> String {
+    header
+        .sender()
+        .map_or_else(String::new, |s| s.as_str().to_owned())
+}
+
+fn encode_ok<T: Serialize>(request_id: String, data: T) -> String {
+    let env = ResponseEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id,
+        ok: true,
+        data: Some(data),
+        error: None,
+    };
+    serde_json::to_string(&env).unwrap_or_else(|_| {
+        r#"{"protocol_version":1,"request_id":"unknown","ok":false,"data":null,"error":{"code":"INTERNAL_ERROR","message":"Encoding failed.","retryable":false,"user_action":null,"correlation_id":"unknown","details":null}}"#
+            .to_owned()
+    })
+}
+
+fn encode_err(err: AppError) -> String {
+    let env: ResponseEnvelope<Value> = ResponseEnvelope {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: err.correlation_id.clone(),
+        ok: false,
+        data: None,
+        error: Some(err),
+    };
+    serde_json::to_string(&env).unwrap_or_else(|_| {
+        r#"{"protocol_version":1,"request_id":"unknown","ok":false,"data":null,"error":{"code":"INTERNAL_ERROR","message":"Encoding failed.","retryable":false,"user_action":null,"correlation_id":"unknown","details":null}}"#
+            .to_owned()
+    })
+}
+
+fn ensure_private_journal(path: &Path) -> Result<(), AppError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Journal path must include a parent directory.",
+            )
+        })?;
+
+    if !parent.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|_| {
+                agent_error(
+                    ErrorCode::DatabaseUnavailable,
+                    "Failed to create agent journal directory.",
+                )
+            })?;
+    }
+
+    // Open parent directory with O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC and inspect the FD.
+    let dir_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(parent)
+        .map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Journal directory failed O_NOFOLLOW safety check.",
+            )
+        })?;
+    let dir_meta = dir_file.metadata().map_err(|_| {
+        agent_error(
+            ErrorCode::DatabaseUnavailable,
+            "Failed to inspect journal directory metadata.",
+        )
+    })?;
+    if !dir_meta.is_dir() {
+        return Err(agent_error(
+            ErrorCode::DatabaseUnavailable,
+            "Journal parent is not a directory.",
+        ));
+    }
+    dir_file
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to enforce 0700 permissions on journal directory.",
+            )
+        })?;
+
+    let created = open_or_create_journal_file(path)?;
+    if created {
+        dir_file.sync_all().map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to fsync agent journal directory.",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn open_or_create_journal_file(path: &Path) -> Result<bool, AppError> {
+    let (file, created) = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
+        Ok(file) => (file, true),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)
+                .map_err(|_| {
+                    agent_error(
+                        ErrorCode::DatabaseUnavailable,
+                        "Journal file failed O_NOFOLLOW safety check (symlink rejected).",
+                    )
+                })?;
+            (file, false)
+        }
+        Err(_) => {
+            return Err(agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to open or create agent journal file safely.",
+            ));
+        }
+    };
+    verify_regular_file_fd(&file)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to enforce 0600 on journal file.",
+            )
+        })?;
+    Ok(created)
+}
+
+fn verify_regular_file_fd(file: &File) -> Result<(), AppError> {
+    let meta = file.metadata().map_err(|_| {
+        agent_error(
+            ErrorCode::DatabaseUnavailable,
+            "Failed to inspect journal file metadata.",
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(agent_error(
+            ErrorCode::DatabaseUnavailable,
+            "Agent journal is not a regular file.",
+        ));
+    }
+    if meta.len() > MAX_JOURNAL_BYTES {
+        return Err(agent_error(
+            ErrorCode::DatabaseUnavailable,
+            "Agent journal exceeded maximum safe size.",
+        ));
+    }
+    Ok(())
+}
+
+fn load_journal(path: &Path) -> Result<Vec<JournalEntry>, AppError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to open agent journal for recovery.",
+            )
+        })?;
+    verify_regular_file_fd(&file)?;
+
+    let mut reader = BufReader::new(file);
+    let mut entries = Vec::new();
+    let mut line_buf = String::new();
+    loop {
+        line_buf.clear();
+        let read = (&mut reader)
+            .take(MAX_JOURNAL_LINE_BYTES + 1)
+            .read_line(&mut line_buf)
+            .map_err(|_| {
+                agent_error(
+                    ErrorCode::DatabaseUnavailable,
+                    "Failed to read agent journal line.",
+                )
+            })?;
+        if read == 0 {
+            break;
+        }
+        if u64::try_from(read).unwrap_or(u64::MAX) > MAX_JOURNAL_LINE_BYTES {
+            return Err(agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Agent journal line exceeded maximum safe length.",
+            ));
+        }
+        let trimmed = line_buf.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if entries.len() >= MAX_JOURNAL_ENTRIES {
+            return Err(agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Agent journal exceeded maximum entry limit.",
+            ));
+        }
+        let parsed: JournalEntry = serde_json::from_str(trimmed).map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Agent journal contains malformed entry; refusing to replay mutations.",
+            )
+        })?;
+        entries.push(parsed);
+    }
+    Ok(entries)
+}
+
+fn append_journal_entry(path: &Path, entry: &JournalEntry) -> Result<(), AppError> {
+    let mut file = OpenOptions::new()
+        .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| agent_error(ErrorCode::DatabaseUnavailable, "Failed to open journal."))?;
+    verify_regular_file_fd(&file)?;
+    let encoded = serde_json::to_string(entry)
+        .map_err(|_| agent_error(ErrorCode::InternalError, "Failed to encode journal entry."))?;
+    writeln!(file, "{encoded}")
+        .and_then(|()| file.sync_data())
+        .map_err(|_| agent_error(ErrorCode::DatabaseUnavailable, "Failed to persist journal."))?;
+    Ok(())
+}
+
+fn make_audit_event(
+    actor: &str,
+    event_type: &str,
+    op_id: Option<&str>,
+    outcome: &str,
+) -> AgentAuditEvent {
+    AgentAuditEvent {
+        id: Uuid::new_v4().to_string(),
+        actor: actor.to_owned(),
+        event_type: event_type.to_owned(),
+        operation_id: op_id.map(str::to_owned),
+        outcome: outcome.to_owned(),
+        created_at_ms: now_unix_millis(),
+    }
+}
+
+fn now_unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn agent_error(code: ErrorCode, message: &str) -> AppError {
+    AppError {
+        code,
+        message: message.to_owned(),
+        retryable: false,
+        user_action: None,
+        correlation_id: "ld-agent".to_owned(),
+        details: None,
+    }
+}

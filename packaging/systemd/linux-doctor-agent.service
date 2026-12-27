@@ -1,0 +1,47 @@
+[Unit]
+Description=Linux Doctor Privileged Agent (on-demand D-Bus service)
+After=dbus.service
+Requires=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.linuxdoctor.Agent1
+ExecStart=/usr/libexec/linux-doctor/privileged-agent
+User=root
+Group=root
+UMask=0077
+StateDirectory=linux-doctor
+StateDirectoryMode=0700
+NoNewPrivileges=true
+CapabilityBoundingSet=
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectClock=true
+ProtectHostname=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=true
+KeyringMode=private
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictAddressFamilies=AF_UNIX
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=64M
+TasksMax=16
+LimitNOFILE=256
+# No network access by default (ADR-002, TDD §10 #1).
+# Add narrowly scoped capabilities/paths ONLY when a reviewed operation requires them.
+
+[Install]
+Alias=dbus-org.linuxdoctor.Agent1.service

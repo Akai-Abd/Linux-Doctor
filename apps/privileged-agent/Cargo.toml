@@ -1,0 +1,17 @@
+[package]
+name = "privileged-agent"
+description = "System D-Bus entry point for org.linuxdoctor.Agent1 (on-demand activation per ADR-002)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ld-agent.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
+zbus.workspace = true
+
+[lints]
+workspace = true

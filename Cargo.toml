@@ -11,6 +11,10 @@ members = [
     "crates/ld-rules",
     "crates/ld-storage",
     "crates/ld-reporting",
+    "crates/ld-agent-protocol",
+    "crates/ld-agent-client",
+    "crates/ld-agent",
+    "apps/privileged-agent",
 ]
 
 [workspace.package]
@@ -23,7 +27,11 @@ authors = ["Abdurrahman"]
 
 [workspace.dependencies]
 async-trait = "0.1"
+ld-agent = { path = "crates/ld-agent" }
+ld-agent-client = { path = "crates/ld-agent-client" }
+ld-agent-protocol = { path = "crates/ld-agent-protocol" }
 ld-collectors = { path = "crates/ld-collectors" }
+libc = "0.2"
 ld-config = { path = "crates/ld-config" }
 ld-contracts = { path = "crates/ld-contracts" }
 ld-domain = { path = "crates/ld-domain" }
@@ -39,6 +47,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 toml = "0.8"
 uuid = { version = "1", features = ["v4", "serde"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

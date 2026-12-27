@@ -1,0 +1,5 @@
+[D-BUS Service]
+Name=org.linuxdoctor.Agent1
+Exec=/usr/libexec/linux-doctor/privileged-agent
+User=root
+SystemdService=linux-doctor-agent.service

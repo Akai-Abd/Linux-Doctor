@@ -1,0 +1,22 @@
+[package]
+name = "ld-agent-client"
+description = "Unprivileged D-Bus client interface for org.linuxdoctor.Agent1."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+ld-agent-protocol.workspace = true
+ld-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+zbus.workspace = true
+
+[lints]
+workspace = true
