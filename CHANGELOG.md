@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Added `crates/ld-platform` with read-only, non-shelling-out host discovery (`PlatformProvider`, `LinuxPlatformProvider`, `PlatformCapabilities`), freedesktop `os-release` parser (with `/usr/lib/os-release` fallback), bounded UTF-8 file reader (`DEFAULT_MAX_FILE_BYTES = 256 KiB`), init-system & package-manager marker detection, and 7 fixture tests.
+- Added `crates/ld-collectors` with the `Collector` trait, `CollectorContext`, `CpuMemoryCollector` (`system.cpu_memory`), `parse_cpuinfo` (`x86_64` & `aarch64`), `parse_meminfo` (checked KiB-to-bytes conversion without fabricating missing fields), timeout enforcement, and 6 fixture tests.
 - Added canonical ADR suite in `docs/adr/` (`ADR-001` through `ADR-012` + `docs/adr/README.md` crosswalk) resolving cross-spec conflicts across workspace layout, domain enums/IDs/timestamps, SQLite schema, D-Bus/REST contracts, YAML playbooks, Qt 6/QML selection, WAL mode, and ADR numbering.
 - Added `.github/workflows/ci.yml` covering `rustfmt`, `clippy -D warnings`, `cargo test` on `x86_64` and `aarch64`, `ld-domain` runtime dependency isolation, and `rustsec/audit-check`.
 - Scaffolded Phase 1 Rust workspace (`Cargo.toml`, `rust-toolchain.toml` pinned to `1.95.0`, `rustfmt.toml`, `clippy.toml`) and implemented `crates/ld-domain` with canonical opaque UUID v4 IDs, `UnixMillis`, `SchemaVersion`, enums, domain structs, redacted `RepairApproval` `Debug` output, typed `AppError`/`ErrorCode`, and serialization contract tests.

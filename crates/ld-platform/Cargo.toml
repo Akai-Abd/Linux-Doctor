@@ -1,0 +1,21 @@
+[package]
+name = "ld-platform"
+description = "Read-only Linux OS, kernel, architecture, init system, package manager, and bounded file discovery for Linux Doctor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+ld-domain.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true

@@ -703,6 +703,8 @@ states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
 
 ### Phase 1 --- Foundation
 
+> **Implementation progress (2026-12-28):** Canonical ADRs (`docs/adr/`), CI, `crates/ld-domain`, read-only `crates/ld-platform` (`os-release`, kernel/arch, init, package-manager marker detection without shelling out), and bounded `crates/ld-collectors` (`CpuMemoryCollector` `procfs` reads) are implemented and unit/fixture-tested. GUI shell, SQLite storage, rule engine, and report export remain pending.
+
 -   Architecture and threat model
 -   GUI shell
 -   Distribution detection

@@ -33,7 +33,7 @@
 ---
 
 > [!NOTE]
-> **Project Status:** Phase 1 foundation has started — canonical ADRs ([docs/adr/](docs/adr/)), CI (`.github/workflows/ci.yml`), the pinned Rust workspace (`Cargo.toml`, `rust-toolchain.toml`), and `crates/ld-domain` are in place. Platform discovery, collectors, SQLite storage, the Qt 6/QML desktop app, and the privileged D-Bus agent are not yet implemented.
+> **Project Status:** Phase 1 vertical slice is in progress — canonical ADRs ([docs/adr/](docs/adr/)), CI (`.github/workflows/ci.yml`), `crates/ld-domain`, `crates/ld-platform` (read-only OS/kernel/arch/init/package-manager discovery without shelling out), and `crates/ld-collectors` (bounded `procfs` CPU model & memory reads) are implemented and tested. Rule evaluation, SQLite storage, the Qt 6/QML desktop app, and the privileged D-Bus agent are not yet implemented.
 
 > [!IMPORTANT]
 > **Operating Principle:** *Detect with evidence. Explain uncertainty. Repair only within verified boundaries. Preserve user data. Verify every result. Recover safely when a repair fails.*
@@ -217,7 +217,7 @@ All canonical specifications and coverage-verified implementation plans live dir
 | Phase | Milestone | Focus | Status |
 | :---: | :--- | :--- | :---: |
 | **0** | Specs &amp; Plans | PRD, SAD, SRS, TDD baseline + 4 coverage-verified plans + MIT license | ✅ Done |
-| **1** | Foundation | Reconcile ADR conflicts, Cargo workspace, CI, `ld-domain`, platform discovery, SQLite, GUI shell, report export | 🚧 In Progress |
+| **1** | Foundation | ADRs, CI, `ld-domain`, `ld-platform`, `ld-collectors` (CPU/mem) done; rule engine, SQLite, GUI shell, report export pending | 🚧 In Progress |
 | **2** | Core Diagnostics | CPU/memory, hardware, audio, storage, network, packages, services/logs, initial GPU/display | ⏳ Planned |
 | **3** | Safe Repair | Privileged D-Bus agent, Polkit, typed operation registry, signed playbooks, backup/rollback/verification | ⏳ Planned |
 | **4** | Advanced Recovery | System files, kernel/boot workflows, driver recovery, package downgrades, offline recovery guides | ⏳ Planned |
