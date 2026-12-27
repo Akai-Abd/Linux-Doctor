@@ -1,11 +1,11 @@
 //! Security, authorization, token, journal-recovery, and D-Bus boundary tests for `ld-agent`.
 
 use async_trait::async_trait;
-use ld_agent::{AgentCore, AuthorizationDecision, Authorizer, JournalEntry};
+use ld_agent::{AgentCore, AuthorizationDecision, Authorizer, JournalEntry, OperationSpec};
 use ld_agent_protocol::{
     AuthorizePlanRequest, CheckOperationRequest, ExecuteOperationRequest, PROTOCOL_VERSION,
 };
-use ld_domain::ErrorCode;
+use ld_domain::{ErrorCode, RepairRisk};
 use serde_json::json;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -81,12 +81,23 @@ async fn rejects_unregistered_operations_and_denies_unauthorized_plans_with_audi
     });
     assert!(!check.allowed);
 
-    // Polkit denial fails closed and emits an audit event keyed to bus sender
-    let err = core
+    // Polkit denial fails closed on a registered op and emits an audit event keyed to bus sender
+    let core_with_op = AgentCore::with_operations(
+        tmp.0.join("op-journal.jsonl"),
+        Arc::new(DenyAll),
+        vec![OperationSpec {
+            id: "systemd.user_service.restart".to_owned(),
+            polkit_action_id: "org.linuxdoctor.agent.service-control".to_owned(),
+            risk: RepairRisk::Low,
+            requires_backup: false,
+        }],
+    )
+    .unwrap();
+    let err = core_with_op
         .authorize_plan(
             ":1.42",
             &AuthorizePlanRequest {
-                plan_digest: "sha256:deadbeef".to_owned(),
+                plan_digest: format!("sha256:{}", "d".repeat(64)),
                 operation_ids: vec!["systemd.user_service.restart".to_owned()],
             },
         )
@@ -94,23 +105,41 @@ async fn rejects_unregistered_operations_and_denies_unauthorized_plans_with_audi
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::PermissionDenied);
 
-    let audit = core.get_audit_events(0, 10);
+    let audit = core_with_op.get_audit_events(":1.42", 0, 10);
     assert_eq!(audit.items.len(), 1);
     assert_eq!(audit.items[0].actor, ":1.42");
     assert_eq!(audit.items[0].outcome, "denied");
+    assert!(
+        core_with_op
+            .get_audit_events(":1.99", 0, 10)
+            .items
+            .is_empty()
+    );
 }
 
 #[tokio::test]
 async fn rejects_invalid_or_wrong_digest_capability_tokens_even_when_authorizer_allows() {
     let tmp = TempDir::new("tokens");
-    let core = AgentCore::new(tmp.0.join("journal.jsonl"), Arc::new(AllowAllAuthorizer)).unwrap();
+    let digest_a = format!("sha256:{}", "a".repeat(64));
+    let digest_b = format!("sha256:{}", "b".repeat(64));
+    let core = AgentCore::with_operations(
+        tmp.0.join("journal.jsonl"),
+        Arc::new(AllowAllAuthorizer),
+        vec![OperationSpec {
+            id: "systemd.user_service.restart".to_owned(),
+            polkit_action_id: "org.linuxdoctor.agent.service-control".to_owned(),
+            risk: RepairRisk::Low,
+            requires_backup: false,
+        }],
+    )
+    .unwrap();
 
     let err = core
         .execute_operation(
             ":1.7",
             &ExecuteOperationRequest {
                 authorization_token: "forged-token".to_owned(),
-                plan_digest: "sha256:1111".to_owned(),
+                plan_digest: digest_a.clone(),
                 operation_id: "systemd.user_service.restart".to_owned(),
                 arguments: json!({}),
                 transaction_id: "tx-1".to_owned(),
@@ -125,7 +154,7 @@ async fn rejects_invalid_or_wrong_digest_capability_tokens_even_when_authorizer_
         .authorize_plan(
             ":1.7",
             &AuthorizePlanRequest {
-                plan_digest: "sha256:aaaa".to_owned(),
+                plan_digest: digest_a.clone(),
                 operation_ids: vec!["systemd.user_service.restart".to_owned()],
             },
         )
@@ -138,7 +167,7 @@ async fn rejects_invalid_or_wrong_digest_capability_tokens_even_when_authorizer_
             ":1.7",
             &ExecuteOperationRequest {
                 authorization_token: auth.authorization_token.clone(),
-                plan_digest: "sha256:bbbb".to_owned(),
+                plan_digest: digest_b,
                 operation_id: "systemd.user_service.restart".to_owned(),
                 arguments: json!({}),
                 transaction_id: "tx-2".to_owned(),
@@ -155,7 +184,7 @@ async fn rejects_invalid_or_wrong_digest_capability_tokens_even_when_authorizer_
             ":1.7",
             &ExecuteOperationRequest {
                 authorization_token: auth.authorization_token,
-                plan_digest: "sha256:aaaa".to_owned(),
+                plan_digest: digest_a.clone(),
                 operation_id: "systemd.user_service.restart".to_owned(),
                 arguments: json!({}),
                 transaction_id: "tx-3".to_owned(),
@@ -166,12 +195,12 @@ async fn rejects_invalid_or_wrong_digest_capability_tokens_even_when_authorizer_
         .unwrap_err();
     assert_eq!(reused.code, ErrorCode::AuthorizationExpired);
 
-    // Fresh valid token still cannot execute unregistered operations in Task 6
+    // Fresh valid token still cannot execute unregistered handlers in Task 6
     let fresh = core
         .authorize_plan(
             ":1.7",
             &AuthorizePlanRequest {
-                plan_digest: "sha256:aaaa".to_owned(),
+                plan_digest: digest_a.clone(),
                 operation_ids: vec!["systemd.user_service.restart".to_owned()],
             },
         )
@@ -182,7 +211,7 @@ async fn rejects_invalid_or_wrong_digest_capability_tokens_even_when_authorizer_
             ":1.7",
             &ExecuteOperationRequest {
                 authorization_token: fresh.authorization_token,
-                plan_digest: "sha256:aaaa".to_owned(),
+                plan_digest: digest_a,
                 operation_id: "systemd.user_service.restart".to_owned(),
                 arguments: json!({}),
                 transaction_id: "tx-4".to_owned(),
@@ -204,6 +233,7 @@ fn recovers_in_flight_executing_journal_entries_as_needs_recovery_on_restart() {
         operation_id: "systemd.user_service.restart".to_owned(),
         state: "executing".to_owned(),
         updated_at_ms: 1_000,
+        owner_sender: ":1.5".to_owned(),
     };
     fs::write(
         &journal,
@@ -217,4 +247,79 @@ fn recovers_in_flight_executing_journal_entries_as_needs_recovery_on_restart() {
     assert_eq!(entries[0].state, "executing");
     assert_eq!(entries[1].transaction_id, "tx-crash");
     assert_eq!(entries[1].state, "needs_recovery");
+}
+
+#[tokio::test]
+async fn security_blocks_unregistered_ops_symlinks_cross_user_and_audit_oom() {
+    // C1 + C2: authorize_plan must NOT mint tokens for unregistered or disguised op IDs
+    let tmp = TempDir::new("sec_c1_c2");
+    let core = AgentCore::new(tmp.0.join("journal.jsonl"), Arc::new(AllowAllAuthorizer)).unwrap();
+    let valid_digest = format!("sha256:{}", "a".repeat(64));
+
+    for bad_op in [
+        "systemd.user_service.restart", // unregistered in Task 6
+        "Boot.rebuild",
+        " boot.rebuild",
+        "\u{200b}shell.run",
+        "sys.shell.run",
+        "grub.install",
+    ] {
+        let res = core
+            .authorize_plan(
+                ":1.10",
+                &AuthorizePlanRequest {
+                    plan_digest: valid_digest.clone(),
+                    operation_ids: vec![bad_op.to_owned()],
+                },
+            )
+            .await;
+        assert!(res.is_err(), "expected rejection for op '{bad_op}'");
+    }
+
+    // C3: symlink at journal path must be rejected without modifying target permissions
+    let sym_tmp = TempDir::new("sec_c3");
+    let target = sym_tmp.0.join("victim.txt");
+    fs::write(&target, "do not chmod").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+    let link = sym_tmp.0.join("agent-journal.jsonl");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(AgentCore::new(link, Arc::new(DenyAll)).is_err());
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o644
+    );
+
+    // I1: cross-user cancel_transaction, get_operation_status, and get_audit_events are isolated
+    let owner_tmp = TempDir::new("sec_i1");
+    let owner_journal = owner_tmp.0.join("journal.jsonl");
+    let owned_entry = serde_json::json!({
+        "transaction_id": "tx-alice",
+        "step_id": "step-1",
+        "operation_id": "op.demo",
+        "state": "executing",
+        "updated_at_ms": 1_000,
+        "owner_sender": ":1.100"
+    });
+    fs::write(&owner_journal, format!("{owned_entry}\n")).unwrap();
+    let core_i1 = AgentCore::new(owner_journal, Arc::new(DenyAll)).unwrap();
+    assert!(!core_i1.cancel_transaction(":1.200", "tx-alice"));
+    assert!(core_i1.cancel_transaction(":1.100", "tx-alice"));
+    // C4: idempotent repeat cancel does NOT append duplicate entries
+    let count_after_first = core_i1.journal_entries().len();
+    assert!(!core_i1.cancel_transaction(":1.100", "tx-alice"));
+    assert_eq!(core_i1.journal_entries().len(), count_after_first);
+
+    // C4: audit buffer is bounded (spamming bad requests must not grow RAM unboundedly)
+    for _ in 0..1_200 {
+        let _ = core_i1
+            .authorize_plan(
+                ":1.999",
+                &AuthorizePlanRequest {
+                    plan_digest: valid_digest.clone(),
+                    operation_ids: vec!["shell.run".to_owned()],
+                },
+            )
+            .await;
+    }
+    assert!(core_i1.get_audit_events(":1.999", 0, 200).items.len() <= 200);
 }

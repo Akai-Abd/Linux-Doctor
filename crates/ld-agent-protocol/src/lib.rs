@@ -195,11 +195,85 @@ pub struct AuditPage {
     pub next_cursor: Option<u64>,
 }
 
-/// Validates wire JSON size (bounded before full allocation), protocol version, and `request_id`.
+/// Maximum allowed `operation_id` length.
+pub const MAX_OPERATION_ID_LEN: usize = 128;
+/// Maximum allowed operations in a single plan authorization request.
+pub const MAX_PLAN_OPERATIONS: usize = 64;
+/// Maximum allowed categories in a snapshot request.
+pub const MAX_SNAPSHOT_CATEGORIES: usize = 32;
+
+/// Typed request payload for `GetSystemSnapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotRequest {
+    /// Diagnostic categories requested.
+    pub categories: Vec<String>,
+}
+
+/// Typed request payload for `VerifyOperation`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifyOperationRequest {
+    /// Transaction identifier.
+    pub transaction_id: String,
+    /// Allowlisted operation identifier.
+    pub operation_id: String,
+    /// Verification arguments.
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+/// Typed request payload for `GetOperationStatus` and `CancelTransaction`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransactionIdRequest {
+    /// Transaction identifier.
+    pub transaction_id: String,
+}
+
+/// Typed request payload for `GetAuditEvents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditQueryRequest {
+    /// Pagination cursor.
+    pub cursor: u64,
+    /// Requested page size.
+    pub limit: u32,
+}
+
+/// Validates a `request_id` against strict ASCII allowlist `[A-Za-z0-9._:-]` (`1..=128`).
+pub fn is_valid_request_id(request_id: &str) -> bool {
+    !request_id.is_empty()
+        && request_id.len() <= MAX_REQUEST_ID_LEN
+        && request_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// Validates an `operation_id` against strict lowercase ASCII allowlist `[a-z0-9._-]` (`1..=128`).
+pub fn is_valid_operation_id(op_id: &str) -> bool {
+    !op_id.is_empty()
+        && op_id.len() <= MAX_OPERATION_ID_LEN
+        && op_id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+/// Validates a canonical SHA-256 plan digest (`sha256:<64 lowercase hex chars>`).
+pub fn is_valid_plan_digest(digest: &str) -> bool {
+    digest.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// Validates wire JSON size (bounded before parsing), `request_id` (first!), and protocol version.
 ///
 /// # Errors
 ///
-/// Returns `InvalidArgument` on oversized input, malformed JSON, wrong version, or bad `request_id`.
+/// Returns `InvalidArgument` on oversized input, malformed JSON, bad `request_id`, or wrong version.
 pub fn decode_request<T: for<'de> Deserialize<'de>>(
     raw_json: &str,
     max_bytes: usize,
@@ -220,6 +294,16 @@ pub fn decode_request<T: for<'de> Deserialize<'de>>(
         )
     })?;
 
+    if !is_valid_request_id(&envelope.request_id) {
+        return Err(protocol_error(
+            ErrorCode::InvalidArgument,
+            &format!(
+                "request_id must match [A-Za-z0-9._:-] and be 1..={MAX_REQUEST_ID_LEN} bytes."
+            ),
+            "unknown",
+        ));
+    }
+
     if envelope.protocol_version != PROTOCOL_VERSION {
         return Err(protocol_error(
             ErrorCode::InvalidArgument,
@@ -228,14 +312,6 @@ pub fn decode_request<T: for<'de> Deserialize<'de>>(
                 envelope.protocol_version
             ),
             &envelope.request_id,
-        ));
-    }
-
-    if envelope.request_id.trim().is_empty() || envelope.request_id.len() > MAX_REQUEST_ID_LEN {
-        return Err(protocol_error(
-            ErrorCode::InvalidArgument,
-            &format!("request_id must be non-empty and at most {MAX_REQUEST_ID_LEN} bytes."),
-            "unknown",
         ));
     }
 

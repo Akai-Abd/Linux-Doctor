@@ -339,6 +339,7 @@ dependencies = [
  "async-trait",
  "ld-agent-protocol",
  "ld-domain",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
@@ -355,6 +356,8 @@ dependencies = [
  "ld-domain",
  "serde",
  "serde_json",
+ "tokio",
+ "uuid",
  "zbus",
 ]
 

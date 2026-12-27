@@ -53,6 +53,23 @@ fn decodes_valid_request_and_rejects_oversized_bad_version_or_bad_request_id() {
 }
 
 #[test]
+fn blocks_request_id_log_injection_and_oversized_reflection_on_bad_version() {
+    let injected = r#"{"protocol_version":1,"request_id":"req-1\nFAKE_AUDIT","payload":{"operation_id":"x","arguments":{}}}"#;
+    let err = decode_request::<CheckOperationRequest>(injected, MAX_PAYLOAD_BYTES).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert_eq!(err.correlation_id, "unknown");
+
+    let huge_id = "z".repeat(4096);
+    let bad_ver_huge = format!(
+        r#"{{"protocol_version":99,"request_id":"{huge_id}","payload":{{"operation_id":"x","arguments":{{}}}}}}"#
+    );
+    let err =
+        decode_request::<CheckOperationRequest>(&bad_ver_huge, MAX_PAYLOAD_BYTES).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert_eq!(err.correlation_id, "unknown");
+}
+
+#[test]
 fn unknown_enum_variants_fail_closed_and_tokens_are_redacted_in_debug() {
     assert!(serde_json::from_str::<RepairRisk>("\"shell_exec\"").is_err());
 

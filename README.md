@@ -33,7 +33,7 @@
 ---
 
 > [!NOTE]
-> **Project Status:** TDD Plan Tasks 1–6 are implemented (`feat/tdd-task-6-agent` for Task 6) — 14 workspace members (`54/54` tests passing), migrations `0001`–`0003`, 10 diagnostic rules, redacted report previews, and the **zero-mutation** `org.linuxdoctor.Agent1` D-Bus/Polkit foundation (`ld-agent-protocol`, `ld-agent-client`, `ld-agent`, `apps/privileged-agent`, hardened systemd/D-Bus/Polkit configs). Next up: `ld-operation-registry` / playbooks / repair engine (`Task 7`) and Qt 6/QML desktop Finding UI (`Task 8`, requires Qt 6 dev packages).
+> **Project Status:** TDD Plan Tasks 1–6 are implemented and merged on `main` — 14 workspace members (`56/56` tests passing), migrations `0001`–`0003`, 10 diagnostic rules, redacted report previews, and the **zero-mutation** `org.linuxdoctor.Agent1` D-Bus/Polkit foundation (`ld-agent-protocol`, `ld-agent-client`, `ld-agent`, `apps/privileged-agent`, hardened systemd/D-Bus/Polkit configs). Next up: `ld-operation-registry` / playbooks / repair engine (`Task 7`) and Qt 6/QML desktop Finding UI (`Task 8`, requires Qt 6 dev packages).
 
 > [!IMPORTANT]
 > **Operating Principle:** *Detect with evidence. Explain uncertainty. Repair only within verified boundaries. Preserve user data. Verify every result. Recover safely when a repair fails.*
@@ -219,7 +219,7 @@ All canonical specifications and coverage-verified implementation plans live dir
 | **0** | Specs &amp; Plans | PRD, SAD, SRS, TDD baseline + 4 coverage-verified plans + MIT license | ✅ Done |
 | **1** | Foundation | TDD Tasks 1–5 backend crates, migrations `0001`–`0003`, 10 rules & redacted reporting done; Qt 6/QML GUI shell pending | 🚧 In Progress |
 | **2** | Core Diagnostics | CPU/memory, hardware, audio, storage, network, packages, services/logs, initial GPU/display | ⏳ Planned |
-| **3** | Safe Repair | D-Bus/Polkit agent foundation (`Task 6`, zero mutating ops) done on `feat/tdd-task-6-agent`; operation registry, playbooks, backup/rollback pending | 🚧 In Progress |
+| **3** | Safe Repair | D-Bus/Polkit agent foundation (`Task 6`, zero mutating ops, security-hardened) merged; operation registry, playbooks, backup/rollback pending | 🚧 In Progress |
 | **4** | Advanced Recovery | System files, kernel/boot workflows, driver recovery, package downgrades, offline recovery guides | ⏳ Planned |
 | **5** | Intelligence | Root-cause correlation, local knowledge search, optional isolated AI assistant | ⏳ Planned |
 | **6** | Community Platform | Optional HTTPS REST API + PostgreSQL, sandbox testing, maintainer review &amp; deprecation workflow | ⏳ Planned |
