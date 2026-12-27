@@ -10,6 +10,7 @@ members = [
     "crates/ld-diagnostics",
     "crates/ld-rules",
     "crates/ld-storage",
+    "crates/ld-reporting",
 ]
 
 [workspace.package]

@@ -287,6 +287,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ld-reporting"
+version = "0.1.0"
+dependencies = [
+ "ld-config",
+ "ld-domain",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ld-rules"
 version = "0.1.0"
 dependencies = [

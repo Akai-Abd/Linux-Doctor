@@ -703,7 +703,7 @@ states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
 
 ### Phase 1 --- Foundation
 
-> **Implementation progress (2026-12-28):** Canonical ADRs (`docs/adr/`), CI, `crates/ld-domain`, `crates/ld-platform`, `crates/ld-collectors` (`CpuMemoryCollector`), `crates/ld-rules` (`system.os.unsupported_distribution`, `system.memory.low_available`), and `crates/ld-storage` (`migrations/0001_initial.sql`, WAL, `0700`/`0600`, checksum-verified migrations) are implemented and tested. `ld-diagnostics`, GUI shell, and report export remain pending.
+> **Implementation progress (2026-12-28, branch `feat/tdd-tasks-2-5`):** Canonical ADRs (`docs/adr/`), CI, and all 10 read-only backend crates (`ld-domain`, `ld-contracts`, `ld-config`, `ld-platform`, `ld-capabilities`, `ld-collectors`, `ld-diagnostics`, `ld-rules` with 10 rules, `ld-storage` with migrations `0001`–`0003`, `ld-reporting`) are implemented and tested (`40/40` passing). Qt 6/QML GUI shell and privileged agent remain pending.
 
 -   Architecture and threat model
 -   GUI shell

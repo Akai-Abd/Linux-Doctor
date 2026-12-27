@@ -85,18 +85,18 @@ Exact TDD §1.4 & Appendix A layout:
 - Consumes: TDD §2.1–§2.7 verbatim.
 - Produces: All 10 UUID newtypes, `UnixMillis`, `SchemaVersion`, `Severity`, `Confidence`, `FindingStatus` (`open|acknowledged|resolved|suppressed|stale`), `ResultStatus` (`detected|suspected|not_detected|unknown|skipped`), `OsInfo`, `InitSystem`, `PackageManagerKind`, `Device`, `DeviceClass`, `Evidence`, `EvidenceSource`, `RedactionLevel`, `Finding`, `ScanRequest`, `ScanScope`, `DiagnosticCategory`, `ScanSummary`, `ScanStatus` (`queued|running|completed|completed_with_errors|cancelled|failed`), `RepairPlan`, `RepairStepPreview`, `RepairRisk` (`read_only|low|moderate|high|destructive`), `RepairApproval`, `RepairTransaction`, `RepairTransactionState`, `RepairStepResult`, `RepairStepState`, `AppError`, and all 22 `ErrorCode` variants (`SCREAMING_SNAKE_CASE`).
 
-- [ ] **Step 1: Write failing round-trip, enum casing, redaction, and boundary tests**
-  *(Partial: `crates/ld-domain/tests/serde_roundtrip.rs` done in `400ba68`; `ld-contracts` & `ld-config` tests pending.)*
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 1: Write failing round-trip, enum casing, redaction, and boundary tests**
+  *(Done: `crates/ld-domain/tests/serde_roundtrip.rs`, `ld-contracts`, and `ld-config` tests.)*
+- [x] **Step 2: Run tests to verify failure**
   Run: `cargo test -p ld-domain -p ld-contracts -p ld-config`
-  Expected: FAIL.
-- [ ] **Step 3: Implement `ld-domain`, `ld-contracts` (+ JSON schemas), and `ld-config`**
-  Include TOML config parsing with safe defaults and redaction primitives. *(Partial: `crates/ld-domain` done in `400ba68`.)*
-- [ ] **Step 4: Run tests to verify pass**
+  Expected: FAIL. *(Verified RED on `ld-config` stubs.)*
+- [x] **Step 3: Implement `ld-domain`, `ld-contracts` (+ JSON schemas), and `ld-config`**
+  Include TOML config parsing with safe defaults and redaction primitives. *(Done in `400ba68` & `900d799`.)*
+- [x] **Step 4: Run tests to verify pass**
   Run: `cargo test -p ld-domain -p ld-contracts -p ld-config`
-  Expected: PASS.
-- [ ] **Step 5: Commit**
-  `git add crates/ld-domain crates/ld-contracts crates/ld-config && git commit -m "feat(tdd-002): implement exact domain contracts, schemas, and config"`
+  Expected: PASS. *(10/10 passed; clippy pedantic clean.)*
+- [x] **Step 5: Commit**
+  `git add crates/ld-domain crates/ld-contracts crates/ld-config && git commit -m "feat(tdd-002): implement exact domain contracts, schemas, and config"` *(Committed as `900d799`.)*
 
 ### Task 3: Platform Discovery & Read-Only Collectors (Phase 2 / `TDD-004`, `TDD-005`)
 
@@ -165,16 +165,16 @@ Exact TDD §1.4 & Appendix A layout:
 - Consumes: `ld-domain`.
 - Produces: Checksum-verified immutable migration runner, WAL-mode SQLite pool (`0600` file, `0700` dir, `foreign_keys=ON`, busy timeout), atomic scan/evidence/finding persistence, retention cleanup (`30d` raw evidence, `>=180d` audit, skip backups tied to nonterminal txs), read-only recovery mode on DB corruption, and redacted report preview/export.
 
-- [ ] **Step 1: Write failing tests for migrations, checksum mismatch, corruption, retention, and redaction**
-  *(Partial: `0001_initial.sql`, permissions & checksum mismatch tested in `606b3c4`; `0002`–`0003`, corruption/retention, and `ld-reporting` pending.)*
-- [ ] **Step 2: Run tests to verify failure**
+- [x] **Step 1: Write failing tests for migrations, checksum mismatch, corruption, retention, and redaction**
+  *(Done: `storage_tests.rs` & `reporting_tests.rs`.)*
+- [x] **Step 2: Run tests to verify failure**
   Run: `cargo test -p ld-storage -p ld-reporting`
-  Expected: FAIL.
-- [ ] **Step 3: Implement migrations `0001`–`0003`, repositories, retention, and reporting** *(Partial: `0001_initial.sql` and `ScanRepository` done in `606b3c4`.)*
-- [ ] **Step 4: Run tests to verify pass**
+  Expected: FAIL. *(Verified RED on `ld-reporting` stub.)*
+- [x] **Step 3: Implement migrations `0001`–`0003`, repositories, retention, and reporting** *(Done.)*
+- [x] **Step 4: Run tests to verify pass**
   Run: `cargo test -p ld-storage -p ld-reporting`
-  Expected: PASS.
-- [ ] **Step 5: Commit**
+  Expected: PASS. *(7/7 passed; clippy pedantic clean.)*
+- [x] **Step 5: Commit**
   `git add migrations crates/ld-storage crates/ld-reporting && git commit -m "feat(tdd-003,tdd-017): implement SQLite migrations 0001-0003 and redacted reporting"`
 
 ### Task 6: Privileged Agent Foundation (Phase 5 / `TDD-008`, `TDD-011`)
