@@ -725,6 +725,8 @@ states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
 
 ### Phase 3 --- Safe repair
 
+> **Implementation progress (2026-12-28, branch `feat/tdd-task-6-agent`):** Zero-mutation privileged agent foundation (`ld-agent-protocol`, `ld-agent-client`, `ld-agent`, `apps/privileged-agent`) and hardened systemd/D-Bus/Polkit policies are implemented and tested (`54/54` workspace tests). Real Polkit daemon integration, operation registry, signed playbooks, and backups remain pending.
+
 -   Privileged agent
 -   Polkit authorization
 -   Typed operation registry

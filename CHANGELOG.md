@@ -20,6 +20,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `ld-diagnostics`: Counted `coverage.unknown_checks` after deduplication and added best-effort `finish_scan(Failed)` transition when persistence fails after `create_scan`.
 
 ### Added
+- Completed TDD Plan Task 6 foundation on branch `feat/tdd-task-6-agent` (`54/54` workspace tests passing across 14 members; **zero mutating operations registered yet**):
+  - `crates/ld-agent-protocol`: Versioned `org.linuxdoctor.Agent1` DTOs (`ADR-011`), `decode_request` (`1 MiB` pre-parse limit, version check, `request_id` `1..=128`), and redacted `Debug` impls.
+  - `crates/ld-agent-client`: `AgentClient` trait and `DbusAgentClient` over `zbus` (`5.19`).
+  - `crates/ld-agent`: `AgentCore` with `Authorizer` trait, fail-closed `DenyAllAuthorizer`, bus-sender-verified caller identity, short-lived single-use in-memory capability tokens (burned on mismatch), append-only `0700`/`0600` recovery journal transitioning interrupted `"executing"` entries to `"needs_recovery"`, cursor-paginated audit events, and `zbus` `AgentDbusInterface` exposing all 10 canonical `ADR-011` methods + 3 signals.
+  - `apps/privileged-agent`: On-demand D-Bus system service binary failing closed until Polkit system auth and reviewed operations are wired.
+  - Hardened packaging configs: `packaging/systemd/linux-doctor-agent.service` (no network access, strict sandbox), `packaging/dbus/org.linuxdoctor.Agent1.conf`, and `packaging/polkit/org.linuxdoctor.agent.policy` (4 narrowly scoped actions).
 - Completed TDD Plan Tasks 2–5 on `feat/tdd-tasks-2-5` (merged to `main`):
   - `crates/ld-contracts`: `RequestEnvelope`, `ApiResponseEnvelope`, `EventEnvelope`, `DiagnosticService`/`RepairService` traits, `1 MiB` size validation, and JSON schema (`schemas/request-envelope.schema.json`).
   - `crates/ld-config`: Offline-first TOML `AppConfig` (rejecting zero timeouts and `audit_retention_days < 180`) and `redact_text` masking home paths, IPv4/IPv6, MAC addresses, and secrets.

@@ -1,0 +1,27 @@
+[Unit]
+Description=Linux Doctor Privileged Agent (on-demand D-Bus service)
+After=dbus.service
+Requires=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.linuxdoctor.Agent1
+ExecStart=/usr/libexec/linux-doctor/privileged-agent
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX
+ReadWritePaths=/var/lib/linux-doctor
+# No network access by default (ADR-002, TDD §10 #1).
+# Add narrowly scoped writable paths ONLY when a reviewed operation requires them.
+
+[Install]
+WantedBy=multi-user.target
