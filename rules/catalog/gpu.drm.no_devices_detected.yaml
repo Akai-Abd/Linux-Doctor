@@ -1,0 +1,18 @@
+id: gpu.drm.no_devices_detected
+version: "1.0.0"
+category: gpu_display
+requires:
+  - key: gpu.device_count
+    max_age_seconds: 600
+when:
+  all:
+    - key: gpu.device_count
+      equals: 0
+severity: medium
+confidence: medium
+result: detected
+finding:
+  title: "No DRM graphics devices detected"
+  summary: "No /sys/class/drm/card* interfaces were found."
+  limitations:
+    - "Expected on headless servers or VMs without DRM graphics."

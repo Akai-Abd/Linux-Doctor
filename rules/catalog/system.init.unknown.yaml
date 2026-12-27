@@ -1,0 +1,18 @@
+id: system.init.unknown
+version: "1.0.0"
+category: system
+requires:
+  - key: os.init_system
+    max_age_seconds: 86400
+when:
+  all:
+    - key: os.init_system
+      equals: "unknown"
+severity: low
+confidence: medium
+result: detected
+finding:
+  title: "Init system could not be identified"
+  summary: "Host init system did not match systemd, OpenRC, or SysVinit markers."
+  limitations:
+    - "Service-management diagnostics and repairs are disabled on unknown init systems."

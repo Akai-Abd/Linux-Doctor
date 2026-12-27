@@ -8,8 +8,8 @@ use ld_domain::{
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,8 +17,30 @@ use uuid::Uuid;
 
 /// Canonical initial migration SQL (`migrations/0001_initial.sql`).
 pub const MIGRATION_0001_SQL: &str = include_str!("../../../migrations/0001_initial.sql");
+/// Canonical knowledge & playbook cache migration SQL (`migrations/0002_knowledge_cache.sql`).
+pub const MIGRATION_0002_SQL: &str = include_str!("../../../migrations/0002_knowledge_cache.sql");
+/// Canonical repair integrity & retention migration SQL (`migrations/0003_repair_integrity.sql`).
+pub const MIGRATION_0003_SQL: &str = include_str!("../../../migrations/0003_repair_integrity.sql");
 
-const MIGRATIONS: &[(i64, &str)] = &[(1, MIGRATION_0001_SQL)];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, MIGRATION_0001_SQL),
+    (2, MIGRATION_0002_SQL),
+    (3, MIGRATION_0003_SQL),
+];
+
+/// Summary returned by [`SqliteStorage::run_retention_cleanup`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetentionReport {
+    /// Whether `PRAGMA integrity_check` reported `ok`.
+    pub integrity_ok: bool,
+    /// Number of expired `evidence_records` rows removed.
+    pub evidence_deleted: usize,
+    /// Number of expired `audit_events` rows removed.
+    pub audit_deleted: usize,
+}
+
+const MIN_AUDIT_RETENTION_DAYS: u32 = 180;
+const MILLIS_PER_DAY: i64 = 86_400_000;
 
 /// Repository contract for diagnostic scans, evidence, and findings (TDD §3.5).
 #[async_trait]
@@ -53,13 +75,19 @@ impl SqliteStorage {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|_| {
-                storage_error(
-                    ErrorCode::DatabaseUnavailable,
-                    "Failed to create database directory.",
-                    false,
-                )
-            })?;
+            if !parent.exists() {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|_| {
+                        storage_error(
+                            ErrorCode::DatabaseUnavailable,
+                            "Failed to create database directory.",
+                            false,
+                        )
+                    })?;
+            }
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|_| {
                 storage_error(
                     ErrorCode::DatabaseUnavailable,
@@ -69,6 +97,22 @@ impl SqliteStorage {
             })?;
         }
 
+        let existed = path.exists();
+        if !existed {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|_| {
+                    storage_error(
+                        ErrorCode::DatabaseUnavailable,
+                        "Failed to create local SQLite database file with 0600 permissions.",
+                        false,
+                    )
+                })?;
+        }
+
         let mut conn = Connection::open(path).map_err(|_| {
             storage_error(
                 ErrorCode::DatabaseUnavailable,
@@ -76,6 +120,14 @@ impl SqliteStorage {
                 false,
             )
         })?;
+
+        if !check_integrity_on_conn(&conn)? {
+            return Err(storage_error(
+                ErrorCode::DatabaseUnavailable,
+                "SQLite integrity check failed; refusing to modify database.",
+                false,
+            ));
+        }
 
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| {
             storage_error(
@@ -140,6 +192,141 @@ impl SqliteStorage {
             let _ = write!(&mut out, "{byte:02x}");
         }
         out
+    }
+
+    /// Returns applied migration version numbers in ascending order.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DatabaseUnavailable` on query failure.
+    pub fn applied_migrations(&self) -> Result<Vec<i64>, AppError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT version FROM schema_migrations ORDER BY version ASC")
+            .map_err(map_db_error)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, i64>(0))
+            .map_err(map_db_error)?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(map_db_error)
+    }
+
+    /// Runs `PRAGMA integrity_check` and returns `true` iff the database reports `"ok"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DatabaseUnavailable` if the check query fails.
+    pub fn integrity_check(&self) -> Result<bool, AppError> {
+        let conn = self.lock_conn()?;
+        check_integrity_on_conn(&conn)
+    }
+
+    /// Returns whether `table` contains `column` (for schema-invariant verification).
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidArgument` if `table` is empty or contains non-identifier characters.
+    pub fn table_has_column(&self, table: &str, column: &str) -> Result<bool, AppError> {
+        let mut bytes = table.bytes();
+        let valid_first = bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+        if !valid_first || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Err(storage_error(
+                ErrorCode::InvalidArgument,
+                "Invalid table identifier.",
+                false,
+            ));
+        }
+        let conn = self.lock_conn()?;
+        let pragma = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&pragma).map_err(map_db_error)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(map_db_error)?;
+        for col in rows {
+            if col.map_err(map_db_error)? == column {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Deletes expired evidence & audit rows only after a passing `PRAGMA integrity_check`.
+    ///
+    /// Holds a single connection lock across the integrity check and cleanup transaction.
+    /// Does not delete `backup_records`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidArgument` if `raw_evidence_days == 0` or `audit_days < 180`.
+    pub fn run_retention_cleanup(
+        &self,
+        now: UnixMillis,
+        raw_evidence_days: u32,
+        audit_days: u32,
+    ) -> Result<RetentionReport, AppError> {
+        if raw_evidence_days == 0 {
+            return Err(storage_error(
+                ErrorCode::InvalidArgument,
+                "Raw evidence retention window must be greater than zero days.",
+                false,
+            ));
+        }
+        if audit_days < MIN_AUDIT_RETENTION_DAYS {
+            return Err(storage_error(
+                ErrorCode::InvalidArgument,
+                "Audit retention window must be at least 180 days.",
+                false,
+            ));
+        }
+
+        let mut conn = self.lock_conn()?;
+        if !check_integrity_on_conn(&conn)? {
+            return Err(storage_error(
+                ErrorCode::DatabaseUnavailable,
+                "Retention cleanup aborted because database integrity check failed.",
+                false,
+            ));
+        }
+
+        let evidence_cutoff = now
+            .0
+            .saturating_sub(i64::from(raw_evidence_days).saturating_mul(MILLIS_PER_DAY));
+        let audit_cutoff = now
+            .0
+            .saturating_sub(i64::from(audit_days).saturating_mul(MILLIS_PER_DAY));
+
+        let tx = conn.transaction().map_err(map_db_error)?;
+        let evidence_deleted = tx
+            .execute(
+                "DELETE FROM evidence_records WHERE observed_at < ?1",
+                params![evidence_cutoff],
+            )
+            .map_err(map_db_error)?;
+        let audit_deleted = tx
+            .execute(
+                "DELETE FROM audit_events WHERE created_at < ?1",
+                params![audit_cutoff],
+            )
+            .map_err(map_db_error)?;
+        tx.execute(
+            "INSERT INTO retention_runs (id, ran_at, evidence_deleted, audit_deleted, integrity_ok)
+             VALUES (?1, ?2, ?3, ?4, 1)",
+            params![
+                Uuid::new_v4().to_string(),
+                now.0,
+                i64::try_from(evidence_deleted).unwrap_or(i64::MAX),
+                i64::try_from(audit_deleted).unwrap_or(i64::MAX),
+            ],
+        )
+        .map_err(map_db_error)?;
+        tx.commit().map_err(map_db_error)?;
+
+        Ok(RetentionReport {
+            integrity_ok: true,
+            evidence_deleted,
+            audit_deleted,
+        })
     }
 
     fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, AppError> {
@@ -462,6 +649,24 @@ impl ScanRepository for SqliteStorage {
         }
         Ok(findings)
     }
+}
+
+fn check_integrity_on_conn(conn: &Connection) -> Result<bool, AppError> {
+    let mut stmt = conn
+        .prepare("PRAGMA integrity_check;")
+        .map_err(map_db_error)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(map_db_error)?;
+    let mut seen_any = false;
+    for row in rows {
+        let msg = row.map_err(map_db_error)?;
+        seen_any = true;
+        if !msg.eq_ignore_ascii_case("ok") {
+            return Ok(false);
+        }
+    }
+    Ok(seen_any)
 }
 
 fn configure_connection(conn: &Connection, enable_wal: bool) -> Result<(), AppError> {

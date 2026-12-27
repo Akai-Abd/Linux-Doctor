@@ -7,7 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Addressed 11 review findings on `feat/tdd-tasks-2-5` (`49/49` tests passing across 10 crates):
+  - `ld-config`: Hardened `redact_text` for `authorization_token`/JSON-quoted/quoted secrets, `Basic` auth, PEM private keys, `/root/...` paths, hyphen-separated MACs, and RFC-compliant IPv6 (`::`, `%zone`, `::ffff:a.b.c.d`) validated with `std::net::Ipv6Addr`.
+  - `ld-reporting`: Redacted JSON object keys, sensitive key-name values, `ev.key`/`ev.unit`, and added `LocalOnly` exclusion test coverage.
+  - `ld-rules`: Removed `Box::leak` in `YamlRule` by returning borrowed `&str`/`Vec<&str>` from `DiagnosticRule`; rejected non-finite thresholds (`.nan`), contradictory `exists: false` + value comparisons, and undeclared `when` keys; guarded `not_equals` against mismatched JSON types.
+  - `ld-collectors`: Wrapped remaining 6 collectors in `spawn_blocking` + `tokio::time::timeout` with `timeout_ms > 0` validation; tightened ALSA card header matching; tracked `gpu.unbound_card_count` and propagated DRM/uevent errors instead of silently returning empty drivers.
+  - `ld-storage`: Created new DB dir (`0700`) and file (`0600`) with explicit creation modes; ran multi-row `PRAGMA integrity_check` on `open()` before migrations; held one lock across integrity check & retention cleanup; rejected `raw_evidence_days == 0` and empty table identifiers.
+  - `ld-diagnostics`: Counted `coverage.unknown_checks` after deduplication and added best-effort `finish_scan(Failed)` transition when persistence fails after `create_scan`.
+
 ### Added
+- Completed TDD Plan Tasks 2–5 on `feat/tdd-tasks-2-5` (merged to `main`):
+  - `crates/ld-contracts`: `RequestEnvelope`, `ApiResponseEnvelope`, `EventEnvelope`, `DiagnosticService`/`RepairService` traits, `1 MiB` size validation, and JSON schema (`schemas/request-envelope.schema.json`).
+  - `crates/ld-config`: Offline-first TOML `AppConfig` (rejecting zero timeouts and `audit_retention_days < 180`) and `redact_text` masking home paths, IPv4/IPv6, MAC addresses, and secrets.
+  - `crates/ld-capabilities`: `ModuleManifest`, `CompatibilityOutcome`, and `CapabilityRegistry`.
+  - `crates/ld-collectors`: Added `OsCollector`, `StorageCollector`, `ServicesCollector`, `AudioCollector`, `GpuCollector`, and `NetworkCollector` (all read-only, bounded, zero shell-outs).
+  - `crates/ld-rules`: Added declarative YAML parser (`serde_yaml_ng`, strictly allowlisted operators), `rules/schemas/rule.schema.json`, and 8 YAML rules in `rules/catalog/` (10 total initial rules).
+  - `crates/ld-diagnostics`: Added bounded async scan orchestrator (`max(4, min(8, available_parallelism))`), collector failure isolation (`ScanStatus::Partial`), deduplication, and `ScanCoverage`.
+  - `migrations/0002_knowledge_cache.sql` & `migrations/0003_repair_integrity.sql`: Added `knowledge_cache`, `playbook_cache`, repair indexes, and `retention_runs`.
+  - `crates/ld-storage`: Wired `0001`–`0003`, `applied_migrations`, `integrity_check`, `table_has_column`, corruption refusal without overwrite, and `run_retention_cleanup` (gated on integrity check & `>= 180d` audit retention).
+  - `crates/ld-reporting`: Added `build_redacted_report` reusing `ld-config::redact_text` and excluding non-public (`LocalOnly`/`Sensitive`) evidence values.
 - Added `migrations/0001_initial.sql` implementing all 15 canonical `ADR-010` SQLite tables (`INTEGER` Unix-ms timestamps, foreign keys enabled, hash-chained `audit_events`, and `repair_approvals` without any token column).
 - Added `crates/ld-rules` with the `DiagnosticRule` trait, `RuleContext`, freshness/deduplication helpers, and the first two Appendix B deterministic rules: `system.os.unsupported_distribution` (`24h` freshness) and `system.memory.low_available` (`5s` freshness, `<20%` medium / `<10%` high, missing/stale → `Unknown`, hardware disclaimer), plus golden tests.
 - Added `crates/ld-storage` with `ScanRepository`, `SqliteStorage` (bundled SQLite via `rusqlite`, `0700`/`0600` permissions, WAL mode, `busy_timeout = 5000`, transactional SHA-256 checksum-verified migrations refusing mismatch), and integration tests.

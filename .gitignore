@@ -37,3 +37,6 @@ CMakeCache.txt
 .idea/
 .DS_Store
 Thumbs.db
+
+# Superpowers execution scratch
+.superpowers/

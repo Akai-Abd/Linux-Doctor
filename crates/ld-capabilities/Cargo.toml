@@ -1,0 +1,16 @@
+[package]
+name = "ld-capabilities"
+description = "Capability detection and module platform compatibility registry for Linux Doctor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ld-domain.workspace = true
+ld-platform.workspace = true
+
+[lints]
+workspace = true

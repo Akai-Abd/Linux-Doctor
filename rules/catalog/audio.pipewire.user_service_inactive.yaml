@@ -1,0 +1,18 @@
+id: audio.pipewire.user_service_inactive
+version: "1.0.0"
+category: audio
+requires:
+  - key: service.user.pipewire.active
+    max_age_seconds: 30
+when:
+  all:
+    - key: service.user.pipewire.active
+      equals: false
+severity: medium
+confidence: high
+result: detected
+finding:
+  title: "PipeWire user service is inactive"
+  summary: "The user audio service is not active."
+remediation_ids:
+  - audio.restart_pipewire_user_service

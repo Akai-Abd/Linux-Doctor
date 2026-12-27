@@ -89,6 +89,119 @@ fn enforces_restrictive_permissions_and_detects_migration_checksum_mismatch() {
     assert_eq!(err.code, ErrorCode::DatabaseMigrationFailed);
 }
 
+#[test]
+fn applies_migrations_0001_through_0003_and_excludes_token_column() {
+    let storage = SqliteStorage::open_in_memory().unwrap();
+    let tables = storage.list_tables().unwrap();
+    for t in ["knowledge_cache", "playbook_cache", "retention_runs"] {
+        assert!(tables.contains(&t.to_owned()), "missing {t}");
+    }
+    assert_eq!(storage.applied_migrations().unwrap(), vec![1, 2, 3]);
+    assert!(storage.integrity_check().unwrap());
+    assert!(
+        !storage
+            .table_has_column("repair_approvals", "authorization_token")
+            .unwrap()
+    );
+}
+
+#[test]
+fn refuses_corrupted_db_without_overwriting_file() {
+    let tmp = TempDir::new("corrupt");
+    let db_path = tmp.0.join("corrupt.db");
+    let junk = b"not a valid sqlite database file contents";
+    fs::write(&db_path, junk).unwrap();
+
+    let err = SqliteStorage::open(&db_path).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DatabaseUnavailable);
+    assert_eq!(fs::read(&db_path).unwrap(), junk);
+}
+
+#[tokio::test]
+async fn retention_cleanup_deletes_old_evidence_and_protects_min_audit_window() {
+    let storage = SqliteStorage::open_in_memory().unwrap();
+    let scan_id = ScanId::new();
+    storage
+        .create_scan(&ScanSummary {
+            id: scan_id,
+            status: ScanStatus::Completed,
+            started_at: UnixMillis(1),
+            completed_at: Some(UnixMillis(2)),
+            collectors_total: 1,
+            collectors_completed: 1,
+            findings_total: 0,
+            errors_total: 0,
+        })
+        .await
+        .unwrap();
+    storage
+        .save_evidence(&[
+            Evidence {
+                id: EvidenceId::new(),
+                scan_id,
+                collector_id: "c".to_owned(),
+                key: "old".to_owned(),
+                value: json!(1),
+                unit: None,
+                observed_at: UnixMillis(1_000),
+                source: EvidenceSource::Procfs,
+                redaction: RedactionLevel::Public,
+            },
+            Evidence {
+                id: EvidenceId::new(),
+                scan_id,
+                collector_id: "c".to_owned(),
+                key: "fresh".to_owned(),
+                value: json!(2),
+                unit: None,
+                observed_at: UnixMillis(40 * 86_400_000),
+                source: EvidenceSource::Procfs,
+                redaction: RedactionLevel::Public,
+            },
+        ])
+        .await
+        .unwrap();
+
+    let bad = storage.run_retention_cleanup(UnixMillis(45 * 86_400_000), 30, 7);
+    assert_eq!(bad.unwrap_err().code, ErrorCode::InvalidArgument);
+
+    let report = storage
+        .run_retention_cleanup(UnixMillis(45 * 86_400_000), 30, 180)
+        .unwrap();
+    assert!(report.integrity_ok);
+    assert_eq!(report.evidence_deleted, 1);
+
+    let zero_ev = storage.run_retention_cleanup(UnixMillis(45 * 86_400_000), 0, 180);
+    assert_eq!(zero_ev.unwrap_err().code, ErrorCode::InvalidArgument);
+}
+
+#[test]
+fn rejects_opening_structurally_corrupted_db_and_empty_table_name() {
+    let tmp = TempDir::new("bad_btree");
+    let db_path = tmp.0.join("bad.db");
+    {
+        let _storage = SqliteStorage::open(&db_path).unwrap();
+    }
+    // Corrupt the page-1 B-tree header right after the 100-byte SQLite file header
+    let mut bytes = fs::read(&db_path).unwrap();
+    let len = bytes.len();
+    assert!(len >= 4096);
+    for b in &mut bytes[100..108] {
+        *b = 0xff;
+    }
+    fs::write(&db_path, &bytes).unwrap();
+    assert_eq!(
+        SqliteStorage::open(&db_path).unwrap_err().code,
+        ErrorCode::DatabaseUnavailable
+    );
+
+    let mem = SqliteStorage::open_in_memory().unwrap();
+    assert_eq!(
+        mem.table_has_column("", "id").unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
+}
+
 #[tokio::test]
 async fn persists_and_reads_scan_evidence_and_findings_atomically() {
     let storage = SqliteStorage::open_in_memory().unwrap();

@@ -1,0 +1,24 @@
+[package]
+name = "ld-diagnostics"
+description = "Bounded async scan orchestrator, collector scheduling, deduplication, and coverage tracking for Linux Doctor."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ld-collectors.workspace = true
+ld-domain.workspace = true
+ld-rules.workspace = true
+ld-storage.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
