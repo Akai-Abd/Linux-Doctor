@@ -62,15 +62,15 @@ Exact TDD §1.4 & Appendix A layout:
 - Consumes: TDD §1.3–§1.5, §14, Appendix A.
 - Produces: Reproducible Rust workspace, pinned toolchain, CI enforcing `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test`, dependency audit, license checks, x86_64/aarch64 jobs, code owners on `ld-agent` & `ld-operation-registry`.
 
-- [ ] **Step 1: Initialize Git and create workspace manifest + toolchain/lint configs**
-  Pin stable Rust in `rust-toolchain.toml`; configure exact workspace deps from Appendix A (`anyhow`, `async-trait`, `serde`, `serde_json`, `thiserror`, `tokio`, `tracing`, `uuid`).
-- [ ] **Step 2: Record TDD §14 `ADR-001`–`ADR-008` proposals as pending/approved**
-  Cover: min distros (`ADR-001`), Qt/Rust bridge (`ADR-002`), D-Bus serialization (`ADR-003`), D-Bus/systemd agent activation (`ADR-004`), playbook signing trust root (`ADR-005`), remote KB governance (`ADR-006`), telemetry opt-in (`ADR-007`), backup location/retention (`ADR-008`).
-- [ ] **Step 3: Verify clean workspace build**
+- [x] **Step 1: Initialize Git and create workspace manifest + toolchain/lint configs**
+  Pin stable Rust in `rust-toolchain.toml`; configure exact workspace deps from Appendix A (`anyhow`, `async-trait`, `serde`, `serde_json`, `thiserror`, `tokio`, `tracing`, `uuid`). *(Done in `bfb3446`/`400ba68`; deps added incrementally per `ADR-008`.)*
+- [x] **Step 2: Record TDD §14 `ADR-001`–`ADR-008` proposals as pending/approved**
+  Cover: min distros (`ADR-001`), Qt/Rust bridge (`ADR-002`), D-Bus serialization (`ADR-003`), D-Bus/systemd agent activation (`ADR-004`), playbook signing trust root (`ADR-005`), remote KB governance (`ADR-006`), telemetry opt-in (`ADR-007`), backup location/retention (`ADR-008`). *(Reconciled canonically in `docs/adr/ADR-001`–`ADR-012`.)*
+- [x] **Step 3: Verify clean workspace build**
   Run: `git init && cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings`
-  Expected: PASS (exit code `0`).
-- [ ] **Step 4: Commit**
-  `git add . && git commit -m "chore(tdd-001): initialize workspace, CI, and ADR register"`
+  Expected: PASS (exit code `0`). *(Verified in `400ba68`.)*
+- [x] **Step 4: Commit**
+  `git add . && git commit -m "chore(tdd-001): initialize workspace, CI, and ADR register"` *(Committed as `400ba68`.)*
 
 ### Task 2: Domain Contracts, JSON Schemas, and Config (Phase 1 / `TDD-002`)
 
@@ -86,12 +86,12 @@ Exact TDD §1.4 & Appendix A layout:
 - Produces: All 10 UUID newtypes, `UnixMillis`, `SchemaVersion`, `Severity`, `Confidence`, `FindingStatus` (`open|acknowledged|resolved|suppressed|stale`), `ResultStatus` (`detected|suspected|not_detected|unknown|skipped`), `OsInfo`, `InitSystem`, `PackageManagerKind`, `Device`, `DeviceClass`, `Evidence`, `EvidenceSource`, `RedactionLevel`, `Finding`, `ScanRequest`, `ScanScope`, `DiagnosticCategory`, `ScanSummary`, `ScanStatus` (`queued|running|completed|completed_with_errors|cancelled|failed`), `RepairPlan`, `RepairStepPreview`, `RepairRisk` (`read_only|low|moderate|high|destructive`), `RepairApproval`, `RepairTransaction`, `RepairTransactionState`, `RepairStepResult`, `RepairStepState`, `AppError`, and all 22 `ErrorCode` variants (`SCREAMING_SNAKE_CASE`).
 
 - [ ] **Step 1: Write failing round-trip, enum casing, redaction, and boundary tests**
-  Assert every enum serializes identically to TDD §2 (`snake_case` / `SCREAMING_SNAKE_CASE`); assert `ld-domain` has zero OS/GUI/DB/network deps; assert `RepairApproval.authorization_token` is redacted in `Debug`/log helpers; assert unknown enum values fail deserialization for privileged DTOs; assert protocol messages enforce `1 MiB` default cap.
+  *(Partial: `crates/ld-domain/tests/serde_roundtrip.rs` done in `400ba68`; `ld-contracts` & `ld-config` tests pending.)*
 - [ ] **Step 2: Run tests to verify failure**
   Run: `cargo test -p ld-domain -p ld-contracts -p ld-config`
   Expected: FAIL.
 - [ ] **Step 3: Implement `ld-domain`, `ld-contracts` (+ JSON schemas), and `ld-config`**
-  Include TOML config parsing with safe defaults and redaction primitives.
+  Include TOML config parsing with safe defaults and redaction primitives. *(Partial: `crates/ld-domain` done in `400ba68`.)*
 - [ ] **Step 4: Run tests to verify pass**
   Run: `cargo test -p ld-domain -p ld-contracts -p ld-config`
   Expected: PASS.
@@ -112,12 +112,12 @@ Exact TDD §1.4 & Appendix A layout:
 - Produces: `PlatformProvider::{os_info, enumerate_devices, capabilities}` (no shell-out for `/etc/os-release` & kernel release — Appendix B) and read-only `Collector::collect(&ScanRequest, &CollectorContext) -> Result<Vec<Evidence>, AppError>` with timeouts, output caps, and cancellation.
 
 - [ ] **Step 1: Write failing fixture tests (missing files, permission denial, malformed data, unsupported platform)**
-  Include Appendix B cases: `/etc/os-release` missing/malformed, bounded procfs/sysfs CPU model & total memory reads, timeout returning `ErrorCode::Timeout` distinct from `ErrorCode::PermissionDenied`.
+  *(Partial: `ld-platform` & `CpuMemoryCollector` done in `4701d11`; `ld-capabilities` and OS/storage/services/audio/gpu/network collectors pending.)*
 - [ ] **Step 2: Run tests to verify failure**
   Run: `cargo test -p ld-platform -p ld-capabilities -p ld-collectors`
   Expected: FAIL.
 - [ ] **Step 3: Implement `PlatformProvider`, capability detection, and read-only collectors**
-  No shell interpolation; fixed executable + fixed arg vector only inside reviewed adapters.
+  No shell interpolation; fixed executable + fixed arg vector only inside reviewed adapters. *(Partial: `ld-platform` and `CpuMemoryCollector` done in `4701d11`.)*
 - [ ] **Step 4: Run tests to verify pass**
   Run: `cargo test -p ld-platform -p ld-capabilities -p ld-collectors`
   Expected: PASS.
@@ -138,12 +138,12 @@ Exact TDD §1.4 & Appendix A layout:
 - Produces: Bounded scheduler (`max(4, min(8, available_parallelism))`), freshness evaluator (TDD §7.3 table), allowlisted YAML rule evaluator (`equals`, `not_equals`, numeric comparisons, `exists`, `all`, `any`, `not`), `deduplication_key = hash(rule_id + normalized_device_id + stable_scope)`, calibrated `Confidence` (`High`/`Medium`/`Low` + mandatory limitations when `< High`), and `ScanCoverage`.
 
 - [ ] **Step 1: Write failing golden tests (positive, negative, missing, stale, malformed evidence)**
-  Verify: identical evidence -> deterministic findings; stale evidence (`age > max_age_seconds`) -> `ResultStatus::Unknown` (never healthy); partial collector failure -> `ScanStatus::CompletedWithErrors`; unrelated devices never deduplicated together; rejected unknown YAML operator fails parse.
+  *(Partial: 2 Appendix B rules tested in `606b3c4`; `ld-diagnostics`, YAML parser, and 8 remaining rules pending.)*
 - [ ] **Step 2: Run tests to verify failure**
   Run: `cargo test -p ld-diagnostics -p ld-rules`
   Expected: FAIL.
 - [ ] **Step 3: Implement scheduler, freshness checks, rule parser, and first 10 rules**
-  Persist initial `Running` scan row before collectors start; emit incremental progress events.
+  Persist initial `Running` scan row before collectors start; emit incremental progress events. *(Partial: `system.os.unsupported_distribution` and `system.memory.low_available` done in `606b3c4`.)*
 - [ ] **Step 4: Run tests to verify pass**
   Run: `cargo test -p ld-diagnostics -p ld-rules`
   Expected: PASS.
@@ -166,11 +166,11 @@ Exact TDD §1.4 & Appendix A layout:
 - Produces: Checksum-verified immutable migration runner, WAL-mode SQLite pool (`0600` file, `0700` dir, `foreign_keys=ON`, busy timeout), atomic scan/evidence/finding persistence, retention cleanup (`30d` raw evidence, `>=180d` audit, skip backups tied to nonterminal txs), read-only recovery mode on DB corruption, and redacted report preview/export.
 
 - [ ] **Step 1: Write failing tests for migrations, checksum mismatch, corruption, retention, and redaction**
-  Test upgrade path `0001 -> 0002 -> 0003`; verify altered migration checksum triggers fatal warning (`ErrorCode::DatabaseMigrationFailed`); verify corrupted DB enters read-only recovery/export mode (never recreated silently); verify `repair_approvals` has NO token column; verify report export masks usernames, home paths, MAC/IP, serials, tokens, and raw logs.
+  *(Partial: `0001_initial.sql`, permissions & checksum mismatch tested in `606b3c4`; `0002`–`0003`, corruption/retention, and `ld-reporting` pending.)*
 - [ ] **Step 2: Run tests to verify failure**
   Run: `cargo test -p ld-storage -p ld-reporting`
   Expected: FAIL.
-- [ ] **Step 3: Implement migrations `0001`–`0003`, repositories, retention, and reporting**
+- [ ] **Step 3: Implement migrations `0001`–`0003`, repositories, retention, and reporting** *(Partial: `0001_initial.sql` and `ScanRepository` done in `606b3c4`.)*
 - [ ] **Step 4: Run tests to verify pass**
   Run: `cargo test -p ld-storage -p ld-reporting`
   Expected: PASS.
