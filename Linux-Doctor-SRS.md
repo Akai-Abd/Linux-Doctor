@@ -1883,21 +1883,25 @@ platform versions are published.
 
 # 15. Open Decisions and Approval Checklist
 
+> **Canonical reconciliation (2026-12-28):** Accepted baseline decisions
+> resolving cross-spec conflicts live in `docs/adr/` (`ADR-001`–`ADR-012`).
+> Checked items below are resolved; unchecked items remain phase gates.
+
 The following decisions must be approved before implementation is
 considered fully baselined:
 
--   [ ] Primary GUI framework selected.
--   [ ] Initial distribution and version matrix approved.
--   [ ] Initial architecture (x86_64 and/or ARM64) approved.
--   [ ] systemd-only first release or multi-init support decided.
--   [ ] Privileged agent threat model approved.
--   [ ] D-Bus method and Polkit policy reviewed.
--   [ ] Playbook schema and signing model approved.
+-   [x] Primary GUI framework selected (Qt 6/QML — `ADR-006`).
+-   [x] Initial distribution and version matrix approved (Ubuntu LTS & Fedora baseline — `ADR-012`).
+-   [x] Initial architecture (x86_64 and/or ARM64) approved (`x86_64` initial; ARM64 where supported — `ADR-012`).
+-   [x] systemd-only first release or multi-init support decided (`systemd` initial — `ADR-012`).
+-   [ ] Privileged agent threat model approved (boundary decided in `ADR-002`/`ADR-003`; formal review pending).
+-   [ ] D-Bus method and Polkit policy reviewed (canonical D-Bus contract decided in `ADR-011`; Polkit XML review pending Phase 3).
+-   [x] Playbook schema and signing model approved (signed YAML + JSON Schema — `ADR-007`).
 -   [ ] First mutating repair operations selected.
 -   [ ] Backup providers and supported rollback guarantees documented.
--   [ ] Local-only versus optional-cloud deployment decided.
+-   [x] Local-only versus optional-cloud deployment decided (offline-first v1 — `ADR-012`).
 -   [ ] Privacy notice, retention, and consent model approved.
--   [ ] Licensing and community governance approved.
+-   [x] Licensing and community governance approved (MIT License decided in `ADR-012`; community governance open before Phase 6).
 -   [ ] Reference hardware and VM test matrix available.
 -   [ ] Release and security support policy approved.
 

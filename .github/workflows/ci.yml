@@ -1,0 +1,74 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
+  lint-and-test:
+    name: Clippy & Test (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace --all-targets
+      - name: Enforce ld-domain dependency isolation (ADR-008 / ADR-009)
+        run: |
+          python3 - <<'EOF'
+          import json, subprocess, sys
+          meta = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--format-version", "1", "--no-deps"]
+          ))
+          pkg = next(p for p in meta["packages"] if p["name"] == "ld-domain")
+          allowed = {"serde", "serde_json", "uuid"}
+          actual = {d["name"] for d in pkg["dependencies"] if d["kind"] in (None, "normal")}
+          forbidden = sorted(actual - allowed)
+          if forbidden:
+              print(f"ERROR: ld-domain has forbidden runtime dependencies: {forbidden}", file=sys.stderr)
+              sys.exit(1)
+          print(f"OK: ld-domain runtime dependencies = {sorted(actual)}")
+          EOF
+
+  security-audit:
+    name: Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

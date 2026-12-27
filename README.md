@@ -33,7 +33,7 @@
 ---
 
 > [!NOTE]
-> **Project Status:** Linux Doctor is currently at the **specification & implementation-planning baseline** (`v1.0` draft specs + coverage-verified engineering plans). The Rust workspace crates, Qt 6/QML desktop app, and privileged D-Bus agent have **not yet been implemented**.
+> **Project Status:** Phase 1 foundation has started — canonical ADRs ([docs/adr/](docs/adr/)), CI (`.github/workflows/ci.yml`), the pinned Rust workspace (`Cargo.toml`, `rust-toolchain.toml`), and `crates/ld-domain` are in place. Platform discovery, collectors, SQLite storage, the Qt 6/QML desktop app, and the privileged D-Bus agent are not yet implemented.
 
 > [!IMPORTANT]
 > **Operating Principle:** *Detect with evidence. Explain uncertainty. Repair only within verified boundaries. Preserve user data. Verify every result. Recover safely when a repair fails.*
@@ -193,6 +193,7 @@ All canonical specifications and coverage-verified implementation plans live dir
 | [Linux-Doctor-SRS.md](Linux-Doctor-SRS.md) | Software Requirements Specification (`LD-SRS-001` v1.0) — 314 normative IDs (`FR`, `NFR`, `ARCH`, `API`, `UI`, `EPIC`, `TASK`, `TC`) |
 | [Linux-Doctor-TDD.md](Linux-Doctor-TDD.md) | Technical Design Document (`LD-TDD-001` v1.0) — Rust contracts, migrations `0001`–`0003`, QML tree, fault injection |
 | [AGENTS.md](AGENTS.md) | Engineering rules, workflow standards, and mandatory documentation update policy |
+| [docs/adr/](docs/adr/) | Canonical ADRs (`ADR-001`–`ADR-012`) resolving all cross-spec conflicts |
 | [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog history (`[Unreleased]`) |
 
 <details>
@@ -216,7 +217,7 @@ All canonical specifications and coverage-verified implementation plans live dir
 | Phase | Milestone | Focus | Status |
 | :---: | :--- | :--- | :---: |
 | **0** | Specs &amp; Plans | PRD, SAD, SRS, TDD baseline + 4 coverage-verified plans + MIT license | ✅ Done |
-| **1** | Foundation | Reconcile ADR conflicts, Cargo workspace, CI, platform discovery, SQLite, GUI shell, redacted report export | ⏳ Planned |
+| **1** | Foundation | Reconcile ADR conflicts, Cargo workspace, CI, `ld-domain`, platform discovery, SQLite, GUI shell, report export | 🚧 In Progress |
 | **2** | Core Diagnostics | CPU/memory, hardware, audio, storage, network, packages, services/logs, initial GPU/display | ⏳ Planned |
 | **3** | Safe Repair | Privileged D-Bus agent, Polkit, typed operation registry, signed playbooks, backup/rollback/verification | ⏳ Planned |
 | **4** | Advanced Recovery | System files, kernel/boot workflows, driver recovery, package downgrades, offline recovery guides | ⏳ Planned |
@@ -228,15 +229,15 @@ All canonical specifications and coverage-verified implementation plans live dir
 
 ## Planned Prerequisites &amp; Development
 
-Once Phase 1 workspace scaffolding lands, development will target:
+Once Phase 1 workspace scaffolding is complete, development uses:
 
-- **Toolchain:** Stable Rust (edition `2024`, pinned in `rust-toolchain.toml`)
-- **Desktop UI:** Qt 6 / QML development libraries
+- **Toolchain:** Stable Rust `1.95.0` (edition `2024`, pinned in `rust-toolchain.toml`, MSRV `1.85`)
+- **Desktop UI:** Qt 6 / QML development libraries (`ADR-006`)
 - **System deps:** SQLite 3, D-Bus, Polkit, `systemd` (initial target)
 - **Runtime state dir:** `$XDG_STATE_HOME/linux-doctor/` (defaults to `~/.local/state/linux-doctor/`)
-- **Testing:** `cargo test`, fixture-driven collector/rule tests, and disposable VMs for any mutating repair tests
+- **Current verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`
 
-> Cross-spec conflicts (GUI/crate names, enum values, SQLite column types, D-Bus method sets, REST envelopes, and ADR numbering) are tracked inside the implementation plans and will be reconciled in `docs/adr/` before scaffolding code.
+> Cross-spec conflicts (workspace layout, enums, timestamps, SQLite schema, D-Bus/REST contracts, and ADR numbering) are resolved in [docs/adr/](docs/adr/) (`ADR-001`–`ADR-012`).
 
 ---
 

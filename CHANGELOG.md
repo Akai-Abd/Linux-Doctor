@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Added canonical ADR suite in `docs/adr/` (`ADR-001` through `ADR-012` + `docs/adr/README.md` crosswalk) resolving cross-spec conflicts across workspace layout, domain enums/IDs/timestamps, SQLite schema, D-Bus/REST contracts, YAML playbooks, Qt 6/QML selection, WAL mode, and ADR numbering.
+- Added `.github/workflows/ci.yml` covering `rustfmt`, `clippy -D warnings`, `cargo test` on `x86_64` and `aarch64`, `ld-domain` runtime dependency isolation, and `rustsec/audit-check`.
+- Scaffolded Phase 1 Rust workspace (`Cargo.toml`, `rust-toolchain.toml` pinned to `1.95.0`, `rustfmt.toml`, `clippy.toml`) and implemented `crates/ld-domain` with canonical opaque UUID v4 IDs, `UnixMillis`, `SchemaVersion`, enums, domain structs, redacted `RepairApproval` `Debug` output, typed `AppError`/`ErrorCode`, and serialization contract tests.
 - Bootstrapped the `Akai-Abd/Linux-Doctor` repository structure and `.gitignore`.
 - Added canonical specification baseline documents: `Linux-Doctor-PRD.md` (v1.0), `Linux-Doctor-SAD.md` (`LD-SAD-001` v1.0), `Linux-Doctor-SRS.md` (`LD-SRS-001` v1.0), and `Linux-Doctor-TDD.md` (`LD-TDD-001` v1.0).
 - Added four separate, coverage-verified implementation plans under `docs/superpowers/plans/` covering the PRD, SAD, SRS, and TDD specs.
@@ -16,4 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `AGENTS.md` with repository engineering rules and mandatory documentation maintenance policy.
 
 ### Changed
+- Updated `Linux-Doctor-PRD.md` (§23), `Linux-Doctor-SAD.md` (§19), `Linux-Doctor-SRS.md` (§15), and `Linux-Doctor-TDD.md` (§14) with cross-references to canonical `docs/adr/ADR-001..012` decisions (Qt 6/QML, offline-first v1, Ubuntu LTS + Fedora initial CI baseline, MIT license, `UnixMillis` timestamps, canonical enums/schema/IPC).
 - Recorded licensing decision as **MIT** in `Linux-Doctor-PRD.md` (§23 #7) and aligned draft workspace manifest license fields in `Linux-Doctor-SAD.md` (§6.3) and `Linux-Doctor-TDD.md` (Appendix A) from `GPL-3.0-or-later` to `MIT`.
+- Updated `README.md` status badge/note and Phase 1 roadmap row to reflect `docs/adr/`, CI, and `crates/ld-domain` scaffolding.

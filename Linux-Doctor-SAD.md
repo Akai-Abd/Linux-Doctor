@@ -1307,6 +1307,12 @@ boot and device integration testing.
 
 ## 19. Architecture Decision Records
 
+> **Canonical source of truth (2026-12-28):** All accepted ADRs and
+> cross-spec reconciliations (`ADR-001`–`ADR-012`, including workspace
+> layout, domain enums/timestamps, SQLite schema, D-Bus/REST contracts,
+> and MIT licensing) live in `docs/adr/`. See `docs/adr/README.md` for
+> the legacy numbering crosswalk.
+
 ### ADR-001: Modular monolith before microservices
 
 **Decision:** Use a modular monolith for desktop orchestration and

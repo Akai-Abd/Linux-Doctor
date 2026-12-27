@@ -820,16 +820,34 @@ outcome.
 
 ## 23. Open Decisions Before Implementation
 
-1.  Select the primary GUI framework: Qt 6/QML, GTK 4, or Tauri.
-2.  Select the first supported distributions and release versions.
-3.  Decide whether the first release is entirely offline or includes
-    optional cloud services.
-4.  Define the privileged agent boundary and threat model.
-5.  Define the repair playbook schema and operation registry.
+> **Reconciliation note (2026-12-28):** Decisions #1, #2 (initial CI
+> baseline), #3, #4, #5, and #7 (license) are recorded canonically in
+> `docs/adr/` (`ADR-001`–`ADR-012`). Items still open before their
+> respective phases are noted inline below.
+
+1.  ~~Select the primary GUI framework: Qt 6/QML, GTK 4, or Tauri.~~
+    **Decided (2026-12-28, `ADR-006`):** Qt 6/QML with a Rust backend
+    bridge.
+2.  ~~Select the first supported distributions and release versions.~~
+    **Initial baseline decided (2026-12-28, `ADR-012`):** Ubuntu LTS and
+    Fedora (current supported release) on `x86_64`/`systemd` first; full
+    §4.1 matrix expands in Phases 2/7.
+3.  ~~Decide whether the first release is entirely offline or includes
+    optional cloud services.~~ **Decided (2026-12-28, `ADR-012`):**
+    Offline-first core for v1; optional cloud/AI adapters in Phases 5–6.
+4.  ~~Define the privileged agent boundary and threat model.~~ **Boundary
+    decided (2026-12-28, `ADR-002`, `ADR-003`):** `org.linuxdoctor.Agent1`
+    D-Bus/systemd-activated agent with Polkit and compiled allowlist.
+    Formal threat-model review remains a pre-Phase 3 gate.
+5.  ~~Define the repair playbook schema and operation registry.~~
+    **Decided (2026-12-28, `ADR-003`, `ADR-007`):** Signed declarative
+    YAML playbooks validated against JSON Schema referencing compiled
+    operation IDs.
 6.  Choose the initial hardware and package-manager adapters.
 7.  ~~Decide the licensing model and community governance.~~ **License
-    decided (2026-12-28):** MIT License (`LICENSE`, Copyright (c) 2026
-    Abdurrahman). Community governance remains open before Phase 6.
+    decided (2026-12-28, `ADR-012`):** MIT License (`LICENSE`, Copyright
+    (c) 2026 Abdurrahman). Community governance remains open before
+    Phase 6.
 8.  Establish reference hardware and CI test environments.
 
 ## 24. Final Product Principle

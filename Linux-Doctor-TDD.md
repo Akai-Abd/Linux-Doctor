@@ -2109,6 +2109,12 @@ end-to-end observability before adding privileged mutations.
 
 ## 14. Open decisions requiring explicit ADRs
 
+> **Canonical reconciliation (2026-12-28):** The legacy `ADR-001`–`ADR-008`
+> numbering below collided with `Linux-Doctor-SAD.md` §19. All accepted
+> decisions and exact contract resolutions (workspace layout, enums,
+> `UnixMillis`, SQLite schema, D-Bus/REST, and MIT licensing) are now
+> canonically numbered `ADR-001`–`ADR-012` in `docs/adr/README.md`.
+
   -----------------------------------------------------------------------
   ADR                     Decision                Default proposal
   ----------------------- ----------------------- -----------------------
