@@ -29,11 +29,11 @@ pub struct RuleContext {
 #[async_trait]
 pub trait DiagnosticRule: Send + Sync {
     /// Stable rule identifier.
-    fn id(&self) -> &'static str;
+    fn id(&self) -> &str;
     /// Semantic version of the rule.
-    fn version(&self) -> &'static str;
+    fn version(&self) -> &str;
     /// Evidence keys required by this rule.
-    fn required_evidence_keys(&self) -> &'static [&'static str];
+    fn required_evidence_keys(&self) -> Vec<&str>;
     /// Evaluates evidence deterministically without mutating state or assuming missing data is healthy.
     async fn evaluate(
         &self,
@@ -111,17 +111,18 @@ impl Default for UnsupportedDistributionRule {
 }
 
 #[async_trait]
+#[allow(clippy::unnecessary_literal_bound)]
 impl DiagnosticRule for UnsupportedDistributionRule {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "system.os.unsupported_distribution"
     }
 
-    fn version(&self) -> &'static str {
+    fn version(&self) -> &str {
         "1.0.0"
     }
 
-    fn required_evidence_keys(&self) -> &'static [&'static str] {
-        &["os.id"]
+    fn required_evidence_keys(&self) -> Vec<&str> {
+        vec!["os.id"]
     }
 
     async fn evaluate(
@@ -231,17 +232,18 @@ impl Default for LowAvailableMemoryRule {
 }
 
 #[async_trait]
+#[allow(clippy::unnecessary_literal_bound)]
 impl DiagnosticRule for LowAvailableMemoryRule {
-    fn id(&self) -> &'static str {
+    fn id(&self) -> &str {
         "system.memory.low_available"
     }
 
-    fn version(&self) -> &'static str {
+    fn version(&self) -> &str {
         "1.0.0"
     }
 
-    fn required_evidence_keys(&self) -> &'static [&'static str] {
-        &["memory.total_bytes", "memory.available_bytes"]
+    fn required_evidence_keys(&self) -> Vec<&str> {
+        vec!["memory.total_bytes", "memory.available_bytes"]
     }
 
     async fn evaluate(

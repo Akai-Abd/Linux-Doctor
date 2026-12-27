@@ -45,3 +45,31 @@ fn redacts_home_paths_ips_macs_and_secrets() {
     assert!(counts.mac_addresses >= 1);
     assert!(counts.secrets >= 2);
 }
+
+#[test]
+fn redacts_extended_secrets_root_paths_hyphen_macs_and_compressed_ipv6() {
+    let sample = r#"key=/root/.ssh/id_rsa ipv6=fe80::1 loopback=::1 full=2001:db8:85a3::8a2e:370:7334 mapped=::ffff:192.0.2.1 mac=AA-BB-CC-DD-EE-FF authorization_token=tok_xyz_999 {"client_secret": "shh_val"} password="my secret phrase" Authorization: Basic dXNlcjpwYXNz"#;
+    let (redacted, counts) = redact_text(sample);
+
+    for leaked in [
+        "/root/.ssh",
+        "fe80::1",
+        "2001:db8",
+        "8a2e:370:7334",
+        "192.0.2.1",
+        "AA-BB-CC-DD-EE-FF",
+        "tok_xyz_999",
+        "shh_val",
+        "my secret phrase",
+        "dXNlcjpwYXNz",
+    ] {
+        assert!(
+            !redacted.contains(leaked),
+            "leaked '{leaked}' in: {redacted}"
+        );
+    }
+    assert!(counts.home_paths >= 1);
+    assert!(counts.ip_addresses >= 4);
+    assert!(counts.mac_addresses >= 1);
+    assert!(counts.secrets >= 4);
+}

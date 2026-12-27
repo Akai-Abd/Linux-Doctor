@@ -74,19 +74,32 @@ pub async fn run_scan(
 
     let (all_evidence, completed, mut failed) =
         run_collectors_bounded(scan_id, request, selected).await;
-    repo.save_evidence(&all_evidence).await?;
+    if let Err(err) = repo.save_evidence(&all_evidence).await {
+        mark_scan_failed(repo, initial, failed.saturating_add(1)).await;
+        return Err(err);
+    }
 
     let rule_ctx = RuleContext {
         scan_id,
         now: now_unix_millis(),
         platform_id: platform_id.to_owned(),
     };
-    let (raw_findings, unknown_checks, rule_errors) =
-        evaluate_rules(rules, &all_evidence, &rule_ctx).await;
+    let (raw_findings, rule_errors) = evaluate_rules(rules, &all_evidence, &rule_ctx).await;
     failed = failed.saturating_add(rule_errors);
 
     let findings = deduplicate_findings(raw_findings);
-    repo.save_findings(&findings).await?;
+    let unknown_checks = u32::try_from(
+        findings
+            .iter()
+            .filter(|f| f.result == ld_domain::ResultStatus::Unknown)
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+
+    if let Err(err) = repo.save_findings(&findings).await {
+        mark_scan_failed(repo, initial, failed.saturating_add(1)).await;
+        return Err(err);
+    }
 
     let status = if collectors_total > 0 && completed == 0 {
         ScanStatus::Failed
@@ -106,7 +119,10 @@ pub async fn run_scan(
         findings_total: u32::try_from(findings.len()).unwrap_or(u32::MAX),
         errors_total: failed,
     };
-    repo.finish_scan(&summary).await?;
+    if let Err(err) = repo.finish_scan(&summary).await {
+        mark_scan_failed(repo, initial, failed.saturating_add(1)).await;
+        return Err(err);
+    }
 
     let coverage = ScanCoverage {
         requested_checks: collectors_total,
@@ -122,6 +138,16 @@ pub async fn run_scan(
         coverage,
         findings,
     })
+}
+
+async fn mark_scan_failed(repo: &dyn ScanRepository, initial: ScanSummary, errors_total: u32) {
+    let failed_summary = ScanSummary {
+        status: ScanStatus::Failed,
+        completed_at: Some(now_unix_millis()),
+        errors_total,
+        ..initial
+    };
+    let _ = repo.finish_scan(&failed_summary).await;
 }
 
 async fn run_collectors_bounded(
@@ -166,26 +192,18 @@ async fn evaluate_rules(
     rules: &[Arc<dyn DiagnosticRule>],
     evidence: &[Evidence],
     ctx: &RuleContext,
-) -> (Vec<Finding>, u32, u32) {
+) -> (Vec<Finding>, u32) {
     let mut raw_findings = Vec::new();
-    let mut unknown_checks: u32 = 0;
     let mut errors: u32 = 0;
     for rule in rules {
         match rule.evaluate(evidence, ctx).await {
-            Ok(found) => {
-                for finding in found {
-                    if finding.result == ld_domain::ResultStatus::Unknown {
-                        unknown_checks = unknown_checks.saturating_add(1);
-                    }
-                    raw_findings.push(finding);
-                }
-            }
+            Ok(found) => raw_findings.extend(found),
             Err(_) => {
                 errors = errors.saturating_add(1);
             }
         }
     }
-    (raw_findings, unknown_checks, errors)
+    (raw_findings, errors)
 }
 
 fn select_collectors(

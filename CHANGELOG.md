@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Addressed 11 review findings on `feat/tdd-tasks-2-5` (`46/46` tests passing):
+  - `ld-config`: Hardened `redact_text` for `authorization_token`/JSON-quoted/quoted secrets, `Basic` auth, PEM private keys, `/root/...` paths, hyphen-separated MACs, and RFC-compliant IPv6 (`::`, `%zone`, `::ffff:a.b.c.d`) validated with `std::net::Ipv6Addr`.
+  - `ld-reporting`: Redacted JSON object keys, sensitive key-name values, `ev.key`/`ev.unit`, and added `LocalOnly` exclusion test coverage.
+  - `ld-rules`: Removed `Box::leak` in `YamlRule` by returning borrowed `&str`/`Vec<&str>` from `DiagnosticRule`; rejected non-finite thresholds (`.nan`), contradictory `exists: false` + value comparisons, and undeclared `when` keys; guarded `not_equals` against mismatched JSON types.
+  - `ld-collectors`: Wrapped remaining 6 collectors in `spawn_blocking` + `tokio::time::timeout` with `timeout_ms > 0` validation; tightened ALSA card header matching; tracked `gpu.unbound_card_count` and propagated DRM/uevent errors instead of silently returning empty drivers.
+  - `ld-storage`: Created new DB dir (`0700`) and file (`0600`) with explicit creation modes; ran multi-row `PRAGMA integrity_check` on `open()` before migrations; held one lock across integrity check & retention cleanup; rejected `raw_evidence_days == 0` and empty table identifiers.
+  - `ld-diagnostics`: Counted `coverage.unknown_checks` after deduplication and added best-effort `finish_scan(Failed)` transition when persistence fails after `create_scan`.
+
 ### Added
 - Completed TDD Plan Tasks 2–5 on branch `feat/tdd-tasks-2-5` (`40/40` tests passing across 10 crates):
   - `crates/ld-contracts`: `RequestEnvelope`, `ApiResponseEnvelope`, `EventEnvelope`, `DiagnosticService`/`RepairService` traits, `1 MiB` size validation, and JSON schema (`schemas/request-envelope.schema.json`).

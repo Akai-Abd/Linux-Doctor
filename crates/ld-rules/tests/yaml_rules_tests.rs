@@ -113,3 +113,88 @@ fn all_checked_in_catalog_yaml_rules_parse_cleanly() {
     }
     assert_eq!(count, 8, "expected 8 YAML rules (+ 2 compiled = 10 total)");
 }
+
+#[tokio::test]
+async fn rejects_nan_contradictory_and_undeclared_when_keys_and_handles_type_mismatch() {
+    let nan_rule = r#"
+id: bad.nan
+version: "1.0.0"
+category: system
+requires: [{ key: cpu.load, max_age_seconds: 10 }]
+when: { key: cpu.load, gt: .nan }
+severity: high
+confidence: high
+result: detected
+finding: { title: "t", summary: "s" }
+"#;
+    assert_eq!(
+        YamlRule::from_yaml(nan_rule).unwrap_err().code,
+        ErrorCode::RuleEvaluationFailed
+    );
+
+    let contra = r#"
+id: bad.contra
+version: "1.0.0"
+category: system
+requires: [{ key: os.id, max_age_seconds: 10 }]
+when: { key: os.id, exists: false, equals: "ubuntu" }
+severity: low
+confidence: high
+result: detected
+finding: { title: "t", summary: "s" }
+"#;
+    assert_eq!(
+        YamlRule::from_yaml(contra).unwrap_err().code,
+        ErrorCode::RuleEvaluationFailed
+    );
+
+    let undeclared = r#"
+id: bad.undeclared
+version: "1.0.0"
+category: system
+requires: [{ key: os.id, max_age_seconds: 10 }]
+when: { not: { key: other.key, equals: true } }
+severity: low
+confidence: high
+result: detected
+finding: { title: "t", summary: "s" }
+"#;
+    assert_eq!(
+        YamlRule::from_yaml(undeclared).unwrap_err().code,
+        ErrorCode::RuleEvaluationFailed
+    );
+
+    // not_equals: [] must NOT treat null/string malformed evidence as a Detected match
+    let ro_rule = YamlRule::from_yaml(
+        r#"
+id: storage.mount.readonly_detected
+version: "1.0.0"
+category: storage
+requires: [{ key: storage.readonly_mounts, max_age_seconds: 60 }]
+when: { key: storage.readonly_mounts, not_equals: [] }
+severity: high
+confidence: high
+result: detected
+finding: { title: "ro", summary: "ro" }
+"#,
+    )
+    .unwrap();
+    let scan_id = ScanId::new();
+    let ctx = RuleContext {
+        scan_id,
+        now: UnixMillis(100_000),
+        platform_id: "ubuntu".to_owned(),
+    };
+    let null_ev = Evidence {
+        id: EvidenceId::new(),
+        scan_id,
+        collector_id: "c".to_owned(),
+        key: "storage.readonly_mounts".to_owned(),
+        value: serde_json::Value::Null,
+        unit: None,
+        observed_at: UnixMillis(99_000),
+        source: EvidenceSource::Procfs,
+        redaction: RedactionLevel::Public,
+    };
+    assert!(ro_rule.evaluate(&[null_ev], &ctx).await.unwrap().is_empty());
+}

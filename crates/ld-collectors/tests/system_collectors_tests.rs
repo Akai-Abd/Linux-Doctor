@@ -186,3 +186,61 @@ async fn absent_audio_or_gpu_reports_error_instead_of_fake_data() {
         .unwrap_err();
     assert_eq!(gpu_err.code, ErrorCode::CapabilityUnavailable);
 }
+
+#[tokio::test]
+async fn audio_ignores_digit_prefixed_description_and_gpu_tracks_unreadable_or_unbound_cards() {
+    let root = TempRoot::new("audio_gpu");
+    root.write(
+        "proc/asound/cards",
+        " 0 [PCH]: HDA-Intel - HDA Intel PCH\n\
+          48000 Hz sample rate line\n\
+         --- no more cards ---\n",
+    );
+    let audio = AudioCollector::with_root(&root.0, 64 * 1024)
+        .collect(&req(DiagnosticCategory::Audio), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        audio
+            .iter()
+            .find(|e| e.key == "audio.alsa_cards_count")
+            .unwrap()
+            .value,
+        1
+    );
+
+    // Multi-GPU: card0 has driver, card1 has unreadable/missing uevent -> must report unbound count
+    root.write("sys/class/drm/card0/device/uevent", "DRIVER=i915\n");
+    root.mkdir("sys/class/drm/card1/device");
+    let gpu = GpuCollector::with_root(&root.0, 64 * 1024)
+        .collect(&req(DiagnosticCategory::GpuDisplay), &ctx())
+        .await
+        .unwrap();
+    assert_eq!(
+        gpu.iter()
+            .find(|e| e.key == "gpu.unbound_card_count")
+            .unwrap()
+            .value,
+        1
+    );
+
+    // Zero timeout rejected consistently on new collectors
+    let mut zero_ctx = ctx();
+    zero_ctx.timeout_ms = 0;
+    assert_eq!(
+        AudioCollector::with_root(&root.0, 64 * 1024)
+            .collect(&req(DiagnosticCategory::Audio), &zero_ctx)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        StorageCollector::with_root(&root.0, 64 * 1024)
+            .collect(&req(DiagnosticCategory::Storage), &zero_ctx)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+}

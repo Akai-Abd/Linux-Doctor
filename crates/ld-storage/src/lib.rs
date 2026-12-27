@@ -8,8 +8,8 @@ use ld_domain::{
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -75,13 +75,19 @@ impl SqliteStorage {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent).map_err(|_| {
-                storage_error(
-                    ErrorCode::DatabaseUnavailable,
-                    "Failed to create database directory.",
-                    false,
-                )
-            })?;
+            if !parent.exists() {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .map_err(|_| {
+                        storage_error(
+                            ErrorCode::DatabaseUnavailable,
+                            "Failed to create database directory.",
+                            false,
+                        )
+                    })?;
+            }
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|_| {
                 storage_error(
                     ErrorCode::DatabaseUnavailable,
@@ -91,6 +97,22 @@ impl SqliteStorage {
             })?;
         }
 
+        let existed = path.exists();
+        if !existed {
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|_| {
+                    storage_error(
+                        ErrorCode::DatabaseUnavailable,
+                        "Failed to create local SQLite database file with 0600 permissions.",
+                        false,
+                    )
+                })?;
+        }
+
         let mut conn = Connection::open(path).map_err(|_| {
             storage_error(
                 ErrorCode::DatabaseUnavailable,
@@ -98,6 +120,14 @@ impl SqliteStorage {
                 false,
             )
         })?;
+
+        if !check_integrity_on_conn(&conn)? {
+            return Err(storage_error(
+                ErrorCode::DatabaseUnavailable,
+                "SQLite integrity check failed; refusing to modify database.",
+                false,
+            ));
+        }
 
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|_| {
             storage_error(
@@ -187,22 +217,20 @@ impl SqliteStorage {
     /// Returns `DatabaseUnavailable` if the check query fails.
     pub fn integrity_check(&self) -> Result<bool, AppError> {
         let conn = self.lock_conn()?;
-        let result: String = conn
-            .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
-            .map_err(map_db_error)?;
-        Ok(result.eq_ignore_ascii_case("ok"))
+        check_integrity_on_conn(&conn)
     }
 
     /// Returns whether `table` contains `column` (for schema-invariant verification).
     ///
     /// # Errors
     ///
-    /// Returns `InvalidArgument` if `table` contains non-identifier characters.
+    /// Returns `InvalidArgument` if `table` is empty or contains non-identifier characters.
     pub fn table_has_column(&self, table: &str, column: &str) -> Result<bool, AppError> {
-        if !table
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
+        let mut bytes = table.bytes();
+        let valid_first = bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+        if !valid_first || !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return Err(storage_error(
                 ErrorCode::InvalidArgument,
                 "Invalid table identifier.",
@@ -225,17 +253,25 @@ impl SqliteStorage {
 
     /// Deletes expired evidence & audit rows only after a passing `PRAGMA integrity_check`.
     ///
-    /// Never deletes backups referenced by nonterminal repair transactions.
+    /// Holds a single connection lock across the integrity check and cleanup transaction.
+    /// Does not delete `backup_records`.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidArgument` if `audit_days < 180`, or `DatabaseUnavailable` on failure.
+    /// Returns `InvalidArgument` if `raw_evidence_days == 0` or `audit_days < 180`.
     pub fn run_retention_cleanup(
         &self,
         now: UnixMillis,
         raw_evidence_days: u32,
         audit_days: u32,
     ) -> Result<RetentionReport, AppError> {
+        if raw_evidence_days == 0 {
+            return Err(storage_error(
+                ErrorCode::InvalidArgument,
+                "Raw evidence retention window must be greater than zero days.",
+                false,
+            ));
+        }
         if audit_days < MIN_AUDIT_RETENTION_DAYS {
             return Err(storage_error(
                 ErrorCode::InvalidArgument,
@@ -243,7 +279,9 @@ impl SqliteStorage {
                 false,
             ));
         }
-        if !self.integrity_check()? {
+
+        let mut conn = self.lock_conn()?;
+        if !check_integrity_on_conn(&conn)? {
             return Err(storage_error(
                 ErrorCode::DatabaseUnavailable,
                 "Retention cleanup aborted because database integrity check failed.",
@@ -258,7 +296,6 @@ impl SqliteStorage {
             .0
             .saturating_sub(i64::from(audit_days).saturating_mul(MILLIS_PER_DAY));
 
-        let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(map_db_error)?;
         let evidence_deleted = tx
             .execute(
@@ -612,6 +649,24 @@ impl ScanRepository for SqliteStorage {
         }
         Ok(findings)
     }
+}
+
+fn check_integrity_on_conn(conn: &Connection) -> Result<bool, AppError> {
+    let mut stmt = conn
+        .prepare("PRAGMA integrity_check;")
+        .map_err(map_db_error)?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))
+        .map_err(map_db_error)?;
+    let mut seen_any = false;
+    for row in rows {
+        let msg = row.map_err(map_db_error)?;
+        seen_any = true;
+        if !msg.eq_ignore_ascii_case("ok") {
+            return Ok(false);
+        }
+    }
+    Ok(seen_any)
 }
 
 fn configure_connection(conn: &Connection, enable_wal: bool) -> Result<(), AppError> {

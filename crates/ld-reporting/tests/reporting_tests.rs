@@ -81,3 +81,58 @@ fn redacts_secrets_paths_ips_macs_and_excludes_sensitive_evidence() {
     assert!(report.redaction_counts.mac_addresses >= 1);
     assert!(report.redaction_counts.secrets >= 2);
 }
+
+#[test]
+fn redacts_json_object_keys_sensitive_key_names_and_excludes_local_only_evidence() {
+    let scan_id = ScanId::new();
+    let summary = ScanSummary {
+        id: scan_id,
+        status: ScanStatus::Completed,
+        started_at: UnixMillis(1),
+        completed_at: Some(UnixMillis(2)),
+        collectors_total: 1,
+        collectors_completed: 1,
+        findings_total: 0,
+        errors_total: 0,
+    };
+    let evidence = vec![
+        Evidence {
+            id: EvidenceId::new(),
+            scan_id,
+            collector_id: "c1".to_owned(),
+            key: "audit./home/carol/file".to_owned(),
+            value: json!({
+                "/home/dave/.ssh/id_ed25519": "192.0.2.7",
+                "authorization_token": "RAW_CAP_TOKEN_ABC"
+            }),
+            unit: None,
+            observed_at: UnixMillis(1),
+            source: EvidenceSource::Procfs,
+            redaction: RedactionLevel::Public,
+        },
+        Evidence {
+            id: EvidenceId::new(),
+            scan_id,
+            collector_id: "c2".to_owned(),
+            key: "local.detail".to_owned(),
+            value: json!("LOCAL_ONLY_SECRET_XYZ"),
+            unit: None,
+            observed_at: UnixMillis(1),
+            source: EvidenceSource::Procfs,
+            redaction: RedactionLevel::LocalOnly,
+        },
+    ];
+    let report = build_redacted_report(&summary, &[], &evidence, UnixMillis(3));
+    let encoded = serde_json::to_string(&report).unwrap();
+    for leaked in [
+        "carol",
+        "dave",
+        "192.0.2.7",
+        "RAW_CAP_TOKEN_ABC",
+        "LOCAL_ONLY_SECRET_XYZ",
+    ] {
+        assert!(!encoded.contains(leaked), "leaked '{leaked}' in: {encoded}");
+    }
+    assert_eq!(report.redaction_counts.excluded_evidence, 1);
+    assert!(report.redaction_counts.secrets >= 1);
+}

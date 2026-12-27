@@ -137,3 +137,26 @@ async fn partial_collector_failure_retains_evidence_findings_and_reports_partial
     assert_eq!(stored.status, ScanStatus::Partial);
     assert_eq!(repo.list_findings(out.summary.id).await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn deduplicates_unknown_findings_distinctly_by_missing_key_and_counts_after_dedupe() {
+    let repo = SqliteStorage::open_in_memory().unwrap();
+    let req = ScanRequest {
+        profile_id: None,
+        scope: ScanScope {
+            categories: vec![],
+            device_ids: vec![],
+        },
+        requested_collectors: vec![],
+        timeout_ms: 5_000,
+        include_sensitive_local_evidence: false,
+    };
+    let r1: Arc<dyn DiagnosticRule> = Arc::new(ld_rules::UnsupportedDistributionRule::default());
+    let r2: Arc<dyn DiagnosticRule> = Arc::new(ld_rules::LowAvailableMemoryRule::default());
+    let out = run_scan(&req, &[], &[r1, r2], &repo, "fedora")
+        .await
+        .unwrap();
+
+    assert_eq!(out.findings.len(), 2);
+    assert_eq!(out.coverage.unknown_checks, 2);
+}

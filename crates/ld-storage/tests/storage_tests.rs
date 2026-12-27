@@ -170,6 +170,36 @@ async fn retention_cleanup_deletes_old_evidence_and_protects_min_audit_window() 
         .unwrap();
     assert!(report.integrity_ok);
     assert_eq!(report.evidence_deleted, 1);
+
+    let zero_ev = storage.run_retention_cleanup(UnixMillis(45 * 86_400_000), 0, 180);
+    assert_eq!(zero_ev.unwrap_err().code, ErrorCode::InvalidArgument);
+}
+
+#[test]
+fn rejects_opening_structurally_corrupted_db_and_empty_table_name() {
+    let tmp = TempDir::new("bad_btree");
+    let db_path = tmp.0.join("bad.db");
+    {
+        let _storage = SqliteStorage::open(&db_path).unwrap();
+    }
+    // Corrupt the page-1 B-tree header right after the 100-byte SQLite file header
+    let mut bytes = fs::read(&db_path).unwrap();
+    let len = bytes.len();
+    assert!(len >= 4096);
+    for b in &mut bytes[100..108] {
+        *b = 0xff;
+    }
+    fs::write(&db_path, &bytes).unwrap();
+    assert_eq!(
+        SqliteStorage::open(&db_path).unwrap_err().code,
+        ErrorCode::DatabaseUnavailable
+    );
+
+    let mem = SqliteStorage::open_in_memory().unwrap();
+    assert_eq!(
+        mem.table_has_column("", "id").unwrap_err().code,
+        ErrorCode::InvalidArgument
+    );
 }
 
 #[tokio::test]

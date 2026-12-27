@@ -1,6 +1,6 @@
 //! Diagnostic report preview and automatic redaction pipeline (`ADR-005`, `TDD-017`).
 
-use ld_config::{RedactionCounts, redact_text};
+use ld_config::{RedactionCounts, is_sensitive_key, redact_text};
 use ld_domain::{Evidence, Finding, RedactionLevel, ScanSummary, UnixMillis};
 use serde::Serialize;
 use serde_json::Value;
@@ -91,6 +91,8 @@ fn redact_finding(finding: &Finding, totals: &mut RedactionCountsSummary) -> Fin
 fn redact_evidence(ev: &Evidence, totals: &mut RedactionCountsSummary) -> Evidence {
     let mut out = ev.clone();
     if ev.redaction == RedactionLevel::Public {
+        out.key = apply_redaction(&out.key, totals);
+        out.unit = out.unit.as_deref().map(|u| apply_redaction(u, totals));
         out.value = redact_json_value(&ev.value, totals);
     } else {
         out.value = Value::String("[EXCLUDED_BY_POLICY]".to_owned());
@@ -110,7 +112,16 @@ fn redact_json_value(value: &Value, totals: &mut RedactionCountsSummary) -> Valu
         ),
         Value::Object(map) => Value::Object(
             map.iter()
-                .map(|(k, v)| (k.clone(), redact_json_value(v, totals)))
+                .map(|(k, v)| {
+                    let clean_key = apply_redaction(k, totals);
+                    let clean_val = if is_sensitive_key(k) {
+                        totals.secrets += 1;
+                        Value::String("[REDACTED]".to_owned())
+                    } else {
+                        redact_json_value(v, totals)
+                    };
+                    (clean_key, clean_val)
+                })
                 .collect(),
         ),
         other => other.clone(),

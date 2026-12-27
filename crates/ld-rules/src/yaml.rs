@@ -67,22 +67,19 @@ struct LeafPredicate {
     exists: Option<bool>,
 }
 
-/// Parsed declarative YAML rule implementing [`DiagnosticRule`].
+/// Parsed declarative YAML rule implementing [`DiagnosticRule`] with zero heap leaks.
 #[derive(Debug, Clone)]
 pub struct YamlRule {
-    id_static: &'static str,
-    version_static: &'static str,
-    required_keys_static: &'static [&'static str],
     spec: RawYamlRule,
 }
 
 impl YamlRule {
-    /// Parses a YAML rule definition, rejecting unknown fields or unsupported operators.
+    /// Parses a YAML rule definition, rejecting unknown fields, non-finite numbers,
+    /// contradictory predicates, undeclared `when` keys, or unsupported operators.
     ///
     /// # Errors
     ///
-    /// Returns `RuleEvaluationFailed` on invalid YAML syntax, unknown fields, empty `requires`,
-    /// or unsupported operators.
+    /// Returns `RuleEvaluationFailed` on invalid YAML syntax or disallowed rule semantics.
     pub fn from_yaml(input: &str) -> Result<Self, AppError> {
         let spec: RawYamlRule = serde_yaml_ng::from_str(input).map_err(|_| {
             rule_error("YAML rule definition is invalid or contains disallowed operators/fields.")
@@ -95,39 +92,25 @@ impl YamlRule {
                 "Rule requires at least one evidence key with positive max_age_seconds.",
             ));
         }
-        validate_condition(&spec.when)?;
+        let declared_keys: Vec<&str> = spec.requires.iter().map(|r| r.key.as_str()).collect();
+        validate_condition(&spec.when, &declared_keys)?;
 
-        let id_static: &'static str = Box::leak(spec.id.clone().into_boxed_str());
-        let version_static: &'static str = Box::leak(spec.version.clone().into_boxed_str());
-        let leaked_keys: Vec<&'static str> = spec
-            .requires
-            .iter()
-            .map(|r| &*Box::leak(r.key.clone().into_boxed_str()))
-            .collect();
-        let required_keys_static: &'static [&'static str] =
-            Box::leak(leaked_keys.into_boxed_slice());
-
-        Ok(Self {
-            id_static,
-            version_static,
-            required_keys_static,
-            spec,
-        })
+        Ok(Self { spec })
     }
 }
 
 #[async_trait]
 impl DiagnosticRule for YamlRule {
-    fn id(&self) -> &'static str {
-        self.id_static
+    fn id(&self) -> &str {
+        &self.spec.id
     }
 
-    fn version(&self) -> &'static str {
-        self.version_static
+    fn version(&self) -> &str {
+        &self.spec.version
     }
 
-    fn required_evidence_keys(&self) -> &'static [&'static str] {
-        self.required_keys_static
+    fn required_evidence_keys(&self) -> Vec<&str> {
+        self.spec.requires.iter().map(|r| r.key.as_str()).collect()
     }
 
     async fn evaluate(
@@ -140,9 +123,9 @@ impl DiagnosticRule for YamlRule {
             let Some(ev) = latest_evidence(evidence, &req.key) else {
                 return Ok(vec![unknown_finding(
                     context,
-                    self.id_static,
-                    self.version_static,
-                    &format!("Rule '{}' missing required evidence", self.id_static),
+                    &self.spec.id,
+                    &self.spec.version,
+                    &format!("Rule '{}' missing required evidence", self.spec.id),
                     &format!("Required evidence key '{}' was absent.", req.key),
                     evidence_ids,
                     "Missing evidence is never treated as healthy.",
@@ -153,9 +136,9 @@ impl DiagnosticRule for YamlRule {
                 evidence_ids.push(ev.id);
                 return Ok(vec![unknown_finding(
                     context,
-                    self.id_static,
-                    self.version_static,
-                    &format!("Rule '{}' evidence is stale", self.id_static),
+                    &self.spec.id,
+                    &self.spec.version,
+                    &format!("Rule '{}' evidence is stale", self.spec.id),
                     &format!(
                         "Evidence key '{}' exceeded its {}-second freshness limit.",
                         req.key, req.max_age_seconds
@@ -180,13 +163,13 @@ impl DiagnosticRule for YamlRule {
         Ok(vec![Finding {
             id: FindingId::new(),
             scan_id: context.scan_id,
-            rule_id: self.id_static.to_owned(),
-            rule_version: self.version_static.to_owned(),
+            rule_id: self.spec.id.clone(),
+            rule_version: self.spec.version.clone(),
             title: self.spec.finding.title.clone(),
             summary: self.spec.finding.summary.clone(),
             explanation: format!(
                 "Matched declarative rule '{}' v{} against fresh collected evidence.",
-                self.id_static, self.version_static
+                self.spec.id, self.spec.version
             ),
             severity: self.spec.severity,
             confidence: self.spec.confidence,
@@ -196,20 +179,20 @@ impl DiagnosticRule for YamlRule {
             remediation_ids: self.spec.remediation_ids.clone(),
             detected_at: context.now,
             updated_at: context.now,
-            deduplication_key: deduplication_key(self.id_static, &context.platform_id),
+            deduplication_key: deduplication_key(&self.spec.id, &context.platform_id),
             limitations,
         }])
     }
 }
 
-fn validate_condition(cond: &Condition) -> Result<(), AppError> {
+fn validate_condition(cond: &Condition, declared_keys: &[&str]) -> Result<(), AppError> {
     match cond {
         Condition::All { all } => {
             if all.is_empty() {
                 return Err(rule_error("'all' condition must not be empty."));
             }
             for item in all {
-                validate_condition(item)?;
+                validate_condition(item, declared_keys)?;
             }
         }
         Condition::Any { any } => {
@@ -217,26 +200,54 @@ fn validate_condition(cond: &Condition) -> Result<(), AppError> {
                 return Err(rule_error("'any' condition must not be empty."));
             }
             for item in any {
-                validate_condition(item)?;
+                validate_condition(item, declared_keys)?;
             }
         }
-        Condition::Not { not } => validate_condition(not)?,
+        Condition::Not { not } => validate_condition(not, declared_keys)?,
         Condition::Leaf(leaf) => {
-            let has_op = leaf.equals.is_some()
+            if !declared_keys.contains(&leaf.key.as_str()) {
+                return Err(rule_error(
+                    "Condition references an evidence key not declared in 'requires'.",
+                ));
+            }
+            let has_value_op = leaf.equals.is_some()
                 || leaf.not_equals.is_some()
                 || leaf.gt.is_some()
                 || leaf.gte.is_some()
                 || leaf.lt.is_some()
-                || leaf.lte.is_some()
-                || leaf.exists.is_some();
-            if !has_op {
+                || leaf.lte.is_some();
+            if !has_value_op && leaf.exists.is_none() {
                 return Err(rule_error(
                     "Leaf predicate must specify at least one allowlisted operator.",
                 ));
             }
+            if leaf.exists == Some(false) && has_value_op {
+                return Err(rule_error(
+                    "Leaf predicate cannot combine 'exists: false' with value comparisons.",
+                ));
+            }
+            for n in [leaf.gt, leaf.gte, leaf.lt, leaf.lte].into_iter().flatten() {
+                if !n.is_finite() {
+                    return Err(rule_error(
+                        "Numeric comparison thresholds must be finite numbers.",
+                    ));
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn json_same_type(a: &Value, b: &Value) -> bool {
+    matches!(
+        (a, b),
+        (Value::Null, Value::Null)
+            | (Value::Bool(_), Value::Bool(_))
+            | (Value::Number(_), Value::Number(_))
+            | (Value::String(_), Value::String(_))
+            | (Value::Array(_), Value::Array(_))
+            | (Value::Object(_), Value::Object(_))
+    )
 }
 
 fn eval_condition(cond: &Condition, evidence: &[Evidence]) -> bool {
@@ -259,28 +270,40 @@ fn eval_condition(cond: &Condition, evidence: &[Evidence]) -> bool {
             {
                 return false;
             }
-            if let Some(unexpected) = &leaf.not_equals
-                && &ev.value == unexpected
-            {
-                return false;
+            if let Some(unexpected) = &leaf.not_equals {
+                if !json_same_type(&ev.value, unexpected) || &ev.value == unexpected {
+                    return false;
+                }
             }
             if let Some(threshold) = leaf.gt
-                && ev.value.as_f64().is_none_or(|v| v <= threshold)
+                && ev
+                    .value
+                    .as_f64()
+                    .is_none_or(|v| !v.is_finite() || v <= threshold)
             {
                 return false;
             }
             if let Some(threshold) = leaf.gte
-                && ev.value.as_f64().is_none_or(|v| v < threshold)
+                && ev
+                    .value
+                    .as_f64()
+                    .is_none_or(|v| !v.is_finite() || v < threshold)
             {
                 return false;
             }
             if let Some(threshold) = leaf.lt
-                && ev.value.as_f64().is_none_or(|v| v >= threshold)
+                && ev
+                    .value
+                    .as_f64()
+                    .is_none_or(|v| !v.is_finite() || v >= threshold)
             {
                 return false;
             }
             if let Some(threshold) = leaf.lte
-                && ev.value.as_f64().is_none_or(|v| v > threshold)
+                && ev
+                    .value
+                    .as_f64()
+                    .is_none_or(|v| !v.is_finite() || v > threshold)
             {
                 return false;
             }

@@ -33,7 +33,7 @@
 ---
 
 > [!NOTE]
-> **Project Status:** TDD Plan Tasks 1–5 are implemented on branch `feat/tdd-tasks-2-5` — 10 Rust crates (`ld-domain`, `ld-contracts`, `ld-config`, `ld-platform`, `ld-capabilities`, `ld-collectors`, `ld-diagnostics`, `ld-rules`, `ld-storage`, `ld-reporting`), migrations `0001`–`0003`, 10 diagnostic rules (2 compiled + 8 declarative YAML), and redacted report previews are tested (`40/40` passing). Next up: privileged D-Bus agent (`Task 6`), operation registry/playbooks/repair engine (`Task 7`), and Qt 6/QML desktop GUI (`Task 8`).
+> **Project Status:** TDD Plan Tasks 1–5 are implemented on branch `feat/tdd-tasks-2-5` — 10 Rust crates (`ld-domain`, `ld-contracts`, `ld-config`, `ld-platform`, `ld-capabilities`, `ld-collectors`, `ld-diagnostics`, `ld-rules`, `ld-storage`, `ld-reporting`), migrations `0001`–`0003`, 10 diagnostic rules (2 compiled + 8 declarative YAML), and redacted report previews are tested (`46/46` passing). Next up: privileged D-Bus agent (`Task 6`), operation registry/playbooks/repair engine (`Task 7`), and Qt 6/QML desktop GUI (`Task 8`).
 
 > [!IMPORTANT]
 > **Operating Principle:** *Detect with evidence. Explain uncertainty. Repair only within verified boundaries. Preserve user data. Verify every result. Recover safely when a repair fails.*
