@@ -1,0 +1,1510 @@
+//! Compiled allowlisted repair operation registry (ADR-003, TDD §8.2).
+
+use async_trait::async_trait;
+use ld_agent_protocol::is_valid_operation_id;
+use ld_backup::{BackupStore, sha256_hex};
+use ld_config::redact_text;
+use ld_domain::{
+    AppError, BackupId, ErrorCode, RepairRisk, RepairStepId, RepairTransactionId, UnixMillis,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Explicitly prohibited generic execution operation IDs (ADR-003, TDD §8.2).
+pub const PROHIBITED_OPERATIONS: &[&str] = &[
+    "shell.run",
+    "command.execute",
+    "write_arbitrary_file",
+    "delete_path",
+];
+
+const MAX_COMMAND_OUTPUT_BYTES: u64 = 64 * 1024;
+const ALLOWED_BINARIES: &[&str] = &[
+    "/usr/bin/systemctl",
+    "/usr/bin/apt-get",
+    "/usr/bin/dnf",
+    "/usr/bin/resolvectl",
+    "/usr/bin/nscd",
+];
+
+/// Polkit action IDs aligned with `packaging/polkit/org.linuxdoctor.agent.policy`.
+pub const POLKIT_SERVICE_CONTROL: &str = "org.linuxdoctor.agent.service-control";
+/// Polkit action ID for package metadata refresh operations.
+pub const POLKIT_PACKAGE_REPAIR: &str = "org.linuxdoctor.agent.package-repair";
+/// Polkit action ID for scoped config backup/restore operations.
+pub const POLKIT_STORAGE_RECOVERY: &str = "org.linuxdoctor.agent.storage-recovery";
+
+/// Idempotency classification required for every compiled operation (`ADR-003`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdempotencyClass {
+    /// Safe to repeat when state is verified.
+    Idempotent,
+    /// Deduplicated by opaque identifier or backup handle.
+    Deduplicated,
+    /// Must require fresh preflight and user approval before retry.
+    NonIdempotent,
+}
+
+/// Static metadata declared by each compiled repair operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OperationMetadata {
+    /// Canonical operation identifier.
+    pub id: &'static str,
+    /// Semantic version of the operation contract.
+    pub version: &'static str,
+    /// Associated Polkit action ID.
+    pub polkit_action_id: &'static str,
+    /// Canonical risk classification (`ADR-009`).
+    pub risk: RepairRisk,
+    /// Whether a verified backup is required prior to execution.
+    pub requires_backup: bool,
+    /// Whether a rollback path is supported.
+    pub rollback_supported: bool,
+    /// Idempotency class (`ADR-003`).
+    pub idempotency: IdempotencyClass,
+    /// Bounded execution timeout in seconds.
+    pub timeout_seconds: u32,
+    /// Audit classification label.
+    pub audit_class: &'static str,
+}
+
+/// Per-invocation execution context passed to compiled operations.
+#[derive(Debug, Clone)]
+pub struct OperationContext {
+    /// Owning repair transaction identifier.
+    pub transaction_id: RepairTransactionId,
+    /// Executing repair step identifier.
+    pub step_id: RepairStepId,
+    /// Request/audit correlation identifier.
+    pub correlation_id: String,
+    /// Optional app-owned backup store for config backup/restore operations.
+    pub backup_store: Option<Arc<BackupStore>>,
+    /// Optional root directory containing allowlisted config files.
+    pub config_root: Option<PathBuf>,
+    /// Execution timestamp (UTC Unix ms).
+    pub now: UnixMillis,
+}
+
+/// Outcome of a non-mutating precondition check.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PreflightResult {
+    /// Whether execution preconditions passed.
+    pub allowed: bool,
+    /// Safe explanatory reasons when blocked or warning.
+    pub reasons: Vec<String>,
+    /// Whether a backup is required before mutation.
+    pub requires_backup: bool,
+    /// Optional redacted snapshot of prior state.
+    pub prior_state: Option<Value>,
+}
+
+/// Safe redacted outcome of a compiled operation invocation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationResult {
+    /// Redacted summary string.
+    pub summary: String,
+    /// Logical identifiers of changed resources.
+    pub changed_resources: Vec<String>,
+    /// Minimal redacted rollback handle, if rollback is supported.
+    pub rollback_handle: Option<Value>,
+}
+
+/// Output captured from a fixed-binary [`HostExecutor`] invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandOutput {
+    /// Process exit code.
+    pub exit_code: i32,
+    /// Bounded stdout text.
+    pub stdout: String,
+    /// Bounded stderr text.
+    pub stderr: String,
+}
+
+/// Injectable non-shell executor enforcing static executable paths (`program: &'static str`).
+#[async_trait]
+pub trait HostExecutor: Send + Sync {
+    /// Executes an allowlisted fixed binary directly (zero shell invocation/interpolation).
+    async fn run(
+        &self,
+        program: &'static str,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<CommandOutput, AppError>;
+}
+
+/// Production fixed-binary executor (no `/bin/sh`, bounded reads, kills child on timeout).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DirectHostExecutor;
+
+#[async_trait]
+impl HostExecutor for DirectHostExecutor {
+    async fn run(
+        &self,
+        program: &'static str,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<CommandOutput, AppError> {
+        if !ALLOWED_BINARIES.contains(&program) {
+            return Err(op_error(
+                ErrorCode::UnsafeOperation,
+                "Executable path is not in the compiled binary allowlist.",
+            ));
+        }
+        let owned_args = args.to_vec();
+        tokio::task::spawn_blocking(move || run_direct_blocking(program, &owned_args, timeout))
+            .await
+            .map_err(|_| op_error(ErrorCode::OperationFailed, "Command worker task panicked."))?
+    }
+}
+
+fn run_direct_blocking(
+    program: &'static str,
+    args: &[String],
+    timeout: Duration,
+) -> Result<CommandOutput, AppError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_| {
+            op_error(
+                ErrorCode::CapabilityUnavailable,
+                "Required tool is unavailable.",
+            )
+        })?;
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(op_error(
+                    ErrorCode::OperationTimeout,
+                    "Operation exceeded its timeout budget and was terminated.",
+                ));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(op_error(
+                    ErrorCode::OperationFailed,
+                    "Failed while waiting for operation process.",
+                ));
+            }
+        }
+    };
+
+    let stdout = read_bounded(child.stdout.take());
+    let stderr = read_bounded(child.stderr.take());
+    Ok(CommandOutput {
+        exit_code: status.code().unwrap_or(-1),
+        stdout,
+        stderr,
+    })
+}
+
+fn read_bounded<R: Read>(reader: Option<R>) -> String {
+    let Some(r) = reader else {
+        return String::new();
+    };
+    let mut buf = Vec::new();
+    let _ = r.take(MAX_COMMAND_OUTPUT_BYTES).read_to_end(&mut buf);
+    redact_text(&String::from_utf8_lossy(&buf)).0
+}
+
+/// Trait implemented by every compiled, allowlisted repair operation (`ADR-003`).
+#[async_trait]
+pub trait RepairOperation: Send + Sync {
+    /// Returns immutable static operation metadata.
+    fn metadata(&self) -> OperationMetadata;
+    /// Validates typed arguments strictly without side effects.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidArgument` on unknown fields, bad types, or disallowed values.
+    fn validate_arguments(&self, args: &Value) -> Result<(), AppError>;
+    /// Checks preconditions without mutating host state.
+    async fn preflight(
+        &self,
+        args: &Value,
+        ctx: &OperationContext,
+    ) -> Result<PreflightResult, AppError>;
+    /// Executes one allowlisted operation.
+    async fn execute(
+        &self,
+        args: &Value,
+        ctx: &OperationContext,
+    ) -> Result<OperationResult, AppError>;
+    /// Verifies postconditions (read-only).
+    async fn verify(&self, args: &Value, ctx: &OperationContext) -> Result<bool, AppError>;
+    /// Attempts rollback using a minimal redacted handle.
+    async fn rollback(&self, handle: &Value, ctx: &OperationContext) -> Result<(), AppError>;
+}
+
+/// Allowlisted user systemd service names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UserServiceName {
+    /// `PipeWire` audio server.
+    #[serde(rename = "pipewire")]
+    Pipewire,
+    /// `PipeWire` `PulseAudio` compatibility service.
+    #[serde(rename = "pipewire-pulse")]
+    PipewirePulse,
+    /// `WirePlumber` session manager.
+    #[serde(rename = "wireplumber")]
+    Wireplumber,
+    /// `PulseAudio` server.
+    #[serde(rename = "pulseaudio")]
+    Pulseaudio,
+}
+
+impl UserServiceName {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pipewire => "pipewire",
+            Self::PipewirePulse => "pipewire-pulse",
+            Self::Wireplumber => "wireplumber",
+            Self::Pulseaudio => "pulseaudio",
+        }
+    }
+}
+
+/// Allowlisted system systemd service names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SystemServiceName {
+    /// `NetworkManager` daemon.
+    #[serde(rename = "NetworkManager")]
+    NetworkManager,
+    /// systemd-resolved DNS stub resolver.
+    #[serde(rename = "systemd-resolved")]
+    SystemdResolved,
+    /// `BlueZ` Bluetooth daemon.
+    #[serde(rename = "bluetooth")]
+    Bluetooth,
+    /// CUPS printing daemon.
+    #[serde(rename = "cups")]
+    Cups,
+    /// Avahi mDNS daemon.
+    #[serde(rename = "avahi-daemon")]
+    AvahiDaemon,
+}
+
+impl SystemServiceName {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NetworkManager => "NetworkManager",
+            Self::SystemdResolved => "systemd-resolved",
+            Self::Bluetooth => "bluetooth",
+            Self::Cups => "cups",
+            Self::AvahiDaemon => "avahi-daemon",
+        }
+    }
+}
+
+/// Allowlisted configuration identifiers mapped strictly to fixed relative paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllowlistedConfigId {
+    /// `etc/systemd/resolved.conf`
+    ResolvedConf,
+    /// `etc/fstab`
+    Fstab,
+    /// `etc/hosts`
+    Hosts,
+    /// `etc/nsswitch.conf`
+    NsswitchConf,
+    /// `etc/wireplumber/wireplumber.conf`
+    WireplumberConf,
+}
+
+impl AllowlistedConfigId {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ResolvedConf => "resolved_conf",
+            Self::Fstab => "fstab",
+            Self::Hosts => "hosts",
+            Self::NsswitchConf => "nsswitch_conf",
+            Self::WireplumberConf => "wireplumber_conf",
+        }
+    }
+
+    fn relative_path(self) -> &'static str {
+        match self {
+            Self::ResolvedConf => "etc/systemd/resolved.conf",
+            Self::Fstab => "etc/fstab",
+            Self::Hosts => "etc/hosts",
+            Self::NsswitchConf => "etc/nsswitch.conf",
+            Self::WireplumberConf => "etc/wireplumber/wireplumber.conf",
+        }
+    }
+}
+
+/// Resolves an allowlisted logical `config_id` to its fixed relative path (zero user paths).
+///
+/// # Errors
+///
+/// Returns `InvalidArgument` if `config_id` is not in [`AllowlistedConfigId`].
+pub fn resolve_allowlisted_config_path(config_id: &str) -> Result<&'static str, AppError> {
+    let parsed: AllowlistedConfigId =
+        serde_json::from_value(Value::String(config_id.to_owned()))
+            .map_err(|_| op_error(ErrorCode::InvalidArgument, "Unknown allowlisted config_id."))?;
+    Ok(parsed.relative_path())
+}
+
+/// Allowlisted DNS cache backend identifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DnsBackendId {
+    /// `systemd-resolved` via `resolvectl flush-caches`.
+    #[serde(rename = "systemd-resolved")]
+    SystemdResolved,
+    /// `nscd` via `nscd -i hosts`.
+    #[serde(rename = "nscd")]
+    Nscd,
+    /// `dnsmasq` reload via `systemctl reload dnsmasq`.
+    #[serde(rename = "dnsmasq")]
+    Dnsmasq,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UserServiceArgs {
+    service_name: UserServiceName,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SystemServiceArgs {
+    service_name: SystemServiceName,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupConfigArgs {
+    config_id: AllowlistedConfigId,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreConfigBackupArgs {
+    backup_id: BackupId,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlushDnsArgs {
+    backend_id: DnsBackendId,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceRollbackHandle {
+    service_name: String,
+    previous_state: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RestoreRollbackHandle {
+    pre_restore_backup_id: BackupId,
+    config_id: AllowlistedConfigId,
+}
+
+/// Compiled operation registry disallowing arbitrary execution and duplicate IDs.
+#[derive(Default)]
+pub struct OperationRegistry {
+    ops: BTreeMap<&'static str, Arc<dyn RepairOperation>>,
+}
+
+impl OperationRegistry {
+    /// Creates an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a registry populated with all 8 canonical TDD §8.2 operations.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a built-in static operation violates registry invariants.
+    pub fn with_default_operations(executor: Arc<dyn HostExecutor>) -> Self {
+        let mut reg = Self::new();
+        let ops: Vec<Arc<dyn RepairOperation>> = vec![
+            Arc::new(UserServiceInspectOp {
+                executor: executor.clone(),
+            }),
+            Arc::new(UserServiceRestartOp {
+                executor: executor.clone(),
+            }),
+            Arc::new(SystemServiceRestartOp {
+                executor: executor.clone(),
+            }),
+            Arc::new(AptRefreshMetadataOp {
+                executor: executor.clone(),
+            }),
+            Arc::new(DnfRefreshMetadataOp {
+                executor: executor.clone(),
+            }),
+            Arc::new(FileBackupConfigOp),
+            Arc::new(FileRestoreConfigBackupOp),
+            Arc::new(FlushDnsCacheOp { executor }),
+        ];
+        for op in ops {
+            reg.register(op).expect("built-in operation must register");
+        }
+        reg
+    }
+
+    /// Registers one compiled operation, rejecting prohibited, malformed, or duplicate IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UnsafeOperation`, `InvalidArgument`, or `Conflict`.
+    pub fn register(&mut self, op: Arc<dyn RepairOperation>) -> Result<(), AppError> {
+        let meta = op.metadata();
+        if PROHIBITED_OPERATIONS.contains(&meta.id) {
+            return Err(op_error(
+                ErrorCode::UnsafeOperation,
+                "Refusing to register prohibited generic execution operation.",
+            ));
+        }
+        if !is_valid_operation_id(meta.id) {
+            return Err(op_error(
+                ErrorCode::InvalidArgument,
+                "Operation identifier violates allowlist format.",
+            ));
+        }
+        if self.ops.contains_key(meta.id) {
+            return Err(op_error(
+                ErrorCode::Conflict,
+                "Operation identifier is already registered.",
+            ));
+        }
+        self.ops.insert(meta.id, op);
+        Ok(())
+    }
+
+    /// Returns a registered operation by ID, explicitly rejecting prohibited IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UnsafeOperation` for prohibited IDs and `NotFound` for unknown IDs.
+    pub fn get(&self, operation_id: &str) -> Result<Arc<dyn RepairOperation>, AppError> {
+        if PROHIBITED_OPERATIONS.contains(&operation_id) {
+            return Err(op_error(
+                ErrorCode::UnsafeOperation,
+                "Operation is prohibited; generic execution is never supported.",
+            ));
+        }
+        self.ops.get(operation_id).cloned().ok_or_else(|| {
+            op_error(
+                ErrorCode::NotFound,
+                "Requested operation_id is not registered.",
+            )
+        })
+    }
+
+    /// Lists all registered static operation identifiers in sorted order.
+    pub fn ids(&self) -> Vec<&'static str> {
+        self.ops.keys().copied().collect()
+    }
+
+    /// Validates an operation ID and its strict typed arguments without executing it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `UnsafeOperation`, `NotFound`, or `InvalidArgument`.
+    pub fn validate_operation_call(
+        &self,
+        operation_id: &str,
+        args: &Value,
+    ) -> Result<OperationMetadata, AppError> {
+        let op = self.get(operation_id)?;
+        validate_safe_strings(args)?;
+        op.validate_arguments(args)?;
+        Ok(op.metadata())
+    }
+}
+
+fn validate_safe_strings(value: &Value) -> Result<(), AppError> {
+    match value {
+        Value::String(s)
+            if s.contains("..")
+                || s.contains('\0')
+                || s.chars()
+                    .any(|c| c.is_control() || matches!(c, ';' | '|' | '&' | '`' | '$')) =>
+        {
+            return Err(op_error(
+                ErrorCode::InvalidArgument,
+                "Argument string contains disallowed traversal or shell metacharacters.",
+            ));
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_safe_strings(item)?;
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                validate_safe_strings(&Value::String(k.clone()))?;
+                validate_safe_strings(v)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_strict<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T, AppError> {
+    validate_safe_strings(args)?;
+    serde_json::from_value(args.clone()).map_err(|_| {
+        op_error(
+            ErrorCode::InvalidArgument,
+            "Operation arguments failed strict schema validation.",
+        )
+    })
+}
+
+async fn query_service_state(
+    executor: &dyn HostExecutor,
+    user_scope: bool,
+    service: &str,
+    timeout: Duration,
+) -> Result<String, AppError> {
+    let mut cmd_args = Vec::new();
+    if user_scope {
+        cmd_args.push("--user".to_owned());
+    }
+    cmd_args.push("is-active".to_owned());
+    cmd_args.push(service.to_owned());
+    let out = executor
+        .run("/usr/bin/systemctl", &cmd_args, timeout)
+        .await?;
+    Ok(out.stdout.trim().to_owned())
+}
+
+async fn run_service_action(
+    executor: &dyn HostExecutor,
+    user_scope: bool,
+    action: &str,
+    service: &str,
+    timeout: Duration,
+) -> Result<CommandOutput, AppError> {
+    let mut cmd_args = Vec::new();
+    if user_scope {
+        cmd_args.push("--user".to_owned());
+    }
+    cmd_args.push(action.to_owned());
+    cmd_args.push(service.to_owned());
+    executor.run("/usr/bin/systemctl", &cmd_args, timeout).await
+}
+
+struct UserServiceInspectOp {
+    executor: Arc<dyn HostExecutor>,
+}
+
+#[async_trait]
+impl RepairOperation for UserServiceInspectOp {
+    fn metadata(&self) -> OperationMetadata {
+        OperationMetadata {
+            id: "systemd.user_service.inspect",
+            version: "1.0.0",
+            polkit_action_id: POLKIT_SERVICE_CONTROL,
+            risk: RepairRisk::Informational,
+            requires_backup: false,
+            rollback_supported: false,
+            idempotency: IdempotencyClass::Idempotent,
+            timeout_seconds: 15,
+            audit_class: "service.inspect",
+        }
+    }
+
+    fn validate_arguments(&self, args: &Value) -> Result<(), AppError> {
+        let _: UserServiceArgs = parse_strict(args)?;
+        Ok(())
+    }
+
+    async fn preflight(
+        &self,
+        args: &Value,
+        _ctx: &OperationContext,
+    ) -> Result<PreflightResult, AppError> {
+        let _: UserServiceArgs = parse_strict(args)?;
+        Ok(PreflightResult {
+            allowed: true,
+            reasons: Vec::new(),
+            requires_backup: false,
+            prior_state: None,
+        })
+    }
+
+    async fn execute(
+        &self,
+        args: &Value,
+        _ctx: &OperationContext,
+    ) -> Result<OperationResult, AppError> {
+        let parsed: UserServiceArgs = parse_strict(args)?;
+        let state = query_service_state(
+            self.executor.as_ref(),
+            true,
+            parsed.service_name.as_str(),
+            Duration::from_secs(u64::from(self.metadata().timeout_seconds)),
+        )
+        .await?;
+        Ok(OperationResult {
+            summary: redact_text(&format!(
+                "User service {} state: {state}",
+                parsed.service_name.as_str()
+            ))
+            .0,
+            changed_resources: Vec::new(),
+            rollback_handle: None,
+        })
+    }
+
+    async fn verify(&self, args: &Value, _ctx: &OperationContext) -> Result<bool, AppError> {
+        let parsed: UserServiceArgs = parse_strict(args)?;
+        let state = query_service_state(
+            self.executor.as_ref(),
+            true,
+            parsed.service_name.as_str(),
+            Duration::from_secs(u64::from(self.metadata().timeout_seconds)),
+        )
+        .await?;
+        Ok(state == "active")
+    }
+
+    async fn rollback(&self, _handle: &Value, _ctx: &OperationContext) -> Result<(), AppError> {
+        Err(op_error(
+            ErrorCode::InvalidArgument,
+            "Read-only inspect operation does not support rollback.",
+        ))
+    }
+}
+
+struct UserServiceRestartOp {
+    executor: Arc<dyn HostExecutor>,
+}
+
+#[async_trait]
+impl RepairOperation for UserServiceRestartOp {
+    fn metadata(&self) -> OperationMetadata {
+        OperationMetadata {
+            id: "systemd.user_service.restart",
+            version: "1.0.0",
+            polkit_action_id: POLKIT_SERVICE_CONTROL,
+            risk: RepairRisk::Low,
+            requires_backup: false,
+            rollback_supported: true,
+            idempotency: IdempotencyClass::Idempotent,
+            timeout_seconds: 30,
+            audit_class: "service.restart",
+        }
+    }
+
+    fn validate_arguments(&self, args: &Value) -> Result<(), AppError> {
+        let _: UserServiceArgs = parse_strict(args)?;
+        Ok(())
+    }
+
+    async fn preflight(
+        &self,
+        args: &Value,
+        _ctx: &OperationContext,
+    ) -> Result<PreflightResult, AppError> {
+        let parsed: UserServiceArgs = parse_strict(args)?;
+        let state = query_service_state(
+            self.executor.as_ref(),
+            true,
+            parsed.service_name.as_str(),
+            Duration::from_secs(15),
+        )
+        .await?;
+        Ok(PreflightResult {
+            allowed: true,
+            reasons: Vec::new(),
+            requires_backup: false,
+            prior_state: Some(json!({ "active_state": state })),
+        })
+    }
+
+    async fn execute(
+        &self,
+        args: &Value,
+        _ctx: &OperationContext,
+    ) -> Result<OperationResult, AppError> {
+        let parsed: UserServiceArgs = parse_strict(args)?;
+        let service = parsed.service_name.as_str();
+        let timeout = Duration::from_secs(u64::from(self.metadata().timeout_seconds));
+        let prior = query_service_state(self.executor.as_ref(), true, service, timeout).await?;
+        let out =
+            run_service_action(self.executor.as_ref(), true, "restart", service, timeout).await?;
+        if out.exit_code != 0 {
+            return Err(op_error(
+                ErrorCode::OperationFailed,
+                "Failed to restart allowlisted user service.",
+            ));
+        }
+        Ok(OperationResult {
+            summary: format!("Restarted user service {service}"),
+            changed_resources: vec![format!("user-service:{service}")],
+            rollback_handle: Some(json!({
+                "service_name": service,
+                "previous_state": prior,
+            })),
+        })
+    }
+
+    async fn verify(&self, args: &Value, _ctx: &OperationContext) -> Result<bool, AppError> {
+        let parsed: UserServiceArgs = parse_strict(args)?;
+        let state = query_service_state(
+            self.executor.as_ref(),
+            true,
+            parsed.service_name.as_str(),
+            Duration::from_secs(15),
+        )
+        .await?;
+        Ok(state == "active")
+    }
+
+    async fn rollback(&self, handle: &Value, _ctx: &OperationContext) -> Result<(), AppError> {
+        let parsed: ServiceRollbackHandle = parse_strict(handle)?;
+        let service: UserServiceName = serde_json::from_value(Value::String(parsed.service_name))
+            .map_err(|_| {
+            op_error(
+                ErrorCode::InvalidArgument,
+                "Rollback handle contains unknown user service name.",
+            )
+        })?;
+        let action = match parsed.previous_state.as_str() {
+            "active" => "restart",
+            "inactive" | "dead" => "stop",
+            _ => {
+                return Err(op_error(
+                    ErrorCode::PreconditionFailed,
+                    "Prior user service state is unknown; cannot safely roll back.",
+                ));
+            }
+        };
+        let out = run_service_action(
+            self.executor.as_ref(),
+            true,
+            action,
+            service.as_str(),
+            Duration::from_secs(30),
+        )
+        .await?;
+        if out.exit_code != 0 {
+            return Err(op_error(
+                ErrorCode::RollbackFailed,
+                "Rollback action failed for user service.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct SystemServiceRestartOp {
+    executor: Arc<dyn HostExecutor>,
+}
+
+#[async_trait]
+impl RepairOperation for SystemServiceRestartOp {
+    fn metadata(&self) -> OperationMetadata {
+        OperationMetadata {
+            id: "systemd.system_service.restart",
+            version: "1.0.0",
+            polkit_action_id: POLKIT_SERVICE_CONTROL,
+            risk: RepairRisk::Medium,
+            requires_backup: false,
+            rollback_supported: true,
+            idempotency: IdempotencyClass::Idempotent,
+            timeout_seconds: 30,
+            audit_class: "service.restart",
+        }
+    }
+
+    fn validate_arguments(&self, args: &Value) -> Result<(), AppError> {
+        let _: SystemServiceArgs = parse_strict(args)?;
+        Ok(())
+    }
+
+    async fn preflight(
+        &self,
+        args: &Value,
+        _ctx: &OperationContext,
+    ) -> Result<PreflightResult, AppError> {
+        let parsed: SystemServiceArgs = parse_strict(args)?;
+        let state = query_service_state(
+            self.executor.as_ref(),
+            false,
+            parsed.service_name.as_str(),
+            Duration::from_secs(15),
+        )
+        .await?;
+        Ok(PreflightResult {
+            allowed: true,
+            reasons: Vec::new(),
+            requires_backup: false,
+            prior_state: Some(json!({ "active_state": state })),
+        })
+    }
+
+    async fn execute(
+        &self,
+        args: &Value,
+        _ctx: &OperationContext,
+    ) -> Result<OperationResult, AppError> {
+        let parsed: SystemServiceArgs = parse_strict(args)?;
+        let service = parsed.service_name.as_str();
+        let timeout = Duration::from_secs(u64::from(self.metadata().timeout_seconds));
+        let prior = query_service_state(self.executor.as_ref(), false, service, timeout).await?;
+        let out =
+            run_service_action(self.executor.as_ref(), false, "restart", service, timeout).await?;
+        if out.exit_code != 0 {
+            return Err(op_error(
+                ErrorCode::OperationFailed,
+                "Failed to restart allowlisted system service.",
+            ));
+        }
+        Ok(OperationResult {
+            summary: format!("Restarted system service {service}"),
+            changed_resources: vec![format!("system-service:{service}")],
+            rollback_handle: Some(json!({
+                "service_name": service,
+                "previous_state": prior,
+            })),
+        })
+    }
+
+    async fn verify(&self, args: &Value, _ctx: &OperationContext) -> Result<bool, AppError> {
+        let parsed: SystemServiceArgs = parse_strict(args)?;
+        let state = query_service_state(
+            self.executor.as_ref(),
+            false,
+            parsed.service_name.as_str(),
+            Duration::from_secs(15),
+        )
+        .await?;
+        Ok(state == "active")
+    }
+
+    async fn rollback(&self, handle: &Value, _ctx: &OperationContext) -> Result<(), AppError> {
+        let parsed: ServiceRollbackHandle = parse_strict(handle)?;
+        let service: SystemServiceName = serde_json::from_value(Value::String(parsed.service_name))
+            .map_err(|_| {
+                op_error(
+                    ErrorCode::InvalidArgument,
+                    "Rollback handle contains unknown system service name.",
+                )
+            })?;
+        let action = match parsed.previous_state.as_str() {
+            "active" => "restart",
+            "inactive" | "dead" => "stop",
+            _ => {
+                return Err(op_error(
+                    ErrorCode::PreconditionFailed,
+                    "Prior system service state is unknown; cannot safely roll back.",
+                ));
+            }
+        };
+        let out = run_service_action(
+            self.executor.as_ref(),
+            false,
+            action,
+            service.as_str(),
+            Duration::from_secs(30),
+        )
+        .await?;
+        if out.exit_code != 0 {
+            return Err(op_error(
+                ErrorCode::RollbackFailed,
+                "Rollback action failed for system service.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct AptRefreshMetadataOp {
+    executor: Arc<dyn HostExecutor>,
+}
+
+#[async_trait]
+impl RepairOperation for AptRefreshMetadataOp {
+    fn metadata(&self) -> OperationMetadata {
+        OperationMetadata {
+            id: "package.apt.refresh_metadata",
+            version: "1.0.0",
+            polkit_action_id: POLKIT_PACKAGE_REPAIR,
+            risk: RepairRisk::Low,
+            requires_backup: false,
+            rollback_supported: false,
+            idempotency: IdempotencyClass::Idempotent,
+            timeout_seconds: 120,
+            audit_class: "package.refresh",
+        }
+    }
+
+    fn validate_arguments(&self, args: &Value) -> Result<(), AppError> {
+        let _: EmptyArgs = parse_strict(args)?;
+        Ok(())
+    }
+
+    async fn preflight(
+        &self,
+        args: &Value,
+        _ctx: &OperationContext,
+    ) -> Result<PreflightResult, AppError> {
+        let _: EmptyArgs = parse_strict(args)?;
+        Ok(PreflightResult {
+            allowed: true,
+            reasons: Vec::new(),
+            requires_backup: false,
+            prior_state: None,
+        })
+    }
+
+    async fn execute(
+        &self,
+        args: &Value,
+        _ctx: &OperationContext,
+    ) -> Result<OperationResult, AppError> {
+        let _: EmptyArgs = parse_strict(args)?;
+        let out = self
+            .executor
+            .run(
+                "/usr/bin/apt-get",
+                &["update".to_owned()],
+                Duration::from_secs(u64::from(self.metadata().timeout_seconds)),
+            )
+            .await?;
+        if out.exit_code != 0 {
+            return Err(op_error(
+                ErrorCode::OperationFailed,
+                "APT metadata refresh failed.",
+            ));
+        }
+        Ok(OperationResult {
+            summary: "Refreshed APT package metadata.".to_owned(),
+            changed_resources: vec!["package-cache:apt".to_owned()],
+            rollback_handle: None,
+        })
+    }
+
+    async fn verify(&self, args: &Value, _ctx: &OperationContext) -> Result<bool, AppError> {
+        let _: EmptyArgs = parse_strict(args)?;
+        Ok(true)
+    }
+
+    async fn rollback(&self, _handle: &Value, _ctx: &OperationContext) -> Result<(), AppError> {
+        Err(op_error(
+            ErrorCode::InvalidArgument,
+            "APT metadata refresh does not support rollback.",
+        ))
+    }
+}
+
+struct DnfRefreshMetadataOp {
+    executor: Arc<dyn HostExecutor>,
+}
+
+#[async_trait]
+impl RepairOperation for DnfRefreshMetadataOp {
+    fn metadata(&self) -> OperationMetadata {
+        OperationMetadata {
+            id: "package.dnf.refresh_metadata",
+            version: "1.0.0",
+            polkit_action_id: POLKIT_PACKAGE_REPAIR,
+            risk: RepairRisk::Low,
+            requires_backup: false,
+            rollback_supported: false,
+            idempotency: IdempotencyClass::Idempotent,
+            timeout_seconds: 120,
+            audit_class: "package.refresh",
+        }
+    }
+
+    fn validate_arguments(&self, args: &Value) -> Result<(), AppError> {
+        let _: EmptyArgs = parse_strict(args)?;
+        Ok(())
+    }
+
+    async fn preflight(
+        &self,
+        args: &Value,
+        _ctx: &OperationContext,
+    ) -> Result<PreflightResult, AppError> {
+        let _: EmptyArgs = parse_strict(args)?;
+        Ok(PreflightResult {
+            allowed: true,
+            reasons: Vec::new(),
+            requires_backup: false,
+            prior_state: None,
+        })
+    }
+
+    async fn execute(
+        &self,
+        args: &Value,
+        _ctx: &OperationContext,
+    ) -> Result<OperationResult, AppError> {
+        let _: EmptyArgs = parse_strict(args)?;
+        let out = self
+            .executor
+            .run(
+                "/usr/bin/dnf",
+                &["makecache".to_owned(), "--refresh".to_owned()],
+                Duration::from_secs(u64::from(self.metadata().timeout_seconds)),
+            )
+            .await?;
+        if out.exit_code != 0 {
+            return Err(op_error(
+                ErrorCode::OperationFailed,
+                "DNF metadata refresh failed.",
+            ));
+        }
+        Ok(OperationResult {
+            summary: "Refreshed DNF package metadata.".to_owned(),
+            changed_resources: vec!["package-cache:dnf".to_owned()],
+            rollback_handle: None,
+        })
+    }
+
+    async fn verify(&self, args: &Value, _ctx: &OperationContext) -> Result<bool, AppError> {
+        let _: EmptyArgs = parse_strict(args)?;
+        Ok(true)
+    }
+
+    async fn rollback(&self, _handle: &Value, _ctx: &OperationContext) -> Result<(), AppError> {
+        Err(op_error(
+            ErrorCode::InvalidArgument,
+            "DNF metadata refresh does not support rollback.",
+        ))
+    }
+}
+
+struct FileBackupConfigOp;
+
+#[async_trait]
+impl RepairOperation for FileBackupConfigOp {
+    fn metadata(&self) -> OperationMetadata {
+        OperationMetadata {
+            id: "file.backup_config",
+            version: "1.0.0",
+            polkit_action_id: POLKIT_STORAGE_RECOVERY,
+            risk: RepairRisk::Informational,
+            requires_backup: false,
+            rollback_supported: false,
+            idempotency: IdempotencyClass::Idempotent,
+            timeout_seconds: 30,
+            audit_class: "config.backup",
+        }
+    }
+
+    fn validate_arguments(&self, args: &Value) -> Result<(), AppError> {
+        let _: BackupConfigArgs = parse_strict(args)?;
+        Ok(())
+    }
+
+    async fn preflight(
+        &self,
+        args: &Value,
+        ctx: &OperationContext,
+    ) -> Result<PreflightResult, AppError> {
+        let parsed: BackupConfigArgs = parse_strict(args)?;
+        let allowed = ctx.backup_store.is_some() && ctx.config_root.is_some();
+        let mut reasons = Vec::new();
+        if !allowed {
+            reasons.push("Backup store or config root is not configured.".to_owned());
+        } else if let Some(root) = &ctx.config_root
+            && BackupStore::read_safe_file(root, parsed.config_id.relative_path()).is_err()
+        {
+            return Ok(PreflightResult {
+                allowed: false,
+                reasons: vec![
+                    "Target allowlisted configuration file is unavailable or rejected.".to_owned(),
+                ],
+                requires_backup: false,
+                prior_state: None,
+            });
+        }
+        Ok(PreflightResult {
+            allowed,
+            reasons,
+            requires_backup: false,
+            prior_state: None,
+        })
+    }
+
+    async fn execute(
+        &self,
+        args: &Value,
+        ctx: &OperationContext,
+    ) -> Result<OperationResult, AppError> {
+        let parsed: BackupConfigArgs = parse_strict(args)?;
+        let store = ctx.backup_store.as_ref().ok_or_else(|| {
+            op_error(
+                ErrorCode::PreconditionFailed,
+                "Backup store is not configured.",
+            )
+        })?;
+        let root = ctx.config_root.as_ref().ok_or_else(|| {
+            op_error(
+                ErrorCode::PreconditionFailed,
+                "Config root is not configured.",
+            )
+        })?;
+        let artifact = store.create_backup(
+            root,
+            parsed.config_id.relative_path(),
+            parsed.config_id.as_str(),
+            ctx.transaction_id,
+            ctx.now,
+        )?;
+        Ok(OperationResult {
+            summary: format!(
+                "Created verified backup for config {}",
+                parsed.config_id.as_str()
+            ),
+            changed_resources: vec![format!("backup:{}", artifact.id)],
+            rollback_handle: Some(json!({
+                "backup_id": artifact.id,
+                "checksum_sha256": artifact.checksum_sha256,
+            })),
+        })
+    }
+
+    async fn verify(&self, args: &Value, _ctx: &OperationContext) -> Result<bool, AppError> {
+        let _: BackupConfigArgs = parse_strict(args)?;
+        Ok(true)
+    }
+
+    async fn rollback(&self, _handle: &Value, _ctx: &OperationContext) -> Result<(), AppError> {
+        Err(op_error(
+            ErrorCode::InvalidArgument,
+            "Backup creation does not support rollback.",
+        ))
+    }
+}
+
+struct FileRestoreConfigBackupOp;
+
+#[async_trait]
+impl RepairOperation for FileRestoreConfigBackupOp {
+    fn metadata(&self) -> OperationMetadata {
+        OperationMetadata {
+            id: "file.restore_config_backup",
+            version: "1.0.0",
+            polkit_action_id: POLKIT_STORAGE_RECOVERY,
+            risk: RepairRisk::Medium,
+            requires_backup: true,
+            rollback_supported: true,
+            idempotency: IdempotencyClass::Deduplicated,
+            timeout_seconds: 30,
+            audit_class: "config.restore",
+        }
+    }
+
+    fn validate_arguments(&self, args: &Value) -> Result<(), AppError> {
+        let _: RestoreConfigBackupArgs = parse_strict(args)?;
+        Ok(())
+    }
+
+    async fn preflight(
+        &self,
+        args: &Value,
+        ctx: &OperationContext,
+    ) -> Result<PreflightResult, AppError> {
+        let parsed: RestoreConfigBackupArgs = parse_strict(args)?;
+        let (Some(store), Some(_root)) = (&ctx.backup_store, &ctx.config_root) else {
+            return Ok(PreflightResult {
+                allowed: false,
+                reasons: vec!["Backup store or config root is not configured.".to_owned()],
+                requires_backup: true,
+                prior_state: None,
+            });
+        };
+        let artifact = store.find_backup(parsed.backup_id)?;
+        let _ = resolve_allowlisted_config_path(&artifact.resource_id)?;
+        let _ = store.verify_backup(&artifact)?;
+        Ok(PreflightResult {
+            allowed: true,
+            reasons: Vec::new(),
+            requires_backup: true,
+            prior_state: Some(json!({ "config_id": artifact.resource_id })),
+        })
+    }
+
+    async fn execute(
+        &self,
+        args: &Value,
+        ctx: &OperationContext,
+    ) -> Result<OperationResult, AppError> {
+        let parsed: RestoreConfigBackupArgs = parse_strict(args)?;
+        let store = ctx.backup_store.as_ref().ok_or_else(|| {
+            op_error(
+                ErrorCode::PreconditionFailed,
+                "Backup store is not configured.",
+            )
+        })?;
+        let root = ctx.config_root.as_ref().ok_or_else(|| {
+            op_error(
+                ErrorCode::PreconditionFailed,
+                "Config root is not configured.",
+            )
+        })?;
+        let artifact = store.find_backup(parsed.backup_id)?;
+        let rel_path = resolve_allowlisted_config_path(&artifact.resource_id)?;
+        // Always capture a pre-restore backup before overwriting the target config.
+        let pre_restore = store.create_backup(
+            root,
+            rel_path,
+            &artifact.resource_id,
+            ctx.transaction_id,
+            ctx.now,
+        )?;
+        store.restore_backup(&artifact, root, rel_path)?;
+        Ok(OperationResult {
+            summary: format!(
+                "Restored config {} from verified backup",
+                artifact.resource_id
+            ),
+            changed_resources: vec![format!("config:{}", artifact.resource_id)],
+            rollback_handle: Some(json!({
+                "pre_restore_backup_id": pre_restore.id,
+                "config_id": artifact.resource_id,
+            })),
+        })
+    }
+
+    async fn verify(&self, args: &Value, ctx: &OperationContext) -> Result<bool, AppError> {
+        let parsed: RestoreConfigBackupArgs = parse_strict(args)?;
+        let (Some(store), Some(root)) = (&ctx.backup_store, &ctx.config_root) else {
+            return Ok(false);
+        };
+        let artifact = store.find_backup(parsed.backup_id)?;
+        let rel_path = resolve_allowlisted_config_path(&artifact.resource_id)?;
+        let current = BackupStore::read_safe_file(root, rel_path)?;
+        Ok(sha256_hex(&current) == artifact.checksum_sha256)
+    }
+
+    async fn rollback(&self, handle: &Value, ctx: &OperationContext) -> Result<(), AppError> {
+        let parsed: RestoreRollbackHandle = parse_strict(handle)?;
+        let store = ctx.backup_store.as_ref().ok_or_else(|| {
+            op_error(
+                ErrorCode::PreconditionFailed,
+                "Backup store is not configured.",
+            )
+        })?;
+        let root = ctx.config_root.as_ref().ok_or_else(|| {
+            op_error(
+                ErrorCode::PreconditionFailed,
+                "Config root is not configured.",
+            )
+        })?;
+        let pre_restore = store.find_backup(parsed.pre_restore_backup_id)?;
+        if pre_restore.resource_id != parsed.config_id.as_str() {
+            return Err(op_error(
+                ErrorCode::BackupFailed,
+                "Pre-restore backup does not match target config_id.",
+            ));
+        }
+        store.restore_backup(&pre_restore, root, parsed.config_id.relative_path())
+    }
+}
+
+struct FlushDnsCacheOp {
+    executor: Arc<dyn HostExecutor>,
+}
+
+#[async_trait]
+impl RepairOperation for FlushDnsCacheOp {
+    fn metadata(&self) -> OperationMetadata {
+        OperationMetadata {
+            id: "network.dns.flush_cache",
+            version: "1.0.0",
+            polkit_action_id: POLKIT_SERVICE_CONTROL,
+            risk: RepairRisk::Low,
+            requires_backup: false,
+            rollback_supported: false,
+            idempotency: IdempotencyClass::Idempotent,
+            timeout_seconds: 20,
+            audit_class: "network.dns_flush",
+        }
+    }
+
+    fn validate_arguments(&self, args: &Value) -> Result<(), AppError> {
+        let _: FlushDnsArgs = parse_strict(args)?;
+        Ok(())
+    }
+
+    async fn preflight(
+        &self,
+        args: &Value,
+        _ctx: &OperationContext,
+    ) -> Result<PreflightResult, AppError> {
+        let _: FlushDnsArgs = parse_strict(args)?;
+        Ok(PreflightResult {
+            allowed: true,
+            reasons: Vec::new(),
+            requires_backup: false,
+            prior_state: None,
+        })
+    }
+
+    async fn execute(
+        &self,
+        args: &Value,
+        _ctx: &OperationContext,
+    ) -> Result<OperationResult, AppError> {
+        let parsed: FlushDnsArgs = parse_strict(args)?;
+        let timeout = Duration::from_secs(u64::from(self.metadata().timeout_seconds));
+        let (program, cmd_args, label) = match parsed.backend_id {
+            DnsBackendId::SystemdResolved => (
+                "/usr/bin/resolvectl",
+                vec!["flush-caches".to_owned()],
+                "systemd-resolved",
+            ),
+            DnsBackendId::Nscd => (
+                "/usr/bin/nscd",
+                vec!["-i".to_owned(), "hosts".to_owned()],
+                "nscd",
+            ),
+            DnsBackendId::Dnsmasq => (
+                "/usr/bin/systemctl",
+                vec!["reload".to_owned(), "dnsmasq".to_owned()],
+                "dnsmasq",
+            ),
+        };
+        let out = self.executor.run(program, &cmd_args, timeout).await?;
+        if out.exit_code != 0 {
+            return Err(op_error(
+                ErrorCode::OperationFailed,
+                "Failed to flush DNS cache for requested backend.",
+            ));
+        }
+        Ok(OperationResult {
+            summary: format!("Flushed DNS cache via {label}."),
+            changed_resources: vec![format!("dns-cache:{label}")],
+            rollback_handle: None,
+        })
+    }
+
+    async fn verify(&self, args: &Value, _ctx: &OperationContext) -> Result<bool, AppError> {
+        let _: FlushDnsArgs = parse_strict(args)?;
+        Ok(true)
+    }
+
+    async fn rollback(&self, _handle: &Value, _ctx: &OperationContext) -> Result<(), AppError> {
+        Err(op_error(
+            ErrorCode::InvalidArgument,
+            "DNS cache flush does not support rollback.",
+        ))
+    }
+}
+
+fn op_error(code: ErrorCode, message: &str) -> AppError {
+    AppError {
+        code,
+        message: redact_text(message).0,
+        retryable: false,
+        user_action: Some("Review operation arguments and system prerequisites.".to_owned()),
+        correlation_id: "ld-operation-registry".to_owned(),
+        details: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn direct_executor_rejects_shell_binary() {
+        let exec = DirectHostExecutor;
+        let err = exec
+            .run(
+                "/bin/sh",
+                &["-c".to_owned(), "true".to_owned()],
+                Duration::from_secs(1),
+            )
+            .await
+            .expect_err("shell binary must be rejected");
+        assert_eq!(err.code, ErrorCode::UnsafeOperation);
+    }
+
+    #[tokio::test]
+    async fn backup_and_restore_roundtrip_creates_pre_restore_backup_and_rolls_back() {
+        let root = std::env::temp_dir().join(format!("ld-opreg-{}", Uuid::new_v4()));
+        let backup_root = root.join("backups");
+        let cfg_root = root.join("rootfs");
+        fs::create_dir_all(cfg_root.join("etc/systemd")).expect("mkdir etc/systemd");
+        let target = cfg_root.join("etc/systemd/resolved.conf");
+        fs::write(&target, b"original\n").expect("write original");
+
+        let store = Arc::new(BackupStore::open_or_create(&backup_root).expect("backup store"));
+        let reg = OperationRegistry::with_default_operations(Arc::new(DirectHostExecutor));
+        let ctx = OperationContext {
+            transaction_id: RepairTransactionId::new(),
+            step_id: RepairStepId::new(),
+            correlation_id: "opreg-test".to_owned(),
+            backup_store: Some(store.clone()),
+            config_root: Some(cfg_root.clone()),
+            now: UnixMillis(1_800_000_000_000),
+        };
+
+        let backup_op = reg.get("file.backup_config").expect("backup op");
+        let backup_res = backup_op
+            .execute(&json!({ "config_id": "resolved_conf" }), &ctx)
+            .await
+            .expect("create backup");
+        let backup_id = backup_res
+            .rollback_handle
+            .as_ref()
+            .and_then(|v| v.get("backup_id"))
+            .cloned()
+            .expect("backup_id in handle");
+
+        fs::write(&target, b"modified\n").expect("modify target");
+        let restore_op = reg.get("file.restore_config_backup").expect("restore op");
+        let restore_res = restore_op
+            .execute(&json!({ "backup_id": backup_id }), &ctx)
+            .await
+            .expect("restore backup");
+        assert_eq!(fs::read(&target).expect("read restored"), b"original\n");
+        assert!(
+            restore_op
+                .verify(&json!({ "backup_id": backup_id }), &ctx)
+                .await
+                .expect("verify restored")
+        );
+
+        let rb_handle = restore_res.rollback_handle.expect("pre-restore handle");
+        restore_op
+            .rollback(&rb_handle, &ctx)
+            .await
+            .expect("rollback restore");
+        assert_eq!(fs::read(&target).expect("read rolled back"), b"modified\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

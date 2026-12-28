@@ -1,0 +1,20 @@
+id: system.backup_resolved_config
+version: "1.0.0"
+title: "Back up resolved configuration"
+description: "Creates a SHA-256 checksummed, permission-restricted backup of /etc/systemd/resolved.conf."
+platforms:
+  distro_ids: ["fedora", "ubuntu", "debian", "arch"]
+  architectures: ["x86_64", "aarch64"]
+  init_systems: ["systemd"]
+risk: informational
+requires_reboot: false
+review_status: verified
+evidence_requirements: []
+operations:
+  - id: backup_resolved
+    operation_id: file.backup_config
+    arguments:
+      config_id: resolved_conf
+    timeout_seconds: 20
+    preconditions: []
+    backup: none

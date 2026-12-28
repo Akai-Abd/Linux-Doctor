@@ -14,6 +14,10 @@ members = [
     "crates/ld-agent-protocol",
     "crates/ld-agent-client",
     "crates/ld-agent",
+    "crates/ld-backup",
+    "crates/ld-operation-registry",
+    "crates/ld-playbooks",
+    "crates/ld-repair",
     "apps/privileged-agent",
 ]
 
@@ -30,16 +34,21 @@ async-trait = "0.1"
 ld-agent = { path = "crates/ld-agent" }
 ld-agent-client = { path = "crates/ld-agent-client" }
 ld-agent-protocol = { path = "crates/ld-agent-protocol" }
+ld-backup = { path = "crates/ld-backup" }
 ld-collectors = { path = "crates/ld-collectors" }
 libc = "0.2"
 ld-config = { path = "crates/ld-config" }
 ld-contracts = { path = "crates/ld-contracts" }
 ld-domain = { path = "crates/ld-domain" }
+ld-operation-registry = { path = "crates/ld-operation-registry" }
 ld-platform = { path = "crates/ld-platform" }
+ld-playbooks = { path = "crates/ld-playbooks" }
+ld-repair = { path = "crates/ld-repair" }
 ld-rules = { path = "crates/ld-rules" }
 ld-storage = { path = "crates/ld-storage" }
 regex = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }
+rustix = { version = "1.1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"

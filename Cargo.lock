@@ -295,6 +295,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ld-backup"
+version = "0.1.0"
+dependencies = [
+ "ld-config",
+ "ld-domain",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "uuid",
+]
+
+[[package]]
 name = "ld-capabilities"
 version = "0.1.0"
 dependencies = [
@@ -356,6 +369,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ld-operation-registry"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ld-agent-protocol",
+ "ld-backup",
+ "ld-config",
+ "ld-domain",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ld-platform"
 version = "0.1.0"
 dependencies = [
@@ -363,6 +391,38 @@ dependencies = [
  "ld-domain",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "ld-playbooks"
+version = "0.1.0"
+dependencies = [
+ "ld-agent-protocol",
+ "ld-domain",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+]
+
+[[package]]
+name = "ld-repair"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ld-agent-client",
+ "ld-agent-protocol",
+ "ld-backup",
+ "ld-config",
+ "ld-contracts",
+ "ld-domain",
+ "ld-operation-registry",
+ "ld-playbooks",
+ "ld-storage",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -392,6 +452,7 @@ name = "ld-storage"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "ld-config",
  "ld-domain",
  "rusqlite",
  "serde",
