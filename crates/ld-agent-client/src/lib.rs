@@ -289,32 +289,39 @@ impl AgentClient for DbusAgentClient {
 }
 
 fn map_zbus_error(err: &zbus::Error, request_id: &str) -> AppError {
-    if let zbus::Error::MethodError(name, _, _) = err {
-        let name_str = name.as_str();
-        if name_str.ends_with("AccessDenied") {
-            return client_error(
-                ErrorCode::PermissionDenied,
-                "D-Bus access to privileged agent was denied.",
-                false,
-                request_id,
-            );
-        }
-        if name_str.ends_with("InvalidArgs") {
-            return client_error(
-                ErrorCode::InvalidArgument,
-                "D-Bus rejected invalid method arguments.",
-                false,
-                request_id,
-            );
-        }
-        if name_str.ends_with("UnknownMethod") {
-            return client_error(
-                ErrorCode::NotFound,
-                "Requested agent method does not exist.",
-                false,
-                request_id,
-            );
-        }
+    let fdo_err = match err {
+        zbus::Error::FDO(inner) => Some(inner.as_ref()),
+        _ => None,
+    };
+    if matches!(fdo_err, Some(zbus::fdo::Error::AccessDenied(_)))
+        || matches!(err, zbus::Error::MethodError(name, _, _) if name.as_str().ends_with("AccessDenied"))
+    {
+        return client_error(
+            ErrorCode::PermissionDenied,
+            "D-Bus access to privileged agent was denied.",
+            false,
+            request_id,
+        );
+    }
+    if matches!(fdo_err, Some(zbus::fdo::Error::InvalidArgs(_)))
+        || matches!(err, zbus::Error::MethodError(name, _, _) if name.as_str().ends_with("InvalidArgs"))
+    {
+        return client_error(
+            ErrorCode::InvalidArgument,
+            "D-Bus rejected invalid method arguments.",
+            false,
+            request_id,
+        );
+    }
+    if matches!(fdo_err, Some(zbus::fdo::Error::UnknownMethod(_)))
+        || matches!(err, zbus::Error::MethodError(name, _, _) if name.as_str().ends_with("UnknownMethod"))
+    {
+        return client_error(
+            ErrorCode::NotFound,
+            "Requested agent method does not exist.",
+            false,
+            request_id,
+        );
     }
     client_error(
         ErrorCode::AgentUnavailable,
@@ -332,5 +339,215 @@ fn client_error(code: ErrorCode, message: &str, retryable: bool, correlation_id:
         user_action: Some("Verify linux-doctor-agent is installed and active.".to_owned()),
         correlation_id: correlation_id.to_owned(),
         details: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use zbus::names::OwnedErrorName;
+
+    fn sample_method_call() -> zbus::Message {
+        zbus::Message::method_call(OBJECT_PATH, "GetAgentInfo")
+            .build(&())
+            .expect("valid method call message")
+    }
+
+    fn method_error(name: &str) -> zbus::Error {
+        let err_name: OwnedErrorName = name.try_into().expect("valid D-Bus error name");
+        let reply = sample_method_call();
+        zbus::Error::MethodError(err_name, Some("detail".to_owned()), reply)
+    }
+
+    #[test]
+    fn decode_response_accepts_valid_ok_envelope() {
+        let envelope = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "req-123",
+            "ok": true,
+            "data": { "value": 42 },
+            "error": null
+        })
+        .to_string();
+
+        let decoded: Value = decode_response(&envelope, "req-123").expect("valid envelope");
+        assert_eq!(decoded, json!({ "value": 42 }));
+    }
+
+    #[test]
+    fn decode_response_passes_through_structured_app_error_even_when_request_id_differs() {
+        let expected = AppError {
+            code: ErrorCode::PermissionDenied,
+            message: "Authorization was denied.".to_owned(),
+            retryable: true,
+            user_action: Some("Grant Polkit permission.".to_owned()),
+            correlation_id: "agent-corr-99".to_owned(),
+            details: Some(json!({ "op": "systemd.user_service.restart" })),
+        };
+        let envelope = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "different-envelope-id",
+            "ok": false,
+            "data": null,
+            "error": expected
+        })
+        .to_string();
+
+        let err = decode_response::<Value>(&envelope, "client-req-1").expect_err("must return err");
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+        assert_eq!(err.message, "Authorization was denied.");
+        assert!(err.retryable);
+        assert_eq!(err.correlation_id, "agent-corr-99");
+        assert_eq!(
+            err.details,
+            Some(json!({ "op": "systemd.user_service.restart" }))
+        );
+    }
+
+    #[test]
+    fn decode_response_rejects_oversized_reply() {
+        let oversized = "x".repeat(MAX_PAYLOAD_BYTES + 1);
+        let err =
+            decode_response::<Value>(&oversized, "req-big").expect_err("oversized reply rejected");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(!err.retryable);
+        assert!(err.message.contains("1 MiB"));
+    }
+
+    #[test]
+    fn decode_response_rejects_malformed_json() {
+        let err = decode_response::<Value>("{not valid json", "req-bad")
+            .expect_err("malformed json rejected");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(!err.retryable);
+    }
+
+    #[test]
+    fn decode_response_rejects_wrong_protocol_version() {
+        let envelope = json!({
+            "protocol_version": PROTOCOL_VERSION + 1,
+            "request_id": "req-ver",
+            "ok": true,
+            "data": {},
+            "error": null
+        })
+        .to_string();
+
+        let err =
+            decode_response::<Value>(&envelope, "req-ver").expect_err("wrong version rejected");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(!err.retryable);
+    }
+
+    #[test]
+    fn decode_response_rejects_mismatched_request_id_on_ok_envelope() {
+        let envelope = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "other-req",
+            "ok": true,
+            "data": {},
+            "error": null
+        })
+        .to_string();
+
+        let err =
+            decode_response::<Value>(&envelope, "expected-req").expect_err("mismatch rejected");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(!err.retryable);
+    }
+
+    #[test]
+    fn decode_response_rejects_ok_envelope_without_data() {
+        let envelope = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "req-empty",
+            "ok": true,
+            "data": null,
+            "error": null
+        })
+        .to_string();
+
+        let err =
+            decode_response::<Value>(&envelope, "req-empty").expect_err("missing data rejected");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(!err.retryable);
+    }
+
+    #[test]
+    fn decode_response_rejects_error_envelope_without_error() {
+        let envelope = json!({
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": "req-no-err",
+            "ok": false,
+            "data": null,
+            "error": null
+        })
+        .to_string();
+
+        let err =
+            decode_response::<Value>(&envelope, "req-no-err").expect_err("missing error rejected");
+        assert_eq!(err.code, ErrorCode::InternalError);
+        assert!(!err.retryable);
+    }
+
+    #[test]
+    fn map_zbus_error_maps_known_method_errors_and_fallbacks() {
+        let denied = map_zbus_error(
+            &method_error("org.freedesktop.DBus.Error.AccessDenied"),
+            "req-a",
+        );
+        assert_eq!(denied.code, ErrorCode::PermissionDenied);
+        assert!(!denied.retryable);
+
+        let invalid = map_zbus_error(
+            &method_error("org.freedesktop.DBus.Error.InvalidArgs"),
+            "req-b",
+        );
+        assert_eq!(invalid.code, ErrorCode::InvalidArgument);
+        assert!(!invalid.retryable);
+
+        let missing = map_zbus_error(
+            &method_error("org.freedesktop.DBus.Error.UnknownMethod"),
+            "req-c",
+        );
+        assert_eq!(missing.code, ErrorCode::NotFound);
+        assert!(!missing.retryable);
+
+        let unrecognized =
+            map_zbus_error(&method_error("org.freedesktop.DBus.Error.Failed"), "req-d");
+        assert_eq!(unrecognized.code, ErrorCode::AgentUnavailable);
+        assert!(!unrecognized.retryable);
+
+        let non_method = map_zbus_error(&zbus::Error::MissingField, "req-e");
+        assert_eq!(non_method.code, ErrorCode::AgentUnavailable);
+        assert!(!non_method.retryable);
+    }
+
+    #[test]
+    fn maps_zbus_6_fdo_errors_to_expected_domain_codes() {
+        let denied = zbus::Error::FDO(Box::new(zbus::fdo::Error::AccessDenied(
+            "denied".to_owned(),
+        )));
+        let invalid = zbus::Error::FDO(Box::new(zbus::fdo::Error::InvalidArgs(
+            "bad args".to_owned(),
+        )));
+        let unknown =
+            zbus::Error::FDO(Box::new(zbus::fdo::Error::UnknownMethod("nope".to_owned())));
+        let other = zbus::Error::FDO(Box::new(zbus::fdo::Error::Failed("boom".to_owned())));
+
+        let denied_err = map_zbus_error(&denied, "req-1");
+        let invalid_err = map_zbus_error(&invalid, "req-2");
+        let unknown_err = map_zbus_error(&unknown, "req-3");
+        let other_err = map_zbus_error(&other, "req-4");
+
+        assert_eq!(denied_err.code, ErrorCode::PermissionDenied);
+        assert_eq!(invalid_err.code, ErrorCode::InvalidArgument);
+        assert_eq!(unknown_err.code, ErrorCode::NotFound);
+        assert_eq!(other_err.code, ErrorCode::AgentUnavailable);
+        assert!(!denied_err.retryable);
+        assert!(!invalid_err.retryable);
+        assert!(!unknown_err.retryable);
+        assert!(!other_err.retryable);
     }
 }
