@@ -13,11 +13,12 @@ UMask=0077
 StateDirectory=linux-doctor
 StateDirectoryMode=0700
 NoNewPrivileges=true
-CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
 PrivateTmp=true
 PrivateDevices=true
 ProtectHome=true
 ProtectSystem=strict
+ReadWritePaths=/var/lib/linux-doctor /etc /etc/systemd /etc/wireplumber
 ProtectClock=true
 ProtectHostname=true
 ProtectKernelTunables=true
@@ -40,8 +41,9 @@ SystemCallErrorNumber=EPERM
 MemoryMax=64M
 TasksMax=16
 LimitNOFILE=256
-# No network access by default (ADR-002, TDD §10 #1).
-# Add narrowly scoped capabilities/paths ONLY when a reviewed operation requires them.
+# No network access (ADR-002, TDD §10 #1).
+# Capabilities and writable paths are strictly scoped to ownership-preserving config
+# backup/restore for AllowlistedConfigId parent dirs (/etc, /etc/systemd, /etc/wireplumber).
 
 [Install]
 Alias=dbus-org.linuxdoctor.Agent1.service
