@@ -260,6 +260,8 @@ transaction plan.
 
 ### 5.11 System files and configuration --- P1
 
+> **Phase 4 status (2026-12-28, read-only & planning slice):** `SystemFilesCollector` (`system.files`, wired into `AppService::build_collectors` with allowlisted `/usr/sbin/ldconfig`/`/usr/bin/ldconfig -p` probe), metadata-only `/etc/machine-id` checking (contents never read), `build_config_diff_preview` (allowlisted single-file paths `/etc/fstab`, `/etc/hosts`, `/etc/resolv.conf`, `/etc/nsswitch.conf`, `/etc/ld.so.conf`, bounded/redacted unified diff up to `MAX_DIFF_LINES = 200`, SHA-256 digests, `backup_required: true`), and `SystemFileIntegrityRule` (`system.files.integrity`, enforcing `system.files.recursive_permission_changes_allowed == false`) are implemented and wired into `BootKernelScreenDto` and `BootKernelPage.qml`. New privileged mutating system-file recovery operations remain pending.
+
 -   Inspect selected critical configuration files.
 -   Detect invalid syntax where a reliable validator exists.
 -   Identify broken links, missing files, and permission anomalies.
@@ -273,6 +275,8 @@ transaction plan.
     or release.
 
 ### 5.12 Kernel and boot diagnostics --- P1
+
+> **Phase 4 status (2026-12-28, read-only & planning slice):** `KernelBootCollector` (`system.boot_kernel`, wired into `AppService::build_collectors`) inspects running/installed kernels and initramfs pairing, `/proc/modules`, Linux ABI `/proc/sys/kernel/tainted` bits 0–18, firmware mode, UEFI `SecureBoot-*` efivar with allowlisted `mokutil --sb-state` fallback, `dkms status`, `bootctl {status,list} --no-pager`, and `efibootmgr` (`[]`/`-v`, count-only without raw device paths), always emitting `boot.bootloader_write_performed: false`. Side-effect-free planners (`plan_kernel_downgrade`, `plan_driver_recovery`, `plan_filesystem_recovery`), 7 built-in `offline_recovery_guides()`, and deterministic rules (`boot.kernel.health`, `boot.kernel.downgrade_safety`, `boot.bootloader.write_guard`) are wired into `BootKernelScreenDto` and `BootKernelPage.qml`. New privileged mutating kernel, driver, and bootloader operations remain pending.
 
 -   Identify installed and running kernels.
 -   Inspect module loading, DKMS, initramfs, firmware, and boot logs.
@@ -755,6 +759,8 @@ states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
 -   Verification and rollback framework
 
 ### Phase 4 --- Advanced recovery
+
+> **Implementation progress (2026-12-28, read-only & planning slice):** Added allowlisted read-only probes (`dkms`, `bootctl`, `efibootmgr`, `mokutil`, `ldconfig`), `SystemFilesCollector` (`system.files`) + `build_config_diff_preview`, `KernelBootCollector` (`system.boot_kernel`), side-effect-free planners (`plan_kernel_downgrade`, `plan_driver_recovery`, `plan_filesystem_recovery`) + 7 built-in `offline_recovery_guides()`, 4 deterministic Phase 4 safety rules (`system.files.integrity`, `boot.kernel.health`, `boot.kernel.downgrade_safety`, `boot.bootloader.write_guard`), and `AppService` / `BootKernelScreenDto` / `BootKernelPage.qml` end-to-end wiring (`11` collectors total in `ScanProfile::FullReadOnly`, `293/293` workspace tests passing across `54` non-doc targets, `0` failed, `0` ignored; `20` doc-test targets, `0` doc-tests). **Remaining:** new privileged mutating recovery operations (config edits, initramfs/bootloader/kernel/driver mutations), live Phase 4 VM smoke checks, and native Qt 6/QML linking/rendering remain pending.
 
 -   Kernel and boot workflows
 -   Driver recovery

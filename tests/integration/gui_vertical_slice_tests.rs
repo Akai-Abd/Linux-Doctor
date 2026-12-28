@@ -55,6 +55,14 @@ impl FixtureRoot {
         }
         fs::write(target, content).unwrap();
     }
+
+    fn write_bytes(&self, rel: &str, content: &[u8]) {
+        let target = self.0.join(rel);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(target, content).unwrap();
+    }
 }
 
 impl Drop for FixtureRoot {
@@ -387,6 +395,17 @@ async fn missing_and_malformed_fixture_files_yield_unknown_and_db_error_is_safe(
     let root = FixtureRoot::new("malformed");
     root.write("etc/os-release", "INVALID_NO_EQUALS\nID=\n");
     root.write("proc/meminfo", "MemTotal: NOT_A_NUMBER kB\n");
+    // Provide valid baseline system files so Phase 4's SystemFilesCollector does not emit
+    // unrelated missing-file findings while etc/os-release and proc/meminfo stay malformed.
+    root.write(
+        "etc/fstab",
+        "UUID=11111111-2222-3333-4444-555555555555 / ext4 defaults 0 1\n",
+    );
+    root.write("etc/hosts", "127.0.0.1 localhost\n");
+    root.write("etc/resolv.conf", "nameserver 127.0.0.53\n");
+    root.write("etc/nsswitch.conf", "hosts: files dns\n");
+    root.write("etc/ld.so.conf", "/usr/local/lib\n");
+    root.write("etc/machine-id", "0123456789abcdef0123456789abcdef\n");
 
     let service = AppService::open_in_memory(root.0.clone(), "x86_64").unwrap();
     let req = ScanRequest {
@@ -1438,8 +1457,9 @@ async fn phase_2_full_readonly_scan_wires_all_9_collectors_core_rules_and_offlin
         other => panic!("expected FullReadOnly scan success, got {other:?}"),
     };
 
-    assert_eq!(scan_dto.coverage.requested_checks, 9);
-    assert_eq!(scan_dto.coverage.completed_checks, 9);
+    // Phase 4 added system.files and system.boot_kernel to the FullReadOnly collector set (9 -> 11).
+    assert_eq!(scan_dto.coverage.requested_checks, 11);
+    assert_eq!(scan_dto.coverage.completed_checks, 11);
     assert_eq!(scan_dto.coverage.failed_checks, 0);
     assert_eq!(scan_dto.coverage.skipped_checks, 0);
 
@@ -1477,4 +1497,189 @@ async fn phase_2_full_readonly_scan_wires_all_9_collectors_core_rules_and_offlin
             .all(|f| f.status_label == "Unknown"),
         "disabled/unavailable systemd units must never produce Detected failure findings"
     );
+}
+
+#[tokio::test]
+async fn phase_4_full_readonly_scan_wires_system_files_kernel_boot_and_recovery_guides() {
+    const MACHINE_ID_CANARY: &str = "CANARY-MACHINE-ID-DO-NOT-LEAK-987654";
+
+    let root = phase_2_ubuntu_fixture("phase4-full");
+    // Valid line plus a malformed line (only 2 fields) so /etc/fstab reports an issue.
+    root.write(
+        "etc/fstab",
+        "UUID=11111111-2222-3333-4444-555555555555 / ext4 defaults 0 1\nBROKEN_LINE /mnt/bad\n",
+    );
+    root.write("etc/hosts", "127.0.0.1 localhost\n");
+    root.write("etc/resolv.conf", "nameserver 127.0.0.53\n");
+    root.write("etc/nsswitch.conf", "hosts: files dns\n");
+    root.write("etc/ld.so.conf", "/usr/local/lib\n");
+    root.write("etc/machine-id", &format!("{MACHINE_ID_CANARY}\n"));
+    root.write("boot/vmlinuz-6.8.0-generic", "fake-kernel");
+    root.write("boot/initrd.img-6.8.0-generic", "fake-initramfs");
+    root.write("boot/vmlinuz-6.6.0-fallback", "fake-fallback-kernel");
+    root.write("boot/initrd.img-6.6.0-fallback", "fake-fallback-initramfs");
+    root.write("boot/loader/loader.conf", "default ubuntu.conf\n");
+    root.write("boot/loader/entries/ubuntu.conf", "title Ubuntu\n");
+    root.write("proc/modules", "ext4 1048576 1 - Live 0xffffffffc0000000\n");
+    root.write("proc/sys/kernel/tainted", "0\n");
+    // UEFI SecureBoot efivar: 4-byte attributes + 1-byte value (1 = enabled).
+    root.write_bytes(
+        "sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c",
+        &[0x06, 0x00, 0x00, 0x00, 0x01],
+    );
+
+    let service = AppService::open_in_memory(root.0.clone(), "x86_64").unwrap();
+    let scan_dto = match service
+        .run_profile_scan(ScanProfile::FullReadOnly, 5_000, None)
+        .await
+    {
+        AsyncActionState::Success { data } => data,
+        other => panic!("expected Phase 4 FullReadOnly scan success, got {other:?}"),
+    };
+
+    assert_eq!(scan_dto.summary.collectors_total, 11);
+    assert_eq!(scan_dto.summary.collectors_completed, 11);
+    assert_eq!(scan_dto.coverage.requested_checks, 11);
+    assert_eq!(scan_dto.coverage.completed_checks, 11);
+    assert_eq!(scan_dto.coverage.failed_checks, 0);
+    assert_eq!(scan_dto.coverage.skipped_checks, 0);
+
+    let snapshot = service.load_snapshot().await.unwrap();
+    let snapshot_json = serde_json::to_string(&snapshot).unwrap();
+    assert!(
+        !snapshot_json.contains(MACHINE_ID_CANARY),
+        "/etc/machine-id contents must never appear in AppSnapshotDto JSON"
+    );
+
+    let bk = &snapshot.boot_kernel;
+    assert_eq!(bk.firmware_mode.display_text(), "UEFI");
+    assert_eq!(bk.secure_boot.display_text(), "Enabled");
+    assert_eq!(bk.dkms_status.display_text(), "Unavailable");
+    assert!(bk.boot_entries.display_text().contains("systemd-boot"));
+    assert!(bk.boot_entries.display_text().contains('1'));
+    assert!(bk.module_status.display_text().contains('1'));
+    assert!(bk.module_status.display_text().contains("untainted"));
+    assert_eq!(bk.installed_kernels.len(), 2);
+    assert!(
+        bk.installed_kernels
+            .iter()
+            .any(|k| k.version == "6.8.0-generic" && k.is_running && k.has_initramfs)
+    );
+    assert!(
+        bk.installed_kernels
+            .iter()
+            .any(|k| k.version == "6.6.0-fallback" && !k.is_running && k.has_initramfs)
+    );
+    assert!(
+        bk.system_file_checks
+            .iter()
+            .any(|c| c.path == "/etc/fstab" && c.issue_count >= 1),
+        "expected /etc/fstab check with issue_count >= 1; got {:?}",
+        bk.system_file_checks
+    );
+    assert_eq!(bk.recovery_guides.len(), 7);
+    assert!(bk.downgrade_safety_note.contains("2 viable kernel(s)"));
+    assert!(bk.downgrade_safety_note.contains("backup"));
+    assert!(
+        bk.downgrade_safety_note
+            .contains("Automatic execution is disabled")
+    );
+
+    // Phase 4 rules wired: integrity issue and bootloader write guard fire;
+    // downgrade safety stays quiet when 2 viable kernels with initramfs are present.
+    assert!(
+        scan_dto
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "system.files.integrity" && f.status_label == "Detected"),
+        "expected system.files.integrity Detected finding for broken /etc/fstab"
+    );
+    assert!(
+        scan_dto
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "boot.bootloader.write_guard"),
+        "expected boot.bootloader.write_guard finding in scan output"
+    );
+    assert!(
+        !scan_dto
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "boot.kernel.downgrade_safety"),
+        "boot.kernel.downgrade_safety must not trigger when 2 viable kernels exist"
+    );
+
+    assert_degraded_boot_rules_wired().await;
+    assert_boot_kernel_qml_contract();
+}
+
+async fn assert_degraded_boot_rules_wired() {
+    // Verify boot.kernel.health and boot.kernel.downgrade_safety are also wired via a
+    // single-kernel fixture missing its initramfs.
+    let degraded_root = ubuntu_fixture("phase4-degraded-boot");
+    degraded_root.write("boot/vmlinuz-6.8.0-generic", "fake-kernel");
+    let degraded_service = AppService::open_in_memory(degraded_root.0.clone(), "x86_64").unwrap();
+    let degraded_scan = match degraded_service
+        .run_profile_scan(ScanProfile::FullReadOnly, 5_000, None)
+        .await
+    {
+        AsyncActionState::Success { data } => data,
+        other => panic!("expected degraded boot scan success, got {other:?}"),
+    };
+    for rule_id in ["boot.kernel.health", "boot.kernel.downgrade_safety"] {
+        assert!(
+            degraded_scan
+                .findings
+                .iter()
+                .any(|f| f.rule_id == rule_id && f.status_label == "Detected"),
+            "expected Phase 4 rule '{rule_id}' in degraded boot scan; got {:?}",
+            degraded_scan
+                .findings
+                .iter()
+                .map(|f| (&f.rule_id, &f.status_label))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+fn assert_boot_kernel_qml_contract() {
+    // BootKernelPage.qml contract: binds all new DTO fields, uses Frame contentItem:, and leaks nothing.
+    let qml_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../apps/desktop/qml/pages/BootKernelPage.qml");
+    let qml = fs::read_to_string(&qml_path).unwrap();
+    for required in [
+        "Accessible.name",
+        "firmware_mode",
+        "secure_boot",
+        "dkms_status",
+        "installed_kernels",
+        "driver_mismatches",
+        "system_file_checks",
+        "recovery_guides",
+        "downgrade_safety_note",
+    ] {
+        assert!(
+            qml.contains(required),
+            "BootKernelPage.qml must reference '{required}'"
+        );
+    }
+    let lower = qml.to_ascii_lowercase();
+    for forbidden in [
+        "rusqlite",
+        "sqlite",
+        "org.linuxdoctor.agent1",
+        "zbus",
+        "qprocess",
+    ] {
+        assert!(
+            !lower.contains(forbidden),
+            "BootKernelPage.qml must not reference forbidden token '{forbidden}'"
+        );
+    }
+    for (idx, block) in extract_frame_blocks(&qml).into_iter().enumerate() {
+        assert!(
+            has_top_level_content_item(&block),
+            "Frame #{idx} in BootKernelPage.qml must use top-level contentItem:"
+        );
+    }
 }

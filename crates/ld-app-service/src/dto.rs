@@ -364,6 +364,53 @@ pub struct PackagesScreenDto {
     pub preview_notice: String,
 }
 
+/// Presentation view model for an installed kernel discovered under `/boot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledKernelVm {
+    /// Kernel release version string.
+    pub version: String,
+    /// Whether a matching readable initramfs/initrd image was found.
+    pub has_initramfs: bool,
+    /// Whether this kernel matches the currently running kernel.
+    pub is_running: bool,
+}
+
+/// Presentation view model for a critical `/etc` system file check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SystemFileCheckVm {
+    /// Logical absolute path under `/` (for example, `"/etc/fstab"`).
+    pub path: String,
+    /// Normalized check status label/code.
+    pub status: String,
+    /// Count of detected issues for this file.
+    pub issue_count: u64,
+    /// Redacted summary of the inspection outcome.
+    pub summary: String,
+    /// Whether any remediation requires a verified backup.
+    pub backup_required: bool,
+}
+
+/// Presentation view model for a built-in offline recovery guide.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryGuideVm {
+    /// Stable guide identifier.
+    pub id: String,
+    /// Guide title.
+    pub title: String,
+    /// Condition where the guide applies.
+    pub applies_when: String,
+    /// Prominent safety warning shown before steps.
+    pub risk_notice: String,
+    /// Whether offline live recovery media is typically required.
+    pub requires_live_media: bool,
+    /// Ordered recovery steps.
+    pub steps: Vec<String>,
+    /// Actions the operator must avoid.
+    pub do_not_do: Vec<String>,
+    /// Distribution-specific guidance notes.
+    pub distro_notes: String,
+}
+
 /// Boot & Kernel screen DTO (`TDD §6.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootKernelScreenDto {
@@ -377,6 +424,22 @@ pub struct BootKernelScreenDto {
     pub boot_entries: MetricDisplay,
     /// Module status metric.
     pub module_status: MetricDisplay,
+    /// Firmware mode metric (`"UEFI"`, `"Legacy BIOS"`, or `"Unavailable"`).
+    pub firmware_mode: MetricDisplay,
+    /// Secure Boot state metric (`"Enabled"`, `"Disabled"`, or `"Unavailable"`).
+    pub secure_boot: MetricDisplay,
+    /// DKMS status metric (`"Available"` or `"Unavailable"` with reason).
+    pub dkms_status: MetricDisplay,
+    /// Installed kernels discovered under `/boot`.
+    pub installed_kernels: Vec<InstalledKernelVm>,
+    /// DKMS/out-of-tree driver mismatches affecting the running kernel.
+    pub driver_mismatches: Vec<String>,
+    /// Critical `/etc` system file integrity checks.
+    pub system_file_checks: Vec<SystemFileCheckVm>,
+    /// Built-in offline emergency and boot recovery guides.
+    pub recovery_guides: Vec<RecoveryGuideVm>,
+    /// Honest kernel downgrade safety summary (never auto-executes).
+    pub downgrade_safety_note: String,
     /// Explicit notice that bootloader writes require backup and typed confirmation.
     pub safety_notice: String,
 }

@@ -352,6 +352,12 @@ fn read_only_allowed_binaries_contains_exact_expected_set() {
             "/usr/bin/apt-cache",
             "/usr/bin/apt-config",
             "/usr/bin/apt-get",
+            "/usr/bin/dkms",
+            "/usr/bin/bootctl",
+            "/usr/bin/efibootmgr",
+            "/usr/bin/mokutil",
+            "/usr/sbin/ldconfig",
+            "/usr/bin/ldconfig",
         ]
     );
 }

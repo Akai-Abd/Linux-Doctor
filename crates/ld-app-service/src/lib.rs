@@ -12,11 +12,11 @@ pub mod state;
 pub use dto::{
     AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CpuMemoryScreenDto, DeviceSummaryDto,
     DiagnosticsScreenDto, EvidenceItemDto, FindingDetailDto, FindingListItemDto,
-    GpuDisplayScreenDto, HardwareScreenDto, NetworkScreenDto, NotificationDto, OverviewDto,
-    PackagesScreenDto, RepairApprovalDto, RepairHistoryScreenDto, RepairProgressScreenDto,
-    RepairReviewDto, RepairStepDisplayDto, RepairTransactionDto, ReportPreviewDto,
-    ReportsScreenDto, ScanHistoryItemDto, ScanRunDto, ScreenId, SettingsScreenDto,
-    StorageScreenDto, TrustedKeyDto,
+    GpuDisplayScreenDto, HardwareScreenDto, InstalledKernelVm, NetworkScreenDto, NotificationDto,
+    OverviewDto, PackagesScreenDto, RecoveryGuideVm, RepairApprovalDto, RepairHistoryScreenDto,
+    RepairProgressScreenDto, RepairReviewDto, RepairStepDisplayDto, RepairTransactionDto,
+    ReportPreviewDto, ReportsScreenDto, ScanHistoryItemDto, ScanRunDto, ScreenId,
+    SettingsScreenDto, StorageScreenDto, SystemFileCheckVm, TrustedKeyDto,
 };
 pub use labels::{
     MetricDisplay, RiskDisplay, SamplingMode, SeverityDisplay, confidence_label,

@@ -1,12 +1,17 @@
 //! Deterministic, side-effect-free diagnostic rules for Linux Doctor.
 
 pub mod core_rules;
+pub mod recovery_rules;
 pub mod yaml;
 
 pub use core_rules::{
     AudioNotVerifiedRule, DisabledServiceNotFailureRule, GpuDriverRule,
     MemorySnapshotDisclaimerRule, MountedFilesystemRepairRefusalRule, PackageHealthRule,
     StorageHealthRule, core_rules_for_category,
+};
+pub use recovery_rules::{
+    BootloaderWriteSafetyRule, KernelBootHealthRule, KernelDowngradeSafetyRule,
+    SystemFileIntegrityRule,
 };
 
 use async_trait::async_trait;
