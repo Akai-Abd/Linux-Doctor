@@ -5,6 +5,7 @@ use ld_config::redact_text;
 use ld_diagnostics::ScanCancellation;
 use ld_domain::{AppError, ErrorCode, RepairPlan};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::AtomicBool;
 
 /// Safe, redacted error DTO exposed to desktop view models (never contains raw SQLite/stderr).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +175,10 @@ impl CancellationHandle {
     pub(crate) fn as_scan_cancellation(&self) -> &ScanCancellation {
         &self.inner
     }
+
+    pub(crate) fn raw_flag(&self) -> &AtomicBool {
+        self.inner.raw_flag()
+    }
 }
 
 /// Outcome of validating user approval controls before requesting privileged repair.
@@ -230,4 +235,18 @@ pub fn evaluate_repair_approval(
     }
 
     ApprovalGateResult::Allowed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn cancellation_handle_raw_flag_flips_synchronously() {
+        let handle = CancellationHandle::new();
+        assert!(!handle.raw_flag().load(Ordering::SeqCst));
+        handle.cancel();
+        assert!(handle.raw_flag().load(Ordering::SeqCst));
+    }
 }

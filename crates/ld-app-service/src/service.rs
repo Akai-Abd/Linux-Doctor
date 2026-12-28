@@ -53,7 +53,6 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LIST_ITEMS: u32 = 50;
@@ -817,19 +816,6 @@ impl AppService {
             Err(error) => return AsyncActionState::Failure { error },
         };
 
-        let (cancel_flag, cancel_watcher) = if let Some(handle) = cancel {
-            let flag = Arc::new(AtomicBool::new(handle.is_cancelled()));
-            let flag_clone = Arc::clone(&flag);
-            let handle_clone = handle.clone();
-            let watcher = tokio::spawn(async move {
-                handle_clone.cancelled().await;
-                flag_clone.store(true, Ordering::Release);
-            });
-            (Some(flag), Some(watcher))
-        } else {
-            (None, None)
-        };
-
         let progress_sink: RepairProgressSink = Arc::new(move |event| {
             let dto = progress_event_to_screen_dto(&event);
             let _ = progress_tx.send(dto);
@@ -855,22 +841,17 @@ impl AppService {
             actor: approval.actor,
         };
 
-        let result = engine
+        let outcome = match engine
             .execute_playbook_with_progress(
                 &loaded.playbook,
                 &platform,
                 &approval_input,
                 now,
-                cancel_flag.as_deref(),
+                cancel.map(CancellationHandle::raw_flag),
                 Some(progress_sink),
             )
-            .await;
-
-        if let Some(watcher) = cancel_watcher {
-            watcher.abort();
-        }
-
-        let outcome = match result {
+            .await
+        {
             Ok(outcome) => outcome,
             Err(err) => {
                 return AsyncActionState::Failure {

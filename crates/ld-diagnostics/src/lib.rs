@@ -45,6 +45,11 @@ impl ScanCancellation {
         self.cancelled.load(Ordering::Acquire)
     }
 
+    /// Exposes the underlying atomic cancellation flag for synchronous cooperative checks.
+    pub fn raw_flag(&self) -> &AtomicBool {
+        &self.cancelled
+    }
+
     /// Waits until cancellation has been requested without losing concurrent wakeups.
     pub async fn cancelled(&self) {
         loop {
