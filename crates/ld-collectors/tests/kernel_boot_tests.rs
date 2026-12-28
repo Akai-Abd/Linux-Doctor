@@ -64,6 +64,7 @@ impl TempRoot {
 impl Drop for TempRoot {
     fn drop(&mut self) {
         for rel in [
+            "boot",
             "sys/firmware/efi/efivars",
             "boot/grub/grub.cfg",
             "proc/sys/kernel/osrelease",
@@ -239,6 +240,7 @@ async fn full_fixture_reports_kernels_modules_taint_uefi_secure_boot_and_systemd
     for (key, expected) in [
         ("boot.kernel.running", json!("6.8.0-45-generic")),
         ("boot.kernel.status", json!("available")),
+        ("boot.kernels.status", json!("available")),
         ("boot.kernels.missing_initramfs_count", json!(1)),
         ("boot.modules.status", json!("available")),
         ("boot.modules.loaded_count", json!(2)),
@@ -421,6 +423,12 @@ async fn empty_fixture_reports_unavailable_statuses_honestly() {
     assert!(find_evidence(&records, "boot.kernel.running").is_none());
     assert_eq!(
         find_evidence(&records, "boot.kernel.status").unwrap().value,
+        json!("unavailable")
+    );
+    assert_eq!(
+        find_evidence(&records, "boot.kernels.status")
+            .unwrap()
+            .value,
         json!("unavailable")
     );
     assert_eq!(
@@ -1093,4 +1101,142 @@ async fn bootloader_probes_isolate_grub_and_verify_systemd_boot_and_source() {
     let count_ev = find_evidence(&sd_records, "boot.bootloader.entry_count").unwrap();
     assert_eq!(count_ev.value, json!(2));
     assert_eq!(count_ev.source, EvidenceSource::Command);
+}
+
+#[tokio::test]
+async fn secure_boot_efivar_prefers_standard_uefi_guid_over_nonstandard_prefix() {
+    let root = TempRoot::new("sb-standard-guid");
+    root.write_bytes(
+        "sys/firmware/efi/efivars/SecureBoot-00000000-0000-0000-0000-000000000000",
+        &[6, 0, 0, 0, 0],
+    );
+    root.write_bytes(
+        "sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c",
+        &[6, 0, 0, 0, 1],
+    );
+
+    let collector = KernelBootCollector::with_root(&root.0);
+    let records = collector
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        find_evidence(&records, "boot.secure_boot.status")
+            .unwrap()
+            .value,
+        json!("enabled")
+    );
+
+    // Fallback to non-standard SecureBoot-* prefix when standard GUID is absent.
+    let fallback_root = TempRoot::new("sb-prefix-fallback");
+    fallback_root.write_bytes(
+        "sys/firmware/efi/efivars/SecureBoot-00000000-0000-0000-0000-000000000000",
+        &[6, 0, 0, 0, 0],
+    );
+    let fallback_records = KernelBootCollector::with_root(&fallback_root.0)
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+    assert_eq!(
+        find_evidence(&fallback_records, "boot.secure_boot.status")
+            .unwrap()
+            .value,
+        json!("disabled")
+    );
+}
+
+#[tokio::test]
+async fn var_lib_dkms_fallback_skips_symlinked_module_kernel_and_arch_dirs() {
+    let root = TempRoot::new("var-lib-dkms-symlinks");
+    root.write("proc/sys/kernel/osrelease", "6.8.0-45-generic\n");
+    root.mkdir("outside/mod-dir/1.0/6.8.0-40-generic/x86_64");
+    root.mkdir("outside/kern-dir/x86_64");
+    root.mkdir("outside/arch-dir");
+
+    root.symlink("../../../outside/mod-dir", "var/lib/dkms/symmod");
+    root.mkdir("var/lib/dkms/realmod/1.0");
+    root.symlink(
+        "../../../../outside/kern-dir",
+        "var/lib/dkms/realmod/1.0/6.8.0-40-generic",
+    );
+    root.mkdir("var/lib/dkms/realmod2/1.0/6.8.0-40-generic");
+    root.symlink(
+        "../../../../../outside/arch-dir",
+        "var/lib/dkms/realmod2/1.0/6.8.0-40-generic/x86_64",
+    );
+
+    let records = KernelBootCollector::with_root(&root.0)
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        find_evidence(&records, "boot.dkms.entries").unwrap().value,
+        json!([])
+    );
+    assert_eq!(
+        find_evidence(&records, "boot.driver_mismatch_count")
+            .unwrap()
+            .value,
+        json!(0)
+    );
+}
+
+#[tokio::test]
+async fn boot_kernels_status_reflects_boot_dir_readability() {
+    let missing_root = TempRoot::new("boot-status-missing");
+    let missing_records = KernelBootCollector::with_root(&missing_root.0)
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+    assert_eq!(
+        find_evidence(&missing_records, "boot.kernels.status")
+            .unwrap()
+            .value,
+        json!("unavailable")
+    );
+
+    let failed_root = TempRoot::new("boot-status-failed");
+    failed_root.write("boot", "not-a-directory");
+    let failed_records = KernelBootCollector::with_root(&failed_root.0)
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+    assert_eq!(
+        find_evidence(&failed_records, "boot.kernels.status")
+            .unwrap()
+            .value,
+        json!("unavailable")
+    );
+
+    let ready_root = TempRoot::new("boot-status-ready");
+    ready_root.mkdir("boot");
+    let ready_records = KernelBootCollector::with_root(&ready_root.0)
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+    assert_eq!(
+        find_evidence(&ready_records, "boot.kernels.status")
+            .unwrap()
+            .value,
+        json!("available")
+    );
+
+    if !is_running_as_root() {
+        let denied_root = TempRoot::new("boot-status-denied");
+        let boot_dir = denied_root.mkdir("boot");
+        fs::set_permissions(&boot_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let denied_records = KernelBootCollector::with_root(&denied_root.0)
+            .collect(&scan_request(), &collector_context())
+            .await
+            .unwrap();
+        fs::set_permissions(&boot_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            find_evidence(&denied_records, "boot.kernels.status")
+                .unwrap()
+                .value,
+            json!("permission_denied")
+        );
+    }
 }

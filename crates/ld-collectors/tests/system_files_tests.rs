@@ -385,6 +385,51 @@ async fn emits_ldconfig_library_count_when_probe_succeeds() {
     assert_eq!(captured[0].args, vec!["-p"]);
 }
 
+#[tokio::test]
+async fn omits_ldconfig_library_count_when_probe_output_is_truncated() {
+    let root = TempRoot::new("ldconfig-truncated");
+    write_clean_fixture(&root, "0123456789abcdef0123456789abcdef");
+    root.write("usr/sbin/ldconfig", "");
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let runner = Arc::new(MockLdconfigRunner {
+        output: ProbeOutput {
+            status: ProbeStatus::Ok,
+            exit_code: Some(0),
+            stdout: "\tlibz.so.1 (libc6,x86-64) => /lib/x86_64-linux-gnu/libz.so.1\n".to_owned(),
+            stderr: String::new(),
+            truncated: true,
+            duration_ms: 4,
+            tool_version: Some("ldconfig (Ubuntu GLIBC) 2.39".to_owned()),
+            reason: None,
+        },
+        requests: Arc::clone(&requests),
+    });
+
+    let collector = SystemFilesCollector::with_probe_runner(&root.0, 64 * 1024, runner);
+    let records = collector
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        find_evidence(&records, "probe.ldconfig.status")
+            .unwrap()
+            .value,
+        json!("ok")
+    );
+    assert_eq!(
+        find_evidence(&records, "probe.ldconfig.truncated")
+            .unwrap()
+            .value,
+        json!(true)
+    );
+    assert!(
+        find_evidence(&records, "system.files.ldconfig_library_count").is_none(),
+        "must not emit undercounted ldconfig library total on truncated output"
+    );
+}
+
 fn base_diff_request() -> ConfigDiffRequest {
     ConfigDiffRequest {
         target_path: "/etc/fstab".to_owned(),

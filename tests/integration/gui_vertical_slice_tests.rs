@@ -1628,7 +1628,10 @@ async fn assert_degraded_boot_rules_wired() {
     };
     for rule_id in ["boot.kernel.health", "boot.kernel.downgrade_safety"] {
         assert!(
-            degraded_scan.findings.iter().any(|f| f.rule_id == rule_id),
+            degraded_scan
+                .findings
+                .iter()
+                .any(|f| f.rule_id == rule_id && f.status_label == "Detected"),
             "expected Phase 4 rule '{rule_id}' in degraded boot scan; got {:?}",
             degraded_scan
                 .findings

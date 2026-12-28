@@ -33,6 +33,7 @@ const MAX_INSTALLED_KERNELS: usize = 64;
 const MAX_MODULE_PREVIEW: usize = 64;
 const MAX_EFIVARS_SCAN: usize = 2048;
 const MAX_EFIVAR_BYTES: u64 = 64;
+const STANDARD_SECURE_BOOT_EFIVAR: &str = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const MAX_LOADER_ENTRIES: usize = 128;
 const MAX_DKMS_ENTRIES: usize = 128;
 const MAX_DKMS_DEPTH_ENTRIES: usize = 64;
@@ -321,6 +322,7 @@ struct BootloaderState {
 struct FsSnapshot {
     running_kernel: Option<String>,
     kernel_status: &'static str,
+    kernels_status: &'static str,
     installed_kernels: Vec<InstalledKernel>,
     modules_status: &'static str,
     modules_loaded_count: u64,
@@ -374,7 +376,8 @@ where
 
 fn collect_fs_snapshot(root: &Path, max_bytes: usize) -> FsSnapshot {
     let (running_kernel, kernel_status) = read_running_kernel(root);
-    let installed_kernels = scan_installed_kernels(root, running_kernel.as_deref());
+    let (boot_dir_status, installed_kernels) =
+        scan_installed_kernels(root, running_kernel.as_deref());
     let (modules_status, modules_loaded_count, modules_preview) = read_modules(root, max_bytes);
     let taint_value = read_kernel_taint(root);
     let firmware_mode = detect_firmware_mode(root);
@@ -384,6 +387,7 @@ fn collect_fs_snapshot(root: &Path, max_bytes: usize) -> FsSnapshot {
     FsSnapshot {
         running_kernel,
         kernel_status,
+        kernels_status: boot_dir_status,
         installed_kernels,
         modules_status,
         modules_loaded_count,
@@ -414,7 +418,7 @@ fn push_ev(
     ));
 }
 
-fn emit_fs_evidence(
+fn emit_kernel_evidence(
     records: &mut Vec<Evidence>,
     scan_id: ScanId,
     observed_at: UnixMillis,
@@ -451,6 +455,14 @@ fn emit_fs_evidence(
         records,
         scan_id,
         observed_at,
+        "boot.kernels.status",
+        json!(snapshot.kernels_status),
+        EvidenceSource::Procfs,
+    );
+    push_ev(
+        records,
+        scan_id,
+        observed_at,
         "boot.kernels.installed",
         installed,
         EvidenceSource::Procfs,
@@ -463,6 +475,15 @@ fn emit_fs_evidence(
         json!(missing_initramfs),
         EvidenceSource::Procfs,
     );
+}
+
+fn emit_fs_evidence(
+    records: &mut Vec<Evidence>,
+    scan_id: ScanId,
+    observed_at: UnixMillis,
+    snapshot: &FsSnapshot,
+) {
+    emit_kernel_evidence(records, scan_id, observed_at, snapshot);
 
     push_ev(
         records,
@@ -874,10 +895,15 @@ fn read_running_kernel(root: &Path) -> (Option<String>, &'static str) {
     }
 }
 
-fn scan_installed_kernels(root: &Path, running_kernel: Option<&str>) -> Vec<InstalledKernel> {
+fn scan_installed_kernels(
+    root: &Path,
+    running_kernel: Option<&str>,
+) -> (&'static str, Vec<InstalledKernel>) {
     let boot_dir = root.join("boot");
-    let DirEntries::Ready(entries) = read_dir_sorted(&boot_dir, MAX_BOOT_DIR_ENTRIES) else {
-        return Vec::new();
+    let entries = match read_dir_sorted(&boot_dir, MAX_BOOT_DIR_ENTRIES) {
+        DirEntries::Ready(entries) => entries,
+        DirEntries::PermissionDenied => return ("permission_denied", Vec::new()),
+        DirEntries::NotFound | DirEntries::Failed => return ("unavailable", Vec::new()),
     };
 
     let mut kernels = Vec::new();
@@ -908,7 +934,7 @@ fn scan_installed_kernels(root: &Path, running_kernel: Option<&str>) -> Vec<Inst
             break;
         }
     }
-    kernels
+    ("available", kernels)
 }
 
 fn has_matching_initramfs(boot_dir: &Path, version: &str) -> bool {
@@ -971,9 +997,13 @@ fn read_secure_boot_efivar(root: &Path) -> EfivarOutcome {
     let mut target: Option<PathBuf> = None;
     for entry in entries.take(MAX_EFIVARS_SCAN).flatten() {
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with("SecureBoot-") {
+        let name_lossy = name.to_string_lossy();
+        if name_lossy == STANDARD_SECURE_BOOT_EFIVAR {
             target = Some(entry.path());
             break;
+        }
+        if target.is_none() && name_lossy.starts_with("SecureBoot-") {
+            target = Some(entry.path());
         }
     }
 
@@ -1129,6 +1159,10 @@ fn count_efibootmgr_entries(output: &str) -> u64 {
     count_to_u64(count)
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir())
+}
+
 fn scan_dkms_dir_fallback(root: &Path, binary_existed: bool) -> (&'static str, Vec<DkmsEntry>) {
     let dkms_dir = root.join("var/lib/dkms");
     let modules = match read_dir_sorted(&dkms_dir, MAX_DKMS_DEPTH_ENTRIES) {
@@ -1149,7 +1183,7 @@ fn scan_dkms_dir_fallback(root: &Path, binary_existed: bool) -> (&'static str, V
 
     let mut out = Vec::new();
     for (module, module_path) in modules {
-        if !module_path.is_dir() {
+        if !is_real_dir(&module_path) {
             continue;
         }
         let DirEntries::Ready(versions) = read_dir_sorted(&module_path, MAX_DKMS_DEPTH_ENTRIES)
@@ -1157,10 +1191,7 @@ fn scan_dkms_dir_fallback(root: &Path, binary_existed: bool) -> (&'static str, V
             continue;
         };
         for (version, version_path) in versions {
-            if !version_path.is_dir() || version.starts_with("kernel-") {
-                continue;
-            }
-            if fs::symlink_metadata(&version_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            if !is_real_dir(&version_path) || version.starts_with("kernel-") {
                 continue;
             }
             let DirEntries::Ready(kernels) = read_dir_sorted(&version_path, MAX_DKMS_DEPTH_ENTRIES)
@@ -1168,7 +1199,7 @@ fn scan_dkms_dir_fallback(root: &Path, binary_existed: bool) -> (&'static str, V
                 continue;
             };
             for (kernel, kernel_path) in kernels {
-                if !kernel_path.is_dir() || kernel.starts_with("kernel-") {
+                if !is_real_dir(&kernel_path) || kernel.starts_with("kernel-") {
                     continue;
                 }
                 let DirEntries::Ready(arches) =
@@ -1177,7 +1208,7 @@ fn scan_dkms_dir_fallback(root: &Path, binary_existed: bool) -> (&'static str, V
                     continue;
                 };
                 for (arch, arch_path) in arches {
-                    if !arch_path.is_dir() {
+                    if !is_real_dir(&arch_path) {
                         continue;
                     }
                     out.push(DkmsEntry {

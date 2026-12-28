@@ -224,7 +224,7 @@ impl SystemFilesCollector {
         .await;
 
         emit_probe_evidence(records, scan_id, self.id(), "ldconfig", &out, observed_at);
-        if out.status == ProbeStatus::Ok {
+        if out.status == ProbeStatus::Ok && !out.truncated {
             let lib_count = out
                 .stdout
                 .lines()

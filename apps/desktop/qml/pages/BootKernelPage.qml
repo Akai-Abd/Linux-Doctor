@@ -165,8 +165,9 @@ ScrollView {
                         Layout.fillWidth: true
                         spacing: 2
                         Label {
-                            readonly property string backupLabel: modelData.backup_required ? qsTr("Backup required") : qsTr("Read-only")
-                            text: modelData.path + " — " + modelData.status + " (" + modelData.issue_count + qsTr(" issues, ") + backupLabel + ")"
+                            readonly property string backupLabel: modelData.backup_required ? qsTr("Backup required") : qsTr("No backup required")
+                            readonly property string issueLabel: modelData.issue_count === 1 ? qsTr("1 issue") : modelData.issue_count + qsTr(" issues")
+                            text: modelData.path + " — " + modelData.status + " (" + issueLabel + ", " + backupLabel + ")"
                             font.bold: true
                             wrapMode: Text.WordWrap
                             Layout.fillWidth: true

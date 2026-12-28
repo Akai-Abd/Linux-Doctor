@@ -534,6 +534,30 @@ impl DiagnosticRule for KernelBootHealthRule {
     }
 }
 
+fn check_boot_kernels_status(
+    evidence: &[Evidence],
+    context: &RuleContext,
+    rule_id: &str,
+    rule_version: &str,
+    limitation: &str,
+) -> Option<Finding> {
+    let status_ev = latest_evidence(evidence, "boot.kernels.status")?;
+    if status_ev.value.as_str() == Some("available") {
+        return None;
+    }
+    let status_label = status_ev.value.as_str().unwrap_or("malformed");
+    Some(scoped_unknown_finding(
+        context,
+        rule_id,
+        rule_version,
+        "kernels_status_unavailable",
+        "Installed kernel inventory could not be verified",
+        &format!("Kernel directory inspection reported status '{status_label}'."),
+        vec![status_ev.id],
+        limitation,
+    ))
+}
+
 fn check_missing_initramfs(
     evidence: &[Evidence],
     context: &RuleContext,
@@ -542,6 +566,17 @@ fn check_missing_initramfs(
     findings: &mut Vec<Finding>,
     missing_keys: &mut Vec<&'static str>,
 ) {
+    if let Some(finding) = check_boot_kernels_status(
+        evidence,
+        context,
+        rule_id,
+        rule_version,
+        "Unavailable or permission-denied /boot kernel inventory is never treated as healthy or complete.",
+    ) {
+        findings.push(finding);
+        return;
+    }
+
     let Some(count_ev) = latest_evidence(evidence, "boot.kernels.missing_initramfs_count") else {
         missing_keys.push("boot.kernels.missing_initramfs_count");
         return;
@@ -747,6 +782,16 @@ impl DiagnosticRule for KernelDowngradeSafetyRule {
         evidence: &[Evidence],
         context: &RuleContext,
     ) -> Result<Vec<Finding>, AppError> {
+        if let Some(finding) = check_boot_kernels_status(
+            evidence,
+            context,
+            self.id(),
+            self.version(),
+            "Unavailable or permission-denied /boot kernel inventory is never treated as having zero fallback kernels.",
+        ) {
+            return Ok(vec![finding]);
+        }
+
         let Some(installed_ev) = latest_evidence(evidence, "boot.kernels.installed") else {
             return Ok(vec![scoped_unknown_finding(
                 context,

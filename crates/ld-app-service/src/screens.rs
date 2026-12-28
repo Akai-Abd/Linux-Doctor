@@ -583,6 +583,9 @@ fn map_boot_entries(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
         let display = match entry_count {
             Some(1) => format!("{bootloader_label} (1 entry)"),
             Some(count) => format!("{bootloader_label} ({count} entries)"),
+            None if status.as_deref() == Some("permission_denied") => {
+                format!("{bootloader_label} (permission denied)")
+            }
             None => format!("{bootloader_label} (entry count unavailable)"),
         };
         return MetricDisplay::available(display, None::<&str>, SamplingMode::Instantaneous);
@@ -727,10 +730,11 @@ fn build_downgrade_safety_note(
             "Kernel downgrade planning is unsupported for this distribution ({viable_count} viable kernel(s) with initramfs detected). Keep a fallback kernel, create a verified /boot backup, and require explicit approval; automatic execution is disabled."
         ),
         KernelDowngradeStatus::Blocked => {
-            let reason = plan
-                .blocked_reasons
-                .first()
-                .map_or("Safety preconditions are not yet met.", String::as_str);
+            let reason = if plan.blocked_reasons.is_empty() {
+                "Safety preconditions are not yet met.".to_owned()
+            } else {
+                plan.blocked_reasons.join(" ")
+            };
             format!(
                 "{viable_count} viable kernel(s) with initramfs detected ({fallback_count} fallback relative to '{target_display}'). {reason} Automatic execution is disabled."
             )
@@ -1268,5 +1272,83 @@ mod tests {
         assert!(dto.installed_kernels.is_empty());
         assert_eq!(dto.recovery_guides.len(), 7);
         assert!(dto.downgrade_safety_note.contains("unavailable"));
+    }
+
+    #[test]
+    fn map_boot_entries_distinguishes_permission_denied_for_known_bootloader() {
+        use ld_domain::{EvidenceId, ScanId};
+        use serde_json::json;
+
+        let scan_id = ScanId::new();
+        let now = UnixMillis(1_760_000_000_000);
+        let mk_ev = |key: &str, value: serde_json::Value| Evidence {
+            id: EvidenceId::new(),
+            scan_id,
+            collector_id: "system.boot_kernel".to_owned(),
+            key: key.to_owned(),
+            value,
+            unit: None,
+            observed_at: now,
+            source: EvidenceSource::Sysfs,
+            redaction: RedactionLevel::Public,
+        };
+
+        let denied_samples = [
+            mk_ev("boot.bootloader.kind", json!("grub")),
+            mk_ev("boot.bootloader.status", json!("permission_denied")),
+        ];
+        let denied_map: HashMap<&str, &Evidence> = denied_samples
+            .iter()
+            .map(|ev| (ev.key.as_str(), ev))
+            .collect();
+        assert_eq!(
+            map_boot_entries(&denied_map).display_text(),
+            "GRUB (permission denied)"
+        );
+
+        let unavailable_samples = [
+            mk_ev("boot.bootloader.kind", json!("grub")),
+            mk_ev("boot.bootloader.status", json!("unavailable")),
+        ];
+        let unavailable_map: HashMap<&str, &Evidence> = unavailable_samples
+            .iter()
+            .map(|ev| (ev.key.as_str(), ev))
+            .collect();
+        assert_eq!(
+            map_boot_entries(&unavailable_map).display_text(),
+            "GRUB (entry count unavailable)"
+        );
+    }
+
+    #[test]
+    fn build_downgrade_safety_note_joins_all_blocked_reasons() {
+        use ld_domain::PackageManagerKind;
+
+        let os_info = OsInfo {
+            id: "ubuntu".to_owned(),
+            name: "Ubuntu".to_owned(),
+            pretty_name: Some("Ubuntu 24.04".to_owned()),
+            version_id: Some("24.04".to_owned()),
+            kernel_release: "6.8.0-45-generic".to_owned(),
+            architecture: "x86_64".to_owned(),
+            init_system: InitSystem::Systemd,
+            package_managers: vec![PackageManagerKind::Apt],
+        };
+        let installed = [InstalledKernelVm {
+            version: "6.8.0-45-generic".to_owned(),
+            has_initramfs: true,
+            is_running: true,
+        }];
+        let map = HashMap::new();
+        let note = build_downgrade_safety_note(Some(&os_info), &map, &installed);
+        assert!(
+            note.contains("At least 2 viable kernels"),
+            "expected fallback blocker in note: {note}"
+        );
+        assert!(
+            note.contains("verified /boot and bootloader configuration backup"),
+            "expected backup blocker in note: {note}"
+        );
+        assert!(note.contains("Automatic execution is disabled."));
     }
 }

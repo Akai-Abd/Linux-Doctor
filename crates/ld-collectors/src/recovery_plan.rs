@@ -100,7 +100,7 @@ pub fn plan_kernel_downgrade(
     let fallback_kernels: Vec<String> = remaining_viable
         .iter()
         .filter(|version| version.as_str() != target)
-        .cloned()
+        .map(|version| redact_trimmed(version))
         .collect();
 
     let Some(family) = classify_distro(distro_id) else {
@@ -210,6 +210,18 @@ fn collect_downgrade_blockers(
 
     if running.is_empty() {
         blocked_reasons.push("Currently running kernel version could not be verified.".to_owned());
+    } else {
+        match installed_map.get(running) {
+            None => blocked_reasons.push(format!(
+                "Currently running kernel '{}' is not installed in /boot.",
+                redact_trimmed(running)
+            )),
+            Some(false) => blocked_reasons.push(format!(
+                "Currently running kernel '{}' does not have a valid initramfs image.",
+                redact_trimmed(running)
+            )),
+            Some(true) => {}
+        }
     }
     if target.is_empty() {
         blocked_reasons.push("Target kernel version must not be empty.".to_owned());

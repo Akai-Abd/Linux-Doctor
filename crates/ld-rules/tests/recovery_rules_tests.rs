@@ -514,3 +514,60 @@ fn core_rules_for_category_wires_system_and_boot_kernel_rules() {
         ])
     );
 }
+
+#[tokio::test]
+async fn kernel_rules_emit_unknown_when_boot_kernels_status_is_not_available() {
+    let scan_id = ScanId::new();
+    let now = 50_000;
+    let downgrade_rule = KernelDowngradeSafetyRule;
+    let health_rule = KernelBootHealthRule;
+
+    for status in [json!("permission_denied"), json!("unavailable"), json!(42)] {
+        let status_ev = evidence(scan_id, "boot.kernels.status", status, now);
+        let status_id = status_ev.id;
+
+        let downgrade_findings = downgrade_rule
+            .evaluate(
+                &[
+                    status_ev.clone(),
+                    evidence(scan_id, "boot.kernels.installed", json!([]), now),
+                ],
+                &ctx(scan_id, now),
+            )
+            .await
+            .unwrap();
+        assert_eq!(downgrade_findings.len(), 1);
+        assert_eq!(downgrade_findings[0].result, ResultStatus::Unknown);
+        assert_eq!(downgrade_findings[0].evidence_ids, vec![status_id]);
+
+        let health_findings = health_rule
+            .evaluate(
+                &[
+                    status_ev,
+                    evidence(
+                        scan_id,
+                        "boot.kernels.missing_initramfs_count",
+                        json!(0),
+                        now,
+                    ),
+                    evidence(scan_id, "boot.driver_mismatch_count", json!(1), now),
+                    evidence(scan_id, "boot.kernel.taint_value", json!(0), now),
+                ],
+                &ctx(scan_id, now),
+            )
+            .await
+            .unwrap();
+        let unknown = health_findings
+            .iter()
+            .find(|f| f.result == ResultStatus::Unknown)
+            .expect("expected Unknown finding when boot.kernels.status != available");
+        assert_eq!(unknown.evidence_ids, vec![status_id]);
+        assert!(
+            health_findings
+                .iter()
+                .any(|f| f.result == ResultStatus::Detected
+                    && finding_text(f).contains("mismatch")),
+            "driver mismatch check must still run when /boot status is unavailable"
+        );
+    }
+}

@@ -195,6 +195,107 @@ fn kernel_downgrade_blocks_missing_initramfs_or_missing_target() {
 }
 
 #[test]
+fn kernel_downgrade_redacts_fallback_kernels_consistently() {
+    let secret = "supersecret123";
+    let fallback_raw = format!("6.8.0-token={secret}");
+    let installed = vec![
+        kernel("6.8.0-45-generic", true, true),
+        kernel(&fallback_raw, true, false),
+        kernel("6.8.0-40-generic", true, false),
+    ];
+
+    let plan = plan_kernel_downgrade(
+        "6.8.0-45-generic",
+        &installed,
+        "6.8.0-40-generic",
+        &[],
+        "ubuntu",
+        true,
+    );
+    assert_eq!(plan.status, KernelDowngradeStatus::ReadyForReview);
+    assert!(
+        plan.fallback_kernels
+            .iter()
+            .all(|entry| !entry.contains(secret)),
+        "secret leaked in fallback_kernels: {:?}",
+        plan.fallback_kernels
+    );
+    assert!(
+        plan.fallback_kernels
+            .iter()
+            .any(|entry| entry.contains("[REDACTED]")),
+        "expected redacted token in fallback_kernels: {:?}",
+        plan.fallback_kernels
+    );
+
+    let unsupported = plan_kernel_downgrade(
+        "6.8.0-45-generic",
+        &installed,
+        "6.8.0-40-generic",
+        &[],
+        "unknown",
+        true,
+    );
+    assert_eq!(unsupported.status, KernelDowngradeStatus::Unsupported);
+    assert!(
+        unsupported
+            .fallback_kernels
+            .iter()
+            .all(|entry| !entry.contains(secret)),
+        "secret leaked in unsupported fallback_kernels: {:?}",
+        unsupported.fallback_kernels
+    );
+}
+
+#[test]
+fn kernel_downgrade_blocks_when_running_kernel_absent_or_missing_initramfs() {
+    let absent_running = vec![
+        kernel("6.8.0-40-generic", true, false),
+        kernel("6.8.0-38-generic", true, false),
+    ];
+    let absent_plan = plan_kernel_downgrade(
+        "6.8.0-45-generic",
+        &absent_running,
+        "6.8.0-40-generic",
+        &[],
+        "ubuntu",
+        true,
+    );
+    assert_eq!(absent_plan.status, KernelDowngradeStatus::Blocked);
+    assert!(
+        absent_plan
+            .blocked_reasons
+            .iter()
+            .any(|reason| reason.contains("running kernel") && reason.contains("not installed")),
+        "expected absent running kernel blocker, got {:?}",
+        absent_plan.blocked_reasons
+    );
+
+    let missing_initramfs = vec![
+        kernel("6.8.0-45-generic", false, true),
+        kernel("6.8.0-40-generic", true, false),
+        kernel("6.8.0-38-generic", true, false),
+    ];
+    let no_initramfs_plan = plan_kernel_downgrade(
+        "6.8.0-45-generic",
+        &missing_initramfs,
+        "6.8.0-40-generic",
+        &[],
+        "ubuntu",
+        true,
+    );
+    assert_eq!(no_initramfs_plan.status, KernelDowngradeStatus::Blocked);
+    assert!(
+        no_initramfs_plan
+            .blocked_reasons
+            .iter()
+            .any(|reason| reason.contains("running kernel") && reason.contains("initramfs")),
+        "expected running kernel missing initramfs blocker, got {:?}",
+        no_initramfs_plan.blocked_reasons
+    );
+}
+
+#[test]
 fn kernel_downgrade_blocks_without_boot_backup() {
     let installed = vec![
         kernel("6.8.0-45-generic", true, true),
