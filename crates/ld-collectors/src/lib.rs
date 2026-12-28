@@ -22,6 +22,7 @@ pub mod probe;
 pub mod services_logs;
 pub mod storage;
 pub mod system_collectors;
+pub mod system_files;
 
 pub use audio::AudioCollector;
 pub use cpu_memory::{CpuInfo, CpuMemoryCollector, MemoryInfo, parse_cpuinfo, parse_meminfo};
@@ -34,6 +35,10 @@ pub use storage::{
     FilesystemRepairPrecondition, StorageCollector, check_filesystem_repair_preconditions,
 };
 pub use system_collectors::OsCollector;
+pub use system_files::{
+    ALLOWLISTED_CONFIG_PATHS, ConfigDiffPreview, ConfigDiffRequest, MAX_DIFF_LINES,
+    SystemFileCheck, SystemFilesCollector, build_config_diff_preview,
+};
 
 /// Execution context passed to every collector run (TDD §3.2).
 #[derive(Debug, Clone)]
