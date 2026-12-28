@@ -11,11 +11,11 @@ use ld_agent_protocol::{
     ExecuteOperationResponse, RollbackOperationRequest,
 };
 use ld_app_service::{
-    AppService, ApprovalGateResult, AsyncActionState, CancellationHandle, KnowledgeSourceKind,
-    MetricDisplay, ProgressState, RepairApprovalDto, SamplingMode, ScanProfile, ScreenId,
-    TrustedKeyDto, evaluate_repair_approval, is_running_as_root_from_status, repair_outcome_label,
-    required_confirmation_phrase, result_status_label, risk_display, severity_display,
-    transaction_outcome_label,
+    AppService, ApprovalGateResult, AsyncActionState, CancellationHandle, CorrelationReportVm,
+    KnowledgeSourceKind, MetricDisplay, ProgressState, RepairApprovalDto, SamplingMode,
+    ScanProfile, ScreenId, TrustedKeyDto, evaluate_repair_approval, is_running_as_root_from_status,
+    repair_outcome_label, required_confirmation_phrase, result_status_label, risk_display,
+    severity_display, transaction_outcome_label,
 };
 use ld_domain::{
     AppError, Confidence, DiagnosticCategory, ErrorCode, Finding, FindingId, FindingStatus,
@@ -1919,4 +1919,241 @@ async fn assert_search_redaction_and_wildcards(service: &AppService) {
             "SQL LIKE wildcard '{wildcard}' must return empty results"
         );
     }
+}
+
+fn run_desktop_correlate_cli(db_path: &Path, root: &Path) -> CorrelationReportVm {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "run",
+            "--quiet",
+            "--offline",
+            "-p",
+            "ld-desktop",
+            "--bin",
+            "linux-doctor-desktop",
+            "--",
+            "--correlate",
+            "--db",
+        ])
+        .arg(db_path)
+        .arg("--root")
+        .arg(root)
+        .arg("--json")
+        .current_dir(workspace_root)
+        .output()
+        .expect("spawn linux-doctor-desktop --correlate");
+    assert!(
+        output.status.success(),
+        "linux-doctor-desktop --correlate failed (status {:?}): stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("parse CorrelationReportVm JSON from stdout")
+}
+
+#[tokio::test]
+async fn correlate_latest_scan_and_cli_on_empty_db_return_empty_offline_report() {
+    let root = ubuntu_fixture("phase5-empty");
+    let db_path = root.0.join("state/doctor.db");
+    let service = AppService::open(&db_path, root.0.clone(), "x86_64").expect("open app service");
+
+    let report = service
+        .correlate_latest_scan()
+        .await
+        .expect("correlate empty db");
+    let snapshot = service.load_snapshot().await.expect("load empty snapshot");
+    let cli_report = run_desktop_correlate_cli(&db_path, &root.0);
+
+    for (label, current) in [
+        ("correlate_latest_scan", &report),
+        ("load_snapshot", &snapshot.correlations),
+        ("desktop_cli", &cli_report),
+    ] {
+        assert!(current.offline_only, "{label} must stay offline_only");
+        assert_eq!(
+            current.engine_mode, "deterministic_rules_v1",
+            "{label} engine_mode mismatch"
+        );
+        assert!(
+            !current.causation_disclaimer.is_empty(),
+            "{label} must include non-empty causation_disclaimer"
+        );
+        assert!(current.chains.is_empty(), "{label} must have zero chains");
+        assert!(
+            current.uncorrelated_finding_ids.is_empty(),
+            "{label} must have zero uncorrelated findings"
+        );
+    }
+    assert_eq!(cli_report, report);
+    assert_eq!(snapshot.correlations, report);
+}
+
+#[tokio::test]
+async fn correlate_fixture_scan_chains_redacts_and_matches_desktop_cli() {
+    const MACHINE_ID_CANARY: &str = "CANARY-MACHINE-ID-CORRELATE-987654";
+
+    let root = phase_2_ubuntu_fixture("phase5-correlate");
+    root.write(
+        "proc/meminfo",
+        "MemTotal:       1000000 kB\nMemAvailable:     50000 kB\nSwapTotal:            0 kB\n",
+    );
+    root.write(
+        "var/lib/dpkg/status",
+        "Package: bash\nStatus: install ok installed\nVersion: 5.2.21-2ubuntu4\n\n\
+         Package: broken-pkg\nStatus: install ok half-configured\nVersion: 1.0\n\n",
+    );
+    root.write("boot/vmlinuz-6.8.0-generic", "fake-kernel");
+    root.write(
+        "etc/fstab",
+        "UUID=11111111-2222-3333-4444-555555555555 / ext4 defaults 0 1\n",
+    );
+    root.write("etc/hosts", "127.0.0.1 localhost\n");
+    root.write("etc/resolv.conf", "nameserver 127.0.0.53\n");
+    root.write("etc/nsswitch.conf", "hosts: files dns\n");
+    root.write("etc/ld.so.conf", "/usr/local/lib\n");
+    root.write("etc/machine-id", &format!("{MACHINE_ID_CANARY}\n"));
+
+    let db_path = root.0.join("state/doctor.db");
+    let service = AppService::open(&db_path, root.0.clone(), "x86_64").expect("open app service");
+    let scan_dto = match service
+        .run_profile_scan(ScanProfile::FullReadOnly, 5_000, None)
+        .await
+    {
+        AsyncActionState::Success { data } => data,
+        other => panic!("expected FullReadOnly scan success, got {other:?}"),
+    };
+
+    for rule_id in [
+        "boot.kernel.health",
+        "packages.apt.health",
+        "system.memory.low_available",
+        "system.memory.no_swap_configured",
+    ] {
+        assert!(
+            scan_dto.findings.iter().any(|f| f.rule_id == rule_id),
+            "expected real Phase 2/4 rule '{rule_id}' finding in scan output"
+        );
+    }
+
+    let snapshot = service.load_snapshot().await.expect("load snapshot");
+    let correlated = service
+        .correlate_latest_scan()
+        .await
+        .expect("correlate latest scan");
+    let cli_report = run_desktop_correlate_cli(&db_path, &root.0);
+
+    assert_eq!(ScreenId::ALL.len(), 16);
+    assert_eq!(snapshot.correlations, correlated);
+    assert_eq!(scan_dto.correlations, correlated);
+    assert_eq!(cli_report, correlated);
+    assert!(correlated.offline_only);
+    assert_eq!(correlated.engine_mode, "deterministic_rules_v1");
+    assert!(!correlated.causation_disclaimer.is_empty());
+
+    let chain_ids: Vec<&str> = correlated
+        .chains
+        .iter()
+        .map(|chain| chain.id.as_str())
+        .collect();
+    for expected_chain in [
+        "corr.boot.initramfs_dkms_chain",
+        "corr.packages.dpkg_boot_interruption",
+        "corr.memory.pressure_oom_services",
+    ] {
+        assert!(
+            chain_ids.contains(&expected_chain),
+            "expected chain '{expected_chain}' in {chain_ids:?}"
+        );
+    }
+
+    let initial_json = serde_json::to_string(&correlated).expect("serialize correlation report");
+    assert!(!initial_json.contains("SECRET-SERIAL-123"));
+    assert!(!initial_json.contains(MACHINE_ID_CANARY));
+
+    assert_correlation_redaction_with_sensitive_finding(
+        &service,
+        &db_path,
+        &root.0,
+        scan_dto.scan_id,
+    )
+    .await;
+}
+
+async fn assert_correlation_redaction_with_sensitive_finding(
+    service: &AppService,
+    db_path: &Path,
+    root: &Path,
+    scan_id: ScanId,
+) {
+    // Persist a finding tied to a real chain rule containing sensitive tokens to verify non-vacuous redaction.
+    let storage = SqliteStorage::open(db_path).expect("open sqlite storage for redaction test");
+    let now = UnixMillis(1_760_000_000_000);
+    let sensitive_finding = Finding {
+        id: FindingId::new(),
+        scan_id,
+        rule_id: "packages.apt.health".to_owned(),
+        rule_version: "1.0.0".to_owned(),
+        title: "APT fault for /home/corruser/app token=sk-corrsecret9876543210 at 10.20.30.40"
+            .to_owned(),
+        summary: "Summary /home/corruser/cfg token=sk-corrsecret9876543210 10.20.30.40".to_owned(),
+        explanation: "Observed /home/corruser/app token=sk-corrsecret9876543210 at 10.20.30.40"
+            .to_owned(),
+        severity: Severity::High,
+        confidence: Confidence::High,
+        status: FindingStatus::Open,
+        result: ResultStatus::Detected,
+        evidence_ids: Vec::new(),
+        remediation_ids: Vec::new(),
+        detected_at: now,
+        updated_at: now,
+        deduplication_key: "packages.apt.health:redaction-canary".to_owned(),
+        limitations: Vec::new(),
+    };
+    storage
+        .save_findings(&[sensitive_finding])
+        .await
+        .expect("persist sensitive packages.apt.health finding");
+
+    let redacted_service = service
+        .correlate_latest_scan()
+        .await
+        .expect("correlate with sensitive finding");
+    let redacted_snapshot = service
+        .load_snapshot()
+        .await
+        .expect("load snapshot with sensitive finding");
+    let redacted_cli = run_desktop_correlate_cli(db_path, root);
+    assert_eq!(redacted_snapshot.correlations, redacted_service);
+    assert_eq!(redacted_cli, redacted_service);
+
+    let redacted_json = serde_json::to_string(&redacted_cli).expect("serialize redacted report");
+    for raw_secret in [
+        "corruser",
+        "/home/corruser",
+        "sk-corrsecret9876543210",
+        "10.20.30.40",
+    ] {
+        assert!(
+            !redacted_json.contains(raw_secret),
+            "CorrelationReportVm JSON must redact '{raw_secret}'"
+        );
+    }
+
+    let pkg_chain = redacted_cli
+        .chains
+        .iter()
+        .find(|chain| chain.id == "corr.packages.dpkg_boot_interruption")
+        .expect("corr.packages.dpkg_boot_interruption must remain present");
+    let redacted_step = pkg_chain
+        .steps
+        .iter()
+        .find(|step| {
+            step.rule_id.as_deref() == Some("packages.apt.health")
+                && step.label.starts_with("APT fault for ")
+        })
+        .expect("sensitive packages.apt.health step must be included in chain");
+    assert!(redacted_step.label.contains("[HOME_PATH]"));
+    assert!(redacted_step.label.contains("[REDACTED]"));
+    assert!(redacted_step.label.contains("[IP]"));
 }

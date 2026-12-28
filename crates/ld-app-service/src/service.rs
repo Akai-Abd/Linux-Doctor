@@ -1,12 +1,13 @@
 //! Unprivileged application service orchestrating platform discovery, scans, storage, and reporting.
 
 use crate::dto::{
-    AppSnapshotDto, KnowledgeSearchResponseVm, RepairApprovalDto, RepairReviewDto,
-    RepairTransactionDto, ReportPreviewDto, ScanRunDto, TrustedKeyDto,
+    AppSnapshotDto, CorrelationReportVm, KnowledgeSearchResponseVm, RepairApprovalDto,
+    RepairReviewDto, RepairTransactionDto, ReportPreviewDto, ScanRunDto, TrustedKeyDto,
 };
 use crate::screens::{
-    REPAIR_BACKEND_STATUS, SnapshotInput, build_snapshot, finding_to_detail, finding_to_list_item,
-    plan_to_review_dto, report_to_dto, scan_to_history_item, transaction_to_dto,
+    REPAIR_BACKEND_STATUS, SnapshotInput, build_snapshot, correlation_report_to_dto,
+    finding_to_detail, finding_to_list_item, plan_to_review_dto, report_to_dto,
+    scan_to_history_item, transaction_to_dto,
 };
 use crate::state::{
     ApprovalGateResult, AsyncActionState, CancellationHandle, SafeUiError, evaluate_repair_approval,
@@ -22,7 +23,7 @@ use ld_collectors::{
     StorageCollector, SystemFilesCollector,
 };
 use ld_config::{AppConfig, MIN_AUDIT_RETENTION_DAYS};
-use ld_diagnostics::run_scan_cancellable;
+use ld_diagnostics::{correlate_findings, run_scan_cancellable};
 use ld_domain::{
     AppError, DiagnosticCategory, ErrorCode, InitSystem, RepairPlan, RepairTransactionState,
     ScanId, ScanRequest, ScanScope, UnixMillis,
@@ -279,6 +280,8 @@ impl AppService {
             .iter()
             .map(|f| finding_to_detail(f, &ev_map))
             .collect();
+        let correlations =
+            correlation_report_to_dto(&correlate_findings(&output.findings, &evidence));
 
         AsyncActionState::Success {
             data: ScanRunDto {
@@ -287,6 +290,7 @@ impl AppService {
                 coverage: output.coverage,
                 findings,
                 finding_details,
+                correlations,
                 running_as_root: is_running_as_root(),
             },
         }
@@ -395,6 +399,42 @@ impl AppService {
             .map_err(SafeUiError::from_app_error)?;
         let preview = build_redacted_report(&summary, &findings, &evidence, now_unix_millis());
         Ok(report_to_dto(&preview))
+    }
+
+    /// Computes the deterministic, redacted root-cause correlation report for the latest scan.
+    ///
+    /// Returns an honest empty report preserving `offline_only: true`, `engine_mode`, and
+    /// `causation_disclaimer` when no scan exists yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns a safe [`SafeUiError`] if local storage queries fail.
+    pub async fn correlate_latest_scan(&self) -> Result<CorrelationReportVm, SafeUiError> {
+        let Some(latest) = self
+            .storage
+            .list_scans(1)
+            .await
+            .map_err(SafeUiError::from_app_error)?
+            .into_iter()
+            .next()
+        else {
+            return Ok(correlation_report_to_dto(&correlate_findings(&[], &[])));
+        };
+
+        let findings = self
+            .storage
+            .list_findings(latest.id)
+            .await
+            .map_err(SafeUiError::from_app_error)?;
+        let evidence = self
+            .storage
+            .list_evidence(latest.id)
+            .await
+            .map_err(SafeUiError::from_app_error)?;
+
+        Ok(correlation_report_to_dto(&correlate_findings(
+            &findings, &evidence,
+        )))
     }
 
     /// Searches all 4 offline knowledge sources (bundled guides, bundled articles,
@@ -1097,5 +1137,146 @@ impl AgentClient for UnconnectedAgentClient {
         _limit: u32,
     ) -> Result<ld_agent_protocol::AuditPage, AppError> {
         Err(unconnected_agent_error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ld_domain::{
+        Confidence, Evidence, EvidenceId, EvidenceSource, Finding, FindingId, FindingStatus,
+        RedactionLevel, ResultStatus, ScanStatus, ScanSummary, Severity,
+    };
+    use serde_json::json;
+
+    fn sample_finding(
+        scan_id: ScanId,
+        rule_id: &str,
+        title: &str,
+        severity: Severity,
+        evidence_ids: Vec<EvidenceId>,
+        dedup_key: &str,
+        now: UnixMillis,
+    ) -> Finding {
+        Finding {
+            id: FindingId::new(),
+            scan_id,
+            rule_id: rule_id.to_owned(),
+            rule_version: "1.0.0".to_owned(),
+            title: title.to_owned(),
+            summary: "Memory pressure summary".to_owned(),
+            explanation: "Observed during test.".to_owned(),
+            severity,
+            confidence: Confidence::High,
+            result: ResultStatus::Detected,
+            status: FindingStatus::Open,
+            evidence_ids,
+            remediation_ids: Vec::new(),
+            limitations: Vec::new(),
+            deduplication_key: dedup_key.to_owned(),
+            detected_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[tokio::test]
+    async fn correlate_latest_scan_returns_empty_report_on_empty_db() {
+        let service = AppService::open_in_memory(PathBuf::from("/nonexistent"), "x86_64")
+            .expect("open in-memory service");
+
+        let empty = service
+            .correlate_latest_scan()
+            .await
+            .expect("correlate empty db");
+        assert!(empty.offline_only);
+        assert_eq!(empty.engine_mode, ld_diagnostics::CORRELATION_ENGINE_MODE);
+        assert_eq!(
+            empty.causation_disclaimer,
+            ld_diagnostics::CAUSATION_DISCLAIMER
+        );
+        assert!(empty.chains.is_empty());
+        assert!(empty.uncorrelated_finding_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn correlate_latest_scan_returns_redacted_chain_after_scan() {
+        let service = AppService::open_in_memory(PathBuf::from("/nonexistent"), "x86_64")
+            .expect("open in-memory service");
+        let scan_id = ScanId::new();
+        let now = UnixMillis(1_760_000_000_000);
+        let summary = ScanSummary {
+            id: scan_id,
+            status: ScanStatus::Completed,
+            started_at: now,
+            completed_at: Some(now),
+            collectors_total: 1,
+            collectors_completed: 1,
+            findings_total: 2,
+            errors_total: 0,
+        };
+        service
+            .storage
+            .create_scan(&summary)
+            .await
+            .expect("create scan");
+        let oom_ev = Evidence {
+            id: EvidenceId::new(),
+            scan_id,
+            collector_id: "system.cpu_memory".to_owned(),
+            key: "memory.oom_killer_events".to_owned(),
+            value: json!(1),
+            unit: None,
+            observed_at: now,
+            source: EvidenceSource::Journal,
+            redaction: RedactionLevel::Public,
+        };
+        service
+            .storage
+            .save_evidence(std::slice::from_ref(&oom_ev))
+            .await
+            .expect("save evidence");
+        let low_mem = sample_finding(
+            scan_id,
+            "system.memory.low_available",
+            "Low memory for /home/alice",
+            Severity::High,
+            vec![oom_ev.id],
+            "low_mem",
+            now,
+        );
+        let no_swap = sample_finding(
+            scan_id,
+            "system.memory.no_swap_configured",
+            "No swap configured",
+            Severity::Medium,
+            Vec::new(),
+            "no_swap",
+            now,
+        );
+        service
+            .storage
+            .save_findings(&[low_mem, no_swap])
+            .await
+            .expect("save findings");
+        service
+            .storage
+            .finish_scan(&summary)
+            .await
+            .expect("finish scan");
+
+        let report = service
+            .correlate_latest_scan()
+            .await
+            .expect("correlate post-scan db");
+        assert!(report.offline_only);
+        assert_eq!(report.chains.len(), 1);
+        assert_eq!(report.chains[0].id, "corr.memory.pressure_oom_services");
+        assert!(
+            report.chains[0]
+                .steps
+                .iter()
+                .all(|step| !step.label.contains("/home/alice"))
+        );
+        assert!(report.uncorrelated_finding_ids.is_empty());
     }
 }

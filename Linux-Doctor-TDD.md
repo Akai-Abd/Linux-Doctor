@@ -1328,6 +1328,10 @@ side effect. This makes crash recovery deterministic.
 > - `crates/ld-knowledge/src/offline_articles.rs` exports `OfflineArticle`, `OfflineArticleMatch`, `offline_articles()` (15 reviewed Phase 2/4 articles covering all 21 real rule IDs across `rules/catalog/` and `crates/ld-rules/src/`), `search_offline_articles()`, `OfflineArticle::content_hash()`, and `OfflineArticle::to_cache_entry()`.
 > - `crates/ld-app-service` adds workspace-internal edge `ld-knowledge.workspace = true` (zero new external crates) and implements `AppService::search_offline_knowledge(&self, query: &str, limit: usize)` in `src/knowledge.rs` / `src/service.rs` returning `KnowledgeSearchResponseVm` (with `KnowledgeSourceKind` variants `bundled_guide`, `bundled_article`, `local_finding`, `local_cache`, and `KnowledgeSearchResultVm`). Deduplicates repeated ASCII-lowercased terms (`len() >= 2`), validates `<= 256` bytes (`ld_knowledge::protocol::MAX_QUERY_LEN`), clamps `limit` to `50` (`ld_knowledge::protocol::MAX_SEARCH_LIMIT`), redacts `LocalFinding` and `LocalCache` via `ld_config::redact_text` before matching/display, defensively requires `ReviewStatus::Verified`, keeps `match_mode: "substring_like"` (no stemming, BM25, or fuzzy ranking) and `offline_only: true`, and reuses `migrations/0002_knowledge_cache.sql` with zero schema migrations (scans up to the 200 most recent local findings and SQL-pre-filters up to 50 unexpired verified `knowledge_cache` rows on `title`/`summary` only; `id`/`body_markdown` are post-filtered in memory).
 > - `apps/desktop/src/main.rs` (`ld-desktop`, binary `linux-doctor-desktop`) adds `--search <query> [--limit <n>] [--db <path>] [--root <path>] [--json]` (default `--limit 10`; `--db` requires a private subdirectory because `SqliteStorage::open` applies `0o700` to the DB parent directory), and `apps/desktop/qml/components/GlobalSearch.qml` updates its placeholder and `Accessible.description`.
+>
+> **Root-cause correlation note (2026-12-28):**
+> - `crates/ld-app-service` (`src/dto.rs`, `src/screens.rs`, `src/service.rs`, `src/lib.rs`) exports redacted `CorrelationRoleVm` (`PrimaryTrigger`, `ContributingFactor`, `DownstreamSymptom`, `SafetyGuard` serialized as `snake_case`), `CorrelationStepVm`, `CorrelationChainVm`, and `CorrelationReportVm`, adds `correlations: CorrelationReportVm` to both `ScanRunDto` and `AppSnapshotDto`, and exposes `AppService::correlate_latest_scan(&self) -> Result<CorrelationReportVm, SafeUiError>` (all text fields scrubbed via `ld_config::redact_text`).
+> - `apps/desktop/src/view_models/screens.rs` adds `DesktopShellViewModel.correlations: CorrelationReportVm` while keeping `navigation` at the 16 canonical `TDD §6.2` screens, and `apps/desktop/src/main.rs` adds `linux-doctor-desktop --correlate [--db <path>] [--root <path>] [--json]` (`--db` requires a private subdirectory). Zero schema migrations, zero new external crates, and zero privileged operations.
 
   Repair review           PlanSummary, StepList,    Show exact operations,
                           RiskNotice,               risk, backups, reboot
@@ -1591,6 +1595,14 @@ pub struct ScanCoverage {
 
 The UI must never present "100% healthy" when checks were skipped or
 unknown.
+
+### 7.8 Deterministic root-cause correlation
+
+`crates/ld-diagnostics/src/correlation.rs` (re-exported from `ld-diagnostics`) provides deterministic, offline-only correlation (`CORRELATION_ENGINE_MODE = "deterministic_rules_v1"`):
+
+- **Contracts:** `correlate_findings(findings: &[Finding], evidence: &[Evidence]) -> CorrelationReport` produces `CorrelationReport` (`offline_only: true`, `engine_mode`, `causation_disclaimer: CAUSATION_DISCLAIMER`, sorted `chains: Vec<CorrelationChain>`, deduplicated/sorted `uncorrelated_finding_ids: Vec<FindingId>`), where each `CorrelationChain` holds ordered `CorrelationStep` items tagged by `CorrelationRole` (`PrimaryTrigger`, `ContributingFactor`, `DownstreamSymptom`, `SafetyGuard`), `alternative_explanations`, and `limitations`.
+- **Deterministic rule IDs (6):** `corr.boot.initramfs_dkms_chain`, `corr.packages.dpkg_boot_interruption`, `corr.storage.readonly_service_package_chain`, `corr.memory.pressure_oom_services`, `corr.gpu.driver_display_chain`, and `corr.audio.pipewire_alsa_chain`.
+- **Honesty invariants:** `offline_only: true`; hedged hypothesis language (correlation never proves causation); chain `severity` is `max` and `confidence` is `min` across triggering findings only; safety-guard findings (`boot.bootloader.write_guard`, `storage.fs.mounted_repair_refused`, `system.memory.snapshot_disclaimer`, `audio.output.unverified`) never trigger chains on their own and are excluded from trigger severity/confidence aggregation; non-numeric `memory.oom_killer_events` status values (e.g. `"tool_missing"`) emit an explicit unverifiable-OOM limitation instead of triggering OOM chains; `corr.packages.dpkg_boot_interruption` discloses an explicit `/boot` free-space unmeasured limitation when no direct inode/space exhaustion evidence exists; related `ResultStatus::Unknown` domain rules are surfaced in chain `limitations`; zero SQLite schema migrations, zero new external crates, and zero privileged operations.
 
 ------------------------------------------------------------------------
 
@@ -1996,7 +2008,7 @@ changes always pass through plan review.
 
 **Modules:** `ld-knowledge`, packaging, update client.
 
-> **Local search baseline (2026-12-28):** Offline-only 4-source substring search (`ld-knowledge::offline_articles` + `AppService::search_offline_knowledge` + `linux-doctor-desktop --search`) is implemented over existing `migrations/0002_knowledge_cache.sql` with zero schema migrations (`312/312` workspace tests passing across `54` non-doc targets, `0` failed, `0` ignored; `20` doc-test targets, `0` doc-tests). Live TLS HTTP transport and release signing keys remain pending.
+> **Local search & correlation baseline (2026-12-28):** Offline-only 4-source substring search (`ld-knowledge::offline_articles` + `AppService::search_offline_knowledge` + `linux-doctor-desktop --search`) and deterministic offline root-cause correlation (`ld-diagnostics::correlation` + `AppService::correlate_latest_scan` + `linux-doctor-desktop --correlate`) are implemented over existing SQLite tables with zero schema migrations and zero new external crates (`337/337` workspace tests passing across `54` non-doc targets, `0` failed, `0` ignored; `20` doc-test targets, `0` doc-tests). Optional AI assistant, native Qt 6/QML linking/rendering, live TLS HTTP transport, and release signing keys remain pending.
 
 Tasks: 1. Implement HTTPS client and reviewed knowledge search. 2.
 Validate remote content schemas and signatures. 3. Implement opt-in

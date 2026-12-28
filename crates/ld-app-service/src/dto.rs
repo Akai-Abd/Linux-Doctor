@@ -208,6 +208,8 @@ pub struct ScanRunDto {
     pub findings: Vec<FindingListItemDto>,
     /// Full finding detail DTOs for immediate inspection.
     pub finding_details: Vec<FindingDetailDto>,
+    /// Deterministic offline root-cause correlation report.
+    pub correlations: CorrelationReportVm,
     /// Whether process was running as unprivileged user.
     pub running_as_root: bool,
 }
@@ -723,6 +725,87 @@ pub struct SettingsScreenDto {
     pub ui_runtime_status: String,
 }
 
+/// Structural role of a step within a deterministic root-cause correlation chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CorrelationRoleVm {
+    /// Primary hypothesized root trigger of the chain.
+    PrimaryTrigger,
+    /// Secondary condition amplifying or contributing to the issue.
+    ContributingFactor,
+    /// Observable effect potentially downstream of the trigger.
+    DownstreamSymptom,
+    /// Read-only safety guard or measurement disclaimer attached for context.
+    SafetyGuard,
+}
+
+/// Ordered redacted step within a [`CorrelationChainVm`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrelationStepVm {
+    /// 1-based position in the hypothesized causal sequence.
+    pub order: usize,
+    /// Structural role identifier (`snake_case`).
+    pub role: CorrelationRoleVm,
+    /// Human-readable role label.
+    pub role_label: String,
+    /// Referenced finding ID when backed by a finding.
+    pub finding_id: Option<String>,
+    /// Rule ID associated with `finding_id`, when applicable.
+    pub rule_id: Option<String>,
+    /// Redacted evidence key when backed directly by an evidence record.
+    pub evidence_key: Option<String>,
+    /// Redacted concise step title.
+    pub label: String,
+    /// Redacted explanation of why this step is linked to the chain.
+    pub rationale: String,
+}
+
+/// Single redacted deterministic hypothesis linking co-occurring findings and evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrelationChainVm {
+    /// Stable correlation rule identifier.
+    pub id: String,
+    /// Redacted human-readable chain title.
+    pub title: String,
+    /// Redacted summary of the co-occurring signals.
+    pub summary: String,
+    /// Redacted plain-language root-cause hypothesis statement.
+    pub root_hypothesis: String,
+    /// Text severity label (never color alone).
+    pub severity_label: String,
+    /// Icon identifier matching `severity_label`.
+    pub severity_icon: String,
+    /// Qualitative confidence label.
+    pub confidence_label: String,
+    /// Redacted non-causal uncertainty label.
+    pub uncertainty_label: String,
+    /// Ordered redacted causal hypothesis steps.
+    pub steps: Vec<CorrelationStepVm>,
+    /// Deduplicated supporting finding IDs.
+    pub supporting_finding_ids: Vec<String>,
+    /// Deduplicated supporting evidence IDs.
+    pub supporting_evidence_ids: Vec<String>,
+    /// Redacted plausible alternative explanations.
+    pub alternative_explanations: Vec<String>,
+    /// Redacted evidence gaps and analytical limitations.
+    pub limitations: Vec<String>,
+}
+
+/// Response envelope for deterministic offline root-cause correlation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CorrelationReportVm {
+    /// Always `true`; correlation runs strictly offline.
+    pub offline_only: bool,
+    /// Correlation engine mode identifier.
+    pub engine_mode: String,
+    /// Redacted global disclaimer explaining that correlation is not causation.
+    pub causation_disclaimer: String,
+    /// Matched redacted correlation chains sorted deterministically.
+    pub chains: Vec<CorrelationChainVm>,
+    /// Active finding IDs not referenced in any chain.
+    pub uncorrelated_finding_ids: Vec<String>,
+}
+
 /// Complete snapshot holding all 16 `TDD §6.2` screen DTOs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSnapshotDto {
@@ -734,6 +817,8 @@ pub struct AppSnapshotDto {
     pub selected_finding_detail: Option<FindingDetailDto>,
     /// All finding detail DTOs from the latest scan.
     pub finding_details: Vec<FindingDetailDto>,
+    /// Deterministic offline root-cause correlation report for the latest scan.
+    pub correlations: CorrelationReportVm,
     /// Hardware screen DTO.
     pub hardware: HardwareScreenDto,
     /// CPU & Memory screen DTO.

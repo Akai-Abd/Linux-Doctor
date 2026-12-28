@@ -11,7 +11,8 @@ pub mod service;
 pub mod state;
 
 pub use dto::{
-    AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CpuMemoryScreenDto, DeviceSummaryDto,
+    AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CorrelationChainVm, CorrelationReportVm,
+    CorrelationRoleVm, CorrelationStepVm, CpuMemoryScreenDto, DeviceSummaryDto,
     DiagnosticsScreenDto, EvidenceItemDto, FindingDetailDto, FindingListItemDto,
     GpuDisplayScreenDto, HardwareScreenDto, InstalledKernelVm, KnowledgeSearchResponseVm,
     KnowledgeSearchResultVm, KnowledgeSourceKind, NetworkScreenDto, NotificationDto, OverviewDto,
