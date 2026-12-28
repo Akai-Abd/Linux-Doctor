@@ -548,49 +548,48 @@ impl KernelBootCollector {
         running_kernel: Option<&str>,
         records: &mut Vec<Evidence>,
     ) {
-        let (status, entries, source, allow_unverified_fallback) =
-            if let Some(dkms_bin) =
-                resolve_allowlisted_binary(&self.root, &["/usr/sbin/dkms", "/usr/bin/dkms"])
-            {
-                let out = run_probe_bounded(
-                    self.runner.as_ref(),
-                    ProbeRequest {
-                        program: dkms_bin,
-                        args: vec!["status".to_owned()],
-                        timeout: DEFAULT_PROBE_TIMEOUT,
-                        max_output_bytes: DEFAULT_MAX_PROBE_OUTPUT_BYTES,
-                        capture_version_args: Some(&["--version"]),
-                    },
-                    probe_ctx.started,
-                    probe_ctx.timeout_ms,
-                )
-                .await;
-                emit_probe_evidence(
-                    records,
-                    probe_ctx.scan_id,
-                    COLLECTOR_ID,
-                    "dkms",
-                    &out,
-                    probe_ctx.observed_at,
-                );
-                map_dkms_probe_output(&self.root, &out)
-            } else {
-                push_ev(
-                    records,
-                    probe_ctx.scan_id,
-                    probe_ctx.observed_at,
-                    "probe.dkms.status",
-                    json!("tool_missing"),
-                    EvidenceSource::Command,
-                );
-                let (fallback_status, fallback_entries) = scan_dkms_dir_fallback(&self.root, false);
-                (
-                    fallback_status,
-                    fallback_entries,
-                    EvidenceSource::Procfs,
-                    true,
-                )
-            };
+        let (status, entries, source, allow_unverified_fallback) = if let Some(dkms_bin) =
+            resolve_allowlisted_binary(&self.root, &["/usr/sbin/dkms", "/usr/bin/dkms"])
+        {
+            let out = run_probe_bounded(
+                self.runner.as_ref(),
+                ProbeRequest {
+                    program: dkms_bin,
+                    args: vec!["status".to_owned()],
+                    timeout: DEFAULT_PROBE_TIMEOUT,
+                    max_output_bytes: DEFAULT_MAX_PROBE_OUTPUT_BYTES,
+                    capture_version_args: Some(&["--version"]),
+                },
+                probe_ctx.started,
+                probe_ctx.timeout_ms,
+            )
+            .await;
+            emit_probe_evidence(
+                records,
+                probe_ctx.scan_id,
+                COLLECTOR_ID,
+                "dkms",
+                &out,
+                probe_ctx.observed_at,
+            );
+            map_dkms_probe_output(&self.root, &out)
+        } else {
+            push_ev(
+                records,
+                probe_ctx.scan_id,
+                probe_ctx.observed_at,
+                "probe.dkms.status",
+                json!("tool_missing"),
+                EvidenceSource::Command,
+            );
+            let (fallback_status, fallback_entries) = scan_dkms_dir_fallback(&self.root, false);
+            (
+                fallback_status,
+                fallback_entries,
+                EvidenceSource::Procfs,
+                true,
+            )
+        };
 
         let mismatches =
             compute_driver_mismatches(&entries, running_kernel, allow_unverified_fallback);

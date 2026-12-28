@@ -8,9 +8,7 @@ use ld_collectors::kernel_boot::KernelBootCollector;
 use ld_collectors::probe::ProbeStatus;
 use ld_collectors::system_files::SystemFilesCollector;
 use ld_collectors::{Collector, CollectorContext};
-use ld_domain::{
-    DiagnosticCategory, ErrorCode, Evidence, OsInfo, ScanId, ScanRequest, ScanScope,
-};
+use ld_domain::{DiagnosticCategory, ErrorCode, Evidence, OsInfo, ScanId, ScanRequest, ScanScope};
 use ld_platform::{
     DEFAULT_MAX_FILE_BYTES, detect_init_system, detect_package_managers, parse_os_release,
     read_bounded_file,
@@ -67,11 +65,21 @@ async fn run(label: &str) -> Result<Value, String> {
     let system_files_records = SystemFilesCollector::new()
         .collect(&request, &context)
         .await
-        .map_err(|err| format!("SystemFilesCollector failed: {:?}: {}", err.code, err.message))?;
+        .map_err(|err| {
+            format!(
+                "SystemFilesCollector failed: {:?}: {}",
+                err.code, err.message
+            )
+        })?;
     let boot_kernel_records = KernelBootCollector::new()
         .collect(&request, &context)
         .await
-        .map_err(|err| format!("KernelBootCollector failed: {:?}: {}", err.code, err.message))?;
+        .map_err(|err| {
+            format!(
+                "KernelBootCollector failed: {:?}: {}",
+                err.code, err.message
+            )
+        })?;
 
     assert_no_unsupported_probe_evidence(&system_files_records, "system_files")?;
     assert_no_unsupported_probe_evidence(&boot_kernel_records, "boot_kernel")?;
@@ -215,10 +223,12 @@ fn require_array<'a>(
     scope: &str,
 ) -> Result<&'a [Value], String> {
     let ev = require_evidence(records, key, scope)?;
-    ev.value
-        .as_array()
-        .map(Vec::as_slice)
-        .ok_or_else(|| format!("{scope}: expected '{key}' to be a JSON array, got {}", ev.value))
+    ev.value.as_array().map(Vec::as_slice).ok_or_else(|| {
+        format!(
+            "{scope}: expected '{key}' to be a JSON array, got {}",
+            ev.value
+        )
+    })
 }
 
 fn assert_no_unsupported_probe_evidence(records: &[Evidence], scope: &str) -> Result<(), String> {
@@ -335,13 +345,13 @@ fn validate_and_summarize_system_files(records: &[Evidence]) -> Result<Value, St
     let ldconfig_truncated = find_evidence(records, "probe.ldconfig.truncated")
         .and_then(|ev| ev.value.as_bool())
         .unwrap_or(false);
-    let ldconfig_library_count = if ldconfig_status == ProbeStatus::Ok.as_str() && !ldconfig_truncated
-    {
-        let count = require_u64(records, "system.files.ldconfig_library_count", SCOPE)?;
-        json!(count)
-    } else {
-        value_or_null(records, "system.files.ldconfig_library_count")
-    };
+    let ldconfig_library_count =
+        if ldconfig_status == ProbeStatus::Ok.as_str() && !ldconfig_truncated {
+            let count = require_u64(records, "system.files.ldconfig_library_count", SCOPE)?;
+            json!(count)
+        } else {
+            value_or_null(records, "system.files.ldconfig_library_count")
+        };
 
     Ok(json!({
         "checks": checks,
