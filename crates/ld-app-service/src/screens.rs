@@ -156,7 +156,6 @@ pub(crate) fn plan_to_review_dto(plan: &RepairPlan) -> RepairReviewDto {
 }
 
 /// Converts a declarative [`Playbook`] into a review screen DTO.
-#[cfg_attr(not(test), allow(dead_code))] // Wired into AppService in Task 4.
 pub(crate) fn playbook_to_review_dto(
     playbook: &Playbook,
     can_execute: bool,
@@ -198,7 +197,6 @@ pub(crate) fn playbook_to_review_dto(
 }
 
 /// Maps a durable [`RepairProgressEvent`] into a [`RepairProgressScreenDto`] without exposing `ld-repair` types.
-#[cfg_attr(not(test), allow(dead_code))] // Wired into AppService in Task 4.
 pub(crate) fn progress_event_to_screen_dto(
     event: &RepairProgressEvent,
 ) -> RepairProgressScreenDto {
@@ -278,7 +276,6 @@ pub(crate) fn progress_event_to_screen_dto(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))] // Used by progress_event_to_screen_dto.
 fn is_terminal_step_state(state: ld_domain::RepairStepState) -> bool {
     matches!(
         state,

@@ -27,19 +27,15 @@ pub struct EmbeddedTrustedKey {
 }
 
 /// Embedded baseline trusted signing keys (empty in development builds — fail closed).
-#[cfg_attr(not(test), allow(dead_code))]
 pub const EMBEDDED_TRUSTED_KEYS: &[EmbeddedTrustedKey] = &[];
 
 /// Packaged system trusted-keys JSON path.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const SYSTEM_TRUSTED_KEYS_PATH: &str = "/usr/share/linux-doctor/trusted-keys.json";
 
 /// Administrator override trusted-keys JSON path.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const ETC_TRUSTED_KEYS_PATH: &str = "/etc/linux-doctor/trusted-keys.json";
 
 /// Administrator revocation list JSON path.
-#[cfg_attr(not(test), allow(dead_code))]
 pub const ETC_REVOKED_KEYS_PATH: &str = "/etc/linux-doctor/revoked-keys.json";
 
 /// Packaged playbook catalog directory path.
@@ -112,10 +108,11 @@ impl Default for RepairPathsConfig {
 }
 
 /// Playbook loaded from the local catalog together with its raw YAML source.
-#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(crate) struct LoadedPlaybook {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) playbook_id: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) raw_yaml: String,
     pub(crate) playbook: Playbook,
 }
@@ -136,7 +133,6 @@ struct TrustFileSource<'a> {
 ///
 /// Fails closed for the entire trust store if any present system file or explicit override file
 /// fails symlink, ownership, permission, size, schema, or cryptographic metadata validation.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_trusted_keys(
     config: &TrustStoreConfig,
 ) -> Result<Vec<TrustedKeyDto>, SafeUiError> {
@@ -404,7 +400,6 @@ fn open_regular_nofollow(
 }
 
 /// Strictly validates a playbook identifier against `[a-z0-9._-]+` without traversal segments.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn validate_playbook_id(playbook_id: &str) -> Result<&str, SafeUiError> {
     if playbook_id.is_empty()
         || playbook_id.contains("..")
@@ -424,7 +419,6 @@ pub(crate) fn validate_playbook_id(playbook_id: &str) -> Result<&str, SafeUiErro
 /// Symlinks are ignored and never followed. Missing directories or missing matches return
 /// [`ErrorCode::NotFound`]. Invalid IDs, duplicate IDs, oversized files, or malformed YAML return
 /// [`ErrorCode::PlaybookInvalid`].
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn load_playbook_by_id(
     dir: &Path,
     playbook_id: &str,
