@@ -2481,6 +2481,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn execute_playbook_repair_with_progress_streams_events_and_rejects_high_risk() {
         let root = ubuntu_fixture("exec-progress");
         let (sk, trusted_key) = test_ed25519_keypair(14);
