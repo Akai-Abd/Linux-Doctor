@@ -47,8 +47,25 @@ impl TempRoot {
 
 impl Drop for TempRoot {
     fn drop(&mut self) {
+        let conf_d = self.0.join("etc/ld.so.conf.d");
+        if let Ok(meta) = fs::symlink_metadata(&conf_d)
+            && meta.is_dir()
+        {
+            let _ = fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o755));
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn is_running_as_root() -> bool {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return false;
+    };
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .is_some_and(|euid| euid == "0")
 }
 
 struct MockLdconfigRunner {
@@ -519,4 +536,184 @@ fn diff_preview_redacts_secrets_tokens_and_private_keys() {
         );
     }
     assert!(preview.unified_diff.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn reports_unreadable_and_permission_denied_ld_so_conf_d() {
+    // Missing directory stays silent (NotFound).
+    let missing_root = TempRoot::new("ld-conf-d-missing");
+    write_clean_fixture(&missing_root, "0123456789abcdef0123456789abcdef");
+    fs::remove_dir_all(missing_root.0.join("etc/ld.so.conf.d")).unwrap();
+    let records = SystemFilesCollector::with_probe_runner(
+        &missing_root.0,
+        64 * 1024,
+        Arc::new(NoopProbeRunner),
+    )
+    .collect(&scan_request(), &collector_context())
+    .await
+    .unwrap();
+    assert_eq!(
+        find_evidence(&records, "system.files.issue_count")
+            .unwrap()
+            .value,
+        json!(0)
+    );
+    let checks = find_evidence(&records, "system.files.checks")
+        .unwrap()
+        .value
+        .as_array()
+        .unwrap();
+    assert!(!checks.iter().any(|c| c["path"] == "/etc/ld.so.conf.d"));
+
+    // Non-directory path triggers DirEntries::Failed -> "unreadable".
+    let failed_root = TempRoot::new("ld-conf-d-failed");
+    write_clean_fixture(&failed_root, "0123456789abcdef0123456789abcdef");
+    fs::remove_dir_all(failed_root.0.join("etc/ld.so.conf.d")).unwrap();
+    failed_root.write("etc/ld.so.conf.d", "not a directory\n");
+    let records = SystemFilesCollector::with_probe_runner(
+        &failed_root.0,
+        64 * 1024,
+        Arc::new(NoopProbeRunner),
+    )
+    .collect(&scan_request(), &collector_context())
+    .await
+    .unwrap();
+    assert_eq!(
+        find_evidence(&records, "system.files.issue_count")
+            .unwrap()
+            .value,
+        json!(1)
+    );
+    let checks = find_evidence(&records, "system.files.checks")
+        .unwrap()
+        .value
+        .as_array()
+        .unwrap();
+    let dir_check = checks
+        .iter()
+        .find(|c| c["path"] == "/etc/ld.so.conf.d")
+        .expect("missing unreadable /etc/ld.so.conf.d check");
+    assert_eq!(dir_check["status"], "unreadable");
+    assert_eq!(dir_check["issue_count"], 1);
+
+    // Unreadable directory (mode 0o000) triggers DirEntries::PermissionDenied.
+    if !is_running_as_root() {
+        let denied_root = TempRoot::new("ld-conf-d-denied");
+        write_clean_fixture(&denied_root, "0123456789abcdef0123456789abcdef");
+        let conf_d = denied_root.0.join("etc/ld.so.conf.d");
+        fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o000)).unwrap();
+        let records = SystemFilesCollector::with_probe_runner(
+            &denied_root.0,
+            64 * 1024,
+            Arc::new(NoopProbeRunner),
+        )
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+        fs::set_permissions(&conf_d, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            find_evidence(&records, "system.files.issue_count")
+                .unwrap()
+                .value,
+            json!(1)
+        );
+        let checks = find_evidence(&records, "system.files.checks")
+            .unwrap()
+            .value
+            .as_array()
+            .unwrap();
+        let dir_check = checks
+            .iter()
+            .find(|c| c["path"] == "/etc/ld.so.conf.d")
+            .expect("missing permission_denied /etc/ld.so.conf.d check");
+        assert_eq!(dir_check["status"], "permission_denied");
+        assert_eq!(dir_check["issue_count"], 1);
+    }
+}
+
+#[tokio::test]
+async fn rejects_malformed_resolv_conf_ipv6_zones_and_accepts_valid_zone() {
+    let bad_root = TempRoot::new("bad-resolv-zone");
+    write_clean_fixture(&bad_root, "0123456789abcdef0123456789abcdef");
+    bad_root.write(
+        "etc/resolv.conf",
+        "nameserver fe80::1%\nnameserver 127.0.0.1%eth0\nnameserver fe80::1%a%b\n",
+    );
+    let bad_records =
+        SystemFilesCollector::with_probe_runner(&bad_root.0, 64 * 1024, Arc::new(NoopProbeRunner))
+            .collect(&scan_request(), &collector_context())
+            .await
+            .unwrap();
+    let bad_checks = find_evidence(&bad_records, "system.files.checks")
+        .unwrap()
+        .value
+        .as_array()
+        .unwrap();
+    let bad_resolv = bad_checks
+        .iter()
+        .find(|c| c["path"] == "/etc/resolv.conf")
+        .unwrap();
+    assert_eq!(bad_resolv["status"], "issues");
+    // 3 invalid nameserver entries + 0 valid nameservers.
+    assert_eq!(bad_resolv["issue_count"], 4);
+
+    let ok_root = TempRoot::new("ok-resolv-zone");
+    write_clean_fixture(&ok_root, "0123456789abcdef0123456789abcdef");
+    ok_root.write("etc/resolv.conf", "nameserver fe80::1%eth0\n");
+    let ok_records =
+        SystemFilesCollector::with_probe_runner(&ok_root.0, 64 * 1024, Arc::new(NoopProbeRunner))
+            .collect(&scan_request(), &collector_context())
+            .await
+            .unwrap();
+    let ok_checks = find_evidence(&ok_records, "system.files.checks")
+        .unwrap()
+        .value
+        .as_array()
+        .unwrap();
+    let ok_resolv = ok_checks
+        .iter()
+        .find(|c| c["path"] == "/etc/resolv.conf")
+        .unwrap();
+    assert_eq!(ok_resolv["status"], "ok");
+    assert_eq!(ok_resolv["issue_count"], 0);
+}
+
+#[test]
+fn diff_preview_handles_asymmetric_empty_side_large_diffs_without_unbounded_lcs() {
+    let many_new = (0..250)
+        .map(|i| format!("new_line_{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut add_req = base_diff_request();
+    add_req.current_content = String::new();
+    add_req.proposed_content = many_new.clone();
+    let add_preview = build_config_diff_preview(&add_req).unwrap();
+    assert!(add_preview.has_changes);
+    assert!(add_preview.truncated);
+    assert_eq!(add_preview.unified_diff.lines().count(), MAX_DIFF_LINES);
+    assert!(add_preview.unified_diff.contains("+new_line_0"));
+    assert!(
+        add_preview
+            .unified_diff
+            .lines()
+            .skip(3)
+            .all(|line| line.starts_with('+'))
+    );
+
+    let mut del_req = base_diff_request();
+    del_req.current_content = many_new;
+    del_req.proposed_content = String::new();
+    let del_preview = build_config_diff_preview(&del_req).unwrap();
+    assert!(del_preview.has_changes);
+    assert!(del_preview.truncated);
+    assert_eq!(del_preview.unified_diff.lines().count(), MAX_DIFF_LINES);
+    assert!(del_preview.unified_diff.contains("-new_line_0"));
+    assert!(
+        del_preview
+            .unified_diff
+            .lines()
+            .skip(3)
+            .all(|line| line.starts_with('-'))
+    );
 }

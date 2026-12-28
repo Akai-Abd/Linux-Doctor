@@ -23,7 +23,7 @@ use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::ErrorKind;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -356,21 +356,36 @@ fn collect_file_outcomes(root: &Path, max_bytes: usize) -> Vec<FileOutcome> {
         ),
     ];
 
-    if let DirEntries::Ready(entries) =
-        read_dir_sorted(&root.join("etc/ld.so.conf.d"), MAX_LD_SO_CONF_D_FILES)
-    {
-        for (name, path) in entries {
-            if Path::new(&name).extension() != Some(std::ffi::OsStr::new("conf")) {
-                continue;
+    match read_dir_sorted(&root.join("etc/ld.so.conf.d"), MAX_LD_SO_CONF_D_FILES) {
+        DirEntries::Ready(entries) => {
+            for (name, path) in entries {
+                if Path::new(&name).extension() != Some(std::ffi::OsStr::new("conf")) {
+                    continue;
+                }
+                let logical_path = format!("/etc/ld.so.conf.d/{}", redact_text(&name).0);
+                outcomes.push(check_config_file(
+                    &logical_path,
+                    &path,
+                    max_bytes,
+                    validate_ld_so_conf,
+                ));
             }
-            let logical_path = format!("/etc/ld.so.conf.d/{}", redact_text(&name).0);
-            outcomes.push(check_config_file(
-                &logical_path,
-                &path,
-                max_bytes,
-                validate_ld_so_conf,
-            ));
         }
+        DirEntries::NotFound => {}
+        DirEntries::PermissionDenied => outcomes.push(simple_outcome(
+            "/etc/ld.so.conf.d",
+            "permission_denied",
+            "Permission denied while enumerating directory.",
+            false,
+            false,
+        )),
+        DirEntries::Failed => outcomes.push(simple_outcome(
+            "/etc/ld.so.conf.d",
+            "unreadable",
+            "Failed to enumerate directory.",
+            false,
+            false,
+        )),
     }
 
     outcomes.push(check_machine_id_metadata(&root.join("etc/machine-id")));
@@ -716,8 +731,12 @@ pub(crate) fn validate_resolv_conf(content: &str) -> Vec<String> {
             ));
             continue;
         }
-        let addr_part = tokens[1].split('%').next().unwrap_or(tokens[1]);
-        if addr_part.parse::<IpAddr>().is_ok() {
+        let is_valid = if let Some((addr, zone)) = tokens[1].split_once('%') {
+            !zone.is_empty() && !zone.contains('%') && addr.parse::<Ipv6Addr>().is_ok()
+        } else {
+            tokens[1].parse::<IpAddr>().is_ok()
+        };
+        if is_valid {
             valid_nameservers += 1;
         } else {
             issues.push(format!(
@@ -996,7 +1015,10 @@ fn build_unified_diff(
         }
     }
 
-    if mid_old.len().saturating_mul(mid_new.len()) <= MAX_LCS_CELLS {
+    if !mid_old.is_empty()
+        && !mid_new.is_empty()
+        && mid_old.len().saturating_mul(mid_new.len()) <= MAX_LCS_CELLS
+    {
         for op in lcs_diff(mid_old, mid_new) {
             let (marker, text) = match op {
                 DiffOp::Context(line) => (' ', line),
