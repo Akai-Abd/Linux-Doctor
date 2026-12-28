@@ -2016,7 +2016,8 @@ async fn correlate_fixture_scan_chains_redacts_and_matches_desktop_cli() {
     root.write("etc/machine-id", &format!("{MACHINE_ID_CANARY}\n"));
 
     let db_path = root.0.join("state/doctor.db");
-    let service = AppService::open(&db_path, root.0.clone(), "x86_64").expect("open app service");
+    let service = AppService::open(&db_path, root.0.clone(), std::env::consts::ARCH)
+        .expect("open app service");
     let scan_dto = match service
         .run_profile_scan(ScanProfile::FullReadOnly, 5_000, None)
         .await
@@ -2194,7 +2195,8 @@ fn run_desktop_recommend_cli(db_path: &Path, root: &Path) -> RecommendationsRepo
 async fn recommend_latest_scan_and_cli_on_empty_db_return_empty_offline_report() {
     let root = ubuntu_fixture("phase5-rec-empty");
     let db_path = root.0.join("state/doctor.db");
-    let service = AppService::open(&db_path, root.0.clone(), "x86_64").expect("open app service");
+    let service = AppService::open(&db_path, root.0.clone(), std::env::consts::ARCH)
+        .expect("open app service");
 
     let report = service
         .recommend_for_latest_scan()
@@ -2265,7 +2267,8 @@ async fn recommend_fixture_scan_links_articles_guides_playbooks_and_redacts() {
     root.write("etc/machine-id", &format!("{MACHINE_ID_CANARY}\n"));
 
     let db_path = root.0.join("state/doctor.db");
-    let service = AppService::open(&db_path, root.0.clone(), "x86_64").expect("open app service");
+    let service = AppService::open(&db_path, root.0.clone(), std::env::consts::ARCH)
+        .expect("open app service");
     let scan_dto = match service
         .run_profile_scan(ScanProfile::FullReadOnly, 5_000, None)
         .await
