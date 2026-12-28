@@ -14,18 +14,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub mod audio;
 pub mod cpu_memory;
+pub mod gpu_display;
 pub mod hardware;
+pub mod network;
+pub mod packages;
 pub mod probe;
+pub mod services_logs;
 pub mod storage;
 pub mod system_collectors;
 
 pub use audio::AudioCollector;
 pub use cpu_memory::{CpuInfo, CpuMemoryCollector, MemoryInfo, parse_cpuinfo, parse_meminfo};
+pub use gpu_display::GpuCollector;
 pub use hardware::HardwareCollector;
+pub use network::NetworkCollector;
+pub use packages::PackagesCollector;
+pub use services_logs::ServicesCollector;
 pub use storage::{
     FilesystemRepairPrecondition, StorageCollector, check_filesystem_repair_preconditions,
 };
-pub use system_collectors::{GpuCollector, NetworkCollector, OsCollector, ServicesCollector};
+pub use system_collectors::OsCollector;
 
 /// Execution context passed to every collector run (TDD §3.2).
 #[derive(Debug, Clone)]
@@ -154,6 +162,23 @@ pub(crate) fn make_evidence_with_source(
         source,
         redaction: RedactionLevel::Public,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_evidence_with_redaction(
+    scan_id: ScanId,
+    collector_id: &str,
+    key: &str,
+    value: serde_json::Value,
+    unit: Option<&str>,
+    observed_at: UnixMillis,
+    source: EvidenceSource,
+    redaction: RedactionLevel,
+) -> Evidence {
+    let mut ev =
+        make_evidence_with_source(scan_id, collector_id, key, value, unit, observed_at, source);
+    ev.redaction = redaction;
+    ev
 }
 
 pub(crate) fn now_unix_millis() -> UnixMillis {
