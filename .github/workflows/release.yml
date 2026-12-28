@@ -11,6 +11,11 @@ on:
         type: boolean
         required: false
         default: false
+      build_qt_deb:
+        description: "Build Ubuntu 24.04 amd64 Qt 6 split .deb packages"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -59,7 +64,11 @@ jobs:
 
       - name: Build privileged-agent and ld-desktop (locked, reproducible flags)
         run: |
-          RUSTFLAGS="-D warnings --remap-path-prefix=${GITHUB_WORKSPACE}=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+          LINK_RUSTFLAGS=""
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-gnu" ]; then
+            LINK_RUSTFLAGS=" -C link-arg=-fuse-ld=lld"
+          fi
+          RUSTFLAGS="-D warnings${LINK_RUSTFLAGS} --remap-path-prefix=${GITHUB_WORKSPACE}=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
             cargo build --release --locked --target "${{ matrix.target }}" --package privileged-agent --package ld-desktop
 
       - name: Stage reproducible release bundles, CycloneDX SBOMs, and SHA256SUMS
@@ -109,9 +118,117 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  build-qt-deb:
+    name: Build Qt 6 .deb (ubuntu-24.04, amd64)
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.build_qt_deb
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.95.0
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-qt-deb-ubuntu-24.04
+
+      - name: Install Ubuntu 24.04 Qt 6 and packaging dependencies
+        run: |
+          sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            build-essential pkg-config libdbus-1-dev qt6-base-dev qt6-declarative-dev dpkg-dev binutils
+
+      - name: Compute reproducible SOURCE_DATE_EPOCH
+        id: epoch
+        run: |
+          EPOCH="$(git log -1 --format=%ct)"
+          echo "value=${EPOCH}" >> "${GITHUB_OUTPUT}"
+          echo "SOURCE_DATE_EPOCH=${EPOCH}" >> "${GITHUB_ENV}"
+
+      - name: Derive Debian-safe VERSION
+        id: version
+        run: |
+          RAW_VERSION="${GITHUB_REF_NAME:-}"
+          DEB_VERSION="${RAW_VERSION#v}"
+          case "${DEB_VERSION}" in
+            [0-9]*) ;;
+            *) DEB_VERSION="0.1.0" ;;
+          esac
+          if [[ ! "${DEB_VERSION}" =~ ^[A-Za-z0-9.+~_-]+$ ]] || [[ "${DEB_VERSION}" == *".."* ]]; then
+            echo "ERROR: Invalid Debian version derived from ref '${RAW_VERSION}': '${DEB_VERSION}'" >&2
+            exit 1
+          fi
+          echo "value=${DEB_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "DEB_VERSION=${DEB_VERSION}" >> "${GITHUB_ENV}"
+
+      - name: Build privileged-agent and ld-desktop with Qt 6 (locked, reproducible flags)
+        run: |
+          RUSTFLAGS="-D warnings -C link-arg=-fuse-ld=lld --remap-path-prefix=${GITHUB_WORKSPACE}=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+            cargo build --release --locked --target x86_64-unknown-linux-gnu --package privileged-agent --package ld-desktop --features ld-desktop/qt
+
+      - name: Package Ubuntu 24.04 amd64 Qt 6 split .deb packages
+        env:
+          VERSION: ${{ steps.version.outputs.value }}
+          TARGET: x86_64-unknown-linux-gnu
+          DEB_ARCH: amd64
+          OUT_DIR: dist
+        run: ./scripts/build-deb-packages.sh
+
+      - name: Generate and verify SHA256SUMS for Qt 6 .deb packages
+        run: |
+          cd dist
+          sha256sum *.deb > SHA256SUMS-deb-ubuntu24.04-amd64.txt
+          sha256sum -c SHA256SUMS-deb-ubuntu24.04-amd64.txt
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.deb
+
+      - name: GPG detached signing (required on tags; secret-gated on manual dispatch)
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned || 'false' }}
+        run: |
+          if [ -z "${GPG_PRIVATE_KEY}" ]; then
+            if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${ALLOW_UNSIGNED}" = "true" ]; then
+              echo "GPG_PRIVATE_KEY not configured; allow_unsigned=true on workflow_dispatch."
+              exit 0
+            fi
+            echo "ERROR: GPG_PRIVATE_KEY secret is required for release signing." >&2
+            exit 1
+          fi
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          chmod 700 "${GNUPGHOME}"
+          trap 'rm -rf "${GNUPGHOME}"' EXIT
+          printf '%s' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          for artifact in dist/*.deb dist/SHA256SUMS-deb-ubuntu24.04-amd64.txt; do
+            printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --armor --detach-sign \
+              --pinentry-mode loopback --passphrase-fd 0 \
+              --output "${artifact}.asc" "${artifact}"
+          done
+
+      - name: Upload Qt 6 .deb artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-deb-ubuntu24.04-amd64
+          path: dist/*
+          if-no-files-found: error
+
   publish-draft-release:
     name: Publish Draft Release
-    needs: [build-artifacts]
+    needs: [build-artifacts, build-qt-deb]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -136,5 +253,5 @@ jobs:
           gh release create "${GITHUB_REF_NAME}" \
             --draft \
             --generate-notes \
-            --notes "Linux Doctor split release bundles (${GITHUB_REF_NAME}): linux-doctor-agent (privileged D-Bus agent, systemd unit, Polkit policies, rules) and linux-doctor-desktop (unprivileged headless client, QML UI tree, rules). Note: native Qt 6/QML linking and cxx-qt bridge pinning remain pending Qt 6 development headers. Verify artifacts with SHA256SUMS and GitHub build provenance attestation." \
+            --notes "Linux Doctor release artifacts (${GITHUB_REF_NAME}): portable headless split tarballs (linux-doctor-agent and linux-doctor-desktop for x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu) and Ubuntu 24.04 amd64 Qt 6 split .deb packages (linux-doctor-agent and linux-doctor-desktop with native Qt 6/QML linking). Verify artifacts with SHA256SUMS and GitHub build provenance attestation." \
             release-dist/*

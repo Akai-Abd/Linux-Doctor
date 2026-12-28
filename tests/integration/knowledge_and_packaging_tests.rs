@@ -1049,6 +1049,7 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "packaging/distro/arch/linux-doctor.install",
         "packaging/distro/flatpak/org.linuxdoctor.Desktop.yml",
         "packaging/distro/flatpak/README.md",
+        ".github/workflows/ci.yml",
         ".github/workflows/release.yml",
         "scripts/build-release-bundles.sh",
         "scripts/build-deb-packages.sh",
@@ -1135,6 +1136,8 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
     assert!(flatpak_manifest.contains("/app/bin/linux-doctor-desktop"));
     assert!(flatpak_manifest.contains("/app/share/linux-doctor/qml"));
 
+    let ci_yml =
+        std::fs::read_to_string(root.join(".github/workflows/ci.yml")).expect("read ci.yml");
     let release_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
         .expect("read release.yml");
     let bundle_script = std::fs::read_to_string(root.join("scripts/build-release-bundles.sh"))
@@ -1157,10 +1160,43 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         }
     }
 
+    assert!(!ci_yml.contains("curl | sh"));
+    let qt_ci_job = ci_yml
+        .split("  qt-desktop-and-deb:")
+        .nth(1)
+        .expect("ci.yml must define qt-desktop-and-deb job");
+    assert!(
+        !qt_ci_job.contains("dtolnay/rust-toolchain@master"),
+        "qt-desktop-and-deb must pin dtolnay/rust-toolchain by SHA"
+    );
+    for needle in [
+        "ubuntu-24.04",
+        "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
+        "1.95.0",
+        "-C link-arg=-fuse-ld=lld",
+        "--features qt",
+        "--features ld-desktop/qt",
+        "./scripts/build-deb-packages.sh",
+        "dpkg-deb -I",
+        "dpkg-deb -c",
+        "/usr/share/applications/org.linuxdoctor.Desktop.desktop",
+        "/usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg",
+        "deb-ubuntu-24.04-amd64",
+    ] {
+        assert!(
+            qt_ci_job.contains(needle),
+            "qt-desktop-and-deb job in ci.yml missing required token: {needle}"
+        );
+    }
+
     assert!(!release_yml.contains("curl | sh"));
     assert!(!release_yml.contains("curl -fsSL") || !release_yml.contains("| sh"));
     assert!(!release_yml.contains("dtolnay/rust-toolchain@master"));
     assert!(!release_yml.contains("--passphrase \""));
+    assert!(
+        !release_yml.contains("pending Qt 6 development headers"),
+        "release.yml still contains stale pending Qt 6 development headers note"
+    );
     for needle in [
         "permissions:",
         "contents: read",
@@ -1176,6 +1212,15 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "--passphrase-fd 0",
         "GNUPGHOME=",
         "allow_unsigned",
+        "build_qt_deb",
+        "build-qt-deb",
+        "ubuntu-24.04",
+        "-C link-arg=-fuse-ld=lld",
+        "--features ld-desktop/qt",
+        "./scripts/build-deb-packages.sh",
+        "SHA256SUMS-deb-ubuntu24.04-amd64.txt",
+        "release-deb-ubuntu24.04-amd64",
+        "needs: [build-artifacts, build-qt-deb]",
         "--remap-path-prefix=${GITHUB_WORKSPACE}=/build",
         "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo",
         "./scripts/build-release-bundles.sh",
@@ -1186,6 +1231,17 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
             "release.yml missing required token: {needle}"
         );
     }
+    let build_artifacts_job = release_yml
+        .split("  build-artifacts:")
+        .nth(1)
+        .and_then(|rest| rest.split("  build-qt-deb:").next())
+        .expect("release.yml build-artifacts job section");
+    assert!(
+        build_artifacts_job
+            .contains("if [ \"${{ matrix.target }}\" = \"x86_64-unknown-linux-gnu\" ]; then")
+            && build_artifacts_job.contains("-C link-arg=-fuse-ld=lld"),
+        "build-artifacts must scope -C link-arg=-fuse-ld=lld strictly to x86_64-unknown-linux-gnu"
+    );
     assert!(
         !release_yml.contains("meta[\"resolve\"][\"nodes\"]"),
         "release.yml should delegate SBOM generation to scripts/build-release-bundles.sh"
@@ -1198,6 +1254,9 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "SOURCE_DATE_EPOCH",
         "--locked",
         "--package privileged-agent --package ld-desktop",
+        "LINK_RUSTFLAGS",
+        "-C link-arg=-fuse-ld=lld",
+        "x86_64-unknown-linux-gnu",
         "--remap-path-prefix=",
         "tar --sort=name --mtime=\"@${SOURCE_DATE_EPOCH}\" --owner=0 --group=0 --numeric-owner",
         "gzip -n",
@@ -1293,6 +1352,7 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
             flatpak_manifest.as_str(),
         ),
         ("flatpak/README.md", flatpak_readme.as_str()),
+        (".github/workflows/ci.yml", ci_yml.as_str()),
         (".github/workflows/release.yml", release_yml.as_str()),
         ("scripts/build-release-bundles.sh", bundle_script.as_str()),
         ("scripts/build-deb-packages.sh", deb_script.as_str()),
