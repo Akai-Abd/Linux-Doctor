@@ -448,6 +448,94 @@ async fn package_health_rule_handles_unsupported_faults_stale_and_clean() {
 }
 
 #[tokio::test]
+async fn package_health_rule_surfaces_partial_evidence_and_probe_blind_spots() {
+    let rule = PackageHealthRule;
+    let scan_id = ScanId::new();
+    let now = 50_000;
+
+    // Partial fault (broken_packages set, signature_errors missing) -> BOTH Detected and Unknown
+    let mut partial_fault = clean_apt_evidence(scan_id, now);
+    partial_fault
+        .retain(|ev| ev.key != "package.broken_packages" && ev.key != "package.signature_errors");
+    partial_fault.push(evidence(
+        scan_id,
+        "package.broken_packages",
+        json!(["nginx"]),
+        now,
+    ));
+    let partial_findings = rule
+        .evaluate(&partial_fault, &ctx(scan_id, now))
+        .await
+        .unwrap();
+    assert_eq!(partial_findings.len(), 2);
+    assert!(
+        partial_findings
+            .iter()
+            .any(|f| f.result == ResultStatus::Detected && finding_text(f).contains("nginx"))
+    );
+    assert!(
+        partial_findings
+            .iter()
+            .any(|f| f.result == ResultStatus::Unknown
+                && finding_text(f).contains("package.signature_errors"))
+    );
+
+    // Probe blind spots with empty package lists -> Unknown per non-ok probe
+    let mut probe_blind = clean_apt_evidence(scan_id, now);
+    probe_blind.push(evidence(
+        scan_id,
+        "package.probe_statuses",
+        json!([
+            { "probe_id": "dpkg.audit", "status": "permission_denied", "exit_code": null, "tool_version": null, "reason": "denied" },
+            { "probe_id": "dpkg_query.status", "status": "tool_missing", "exit_code": null, "tool_version": null, "reason": null },
+            { "probe_id": "apt_cache.policy", "status": "timed_out", "exit_code": null, "tool_version": null, "reason": null },
+            { "probe_id": "apt_get.check", "status": "failed", "exit_code": null, "tool_version": null, "reason": "spawn failed" }
+        ]),
+        now,
+    ));
+    let probe_findings = rule
+        .evaluate(&probe_blind, &ctx(scan_id, now))
+        .await
+        .unwrap();
+    assert_eq!(probe_findings.len(), 4);
+    assert!(
+        probe_findings
+            .iter()
+            .all(|f| f.result == ResultStatus::Unknown)
+    );
+    let probe_keys: BTreeSet<&str> = probe_findings
+        .iter()
+        .map(|f| f.deduplication_key.as_str())
+        .collect();
+    assert_eq!(probe_keys.len(), 4);
+
+    // Expected apt_get.check non_zero_exit when unmet_dependencies are parsed is not duplicated
+    let mut expected_nonzero = clean_apt_evidence(scan_id, now);
+    expected_nonzero.retain(|ev| ev.key != "package.unmet_dependencies");
+    expected_nonzero.push(evidence(
+        scan_id,
+        "package.unmet_dependencies",
+        json!(["foo depends bar"]),
+        now,
+    ));
+    expected_nonzero.push(evidence(
+        scan_id,
+        "package.probe_statuses",
+        json!([
+            { "probe_id": "dpkg.audit", "status": "ok", "exit_code": 0, "tool_version": null, "reason": null },
+            { "probe_id": "apt_get.check", "status": "non_zero_exit", "exit_code": 100, "tool_version": null, "reason": null }
+        ]),
+        now,
+    ));
+    let nonzero_findings = rule
+        .evaluate(&expected_nonzero, &ctx(scan_id, now))
+        .await
+        .unwrap();
+    assert_eq!(nonzero_findings.len(), 1);
+    assert_eq!(nonzero_findings[0].result, ResultStatus::Detected);
+}
+
+#[tokio::test]
 async fn storage_health_rule_preserves_unknown_for_missing_permission_and_tool() {
     let rule = StorageHealthRule;
     let scan_id = ScanId::new();
@@ -507,6 +595,54 @@ async fn storage_health_rule_preserves_unknown_for_missing_permission_and_tool()
         .unwrap();
     assert!(healthy.is_empty());
 
+    // Aggregate available with unverified secondary drive -> Unknown for nvme0n1
+    let secondary_denied = rule
+        .evaluate(
+            &[
+                evidence(scan_id, "storage.smart_status", json!("available"), now),
+                evidence(
+                    scan_id,
+                    "storage.smart_devices",
+                    json!([
+                        { "device": "sda", "status": "available" },
+                        { "device": "nvme0n1", "status": "permission_denied" }
+                    ]),
+                    now,
+                ),
+            ],
+            &ctx(scan_id, now),
+        )
+        .await
+        .unwrap();
+    assert_eq!(secondary_denied.len(), 1);
+    assert_eq!(secondary_denied[0].result, ResultStatus::Unknown);
+    let sec_text = finding_text(&secondary_denied[0]);
+    assert!(sec_text.contains("nvme0n1") && sec_text.contains("permission_denied"));
+
+    // Aggregate available with per-device hardware_failure -> High Detected for sdb
+    let secondary_fail = rule
+        .evaluate(
+            &[
+                evidence(scan_id, "storage.smart_status", json!("available"), now),
+                evidence(
+                    scan_id,
+                    "storage.smart_devices",
+                    json!([
+                        { "device": "sda", "status": "available" },
+                        { "device": "sdb", "status": "hardware_failure" }
+                    ]),
+                    now,
+                ),
+            ],
+            &ctx(scan_id, now),
+        )
+        .await
+        .unwrap();
+    assert_eq!(secondary_fail.len(), 1);
+    assert_eq!(secondary_fail[0].result, ResultStatus::Detected);
+    assert_eq!(secondary_fail[0].severity, Severity::High);
+    assert!(finding_text(&secondary_fail[0]).contains("sdb"));
+
     // Missing -> Unknown
     let missing = rule.evaluate(&[], &ctx(scan_id, now)).await.unwrap();
     assert_eq!(missing.len(), 1);
@@ -519,7 +655,7 @@ async fn gpu_driver_rule_requires_approval_and_recovery_limitations() {
     let scan_id = ScanId::new();
     let now = 50_000;
 
-    // Unbound card -> Detected with approval + recovery limitations
+    // Unbound card with healthy probes -> Detected with approval + recovery limitations
     let unbound_ev = evidence(scan_id, "gpu.unbound_card_count", json!(1), now);
     let unbound_id = unbound_ev.id;
     let unbound = rule
@@ -527,6 +663,8 @@ async fn gpu_driver_rule_requires_approval_and_recovery_limitations() {
             &[
                 unbound_ev,
                 evidence(scan_id, "gpu.drivers_bound", json!(["i915"]), now),
+                evidence(scan_id, "gpu.vulkan_available", json!(true), now),
+                evidence(scan_id, "gpu.opengl_available", json!(true), now),
             ],
             &ctx(scan_id, now),
         )
@@ -542,15 +680,34 @@ async fn gpu_driver_rule_requires_approval_and_recovery_limitations() {
         "expected approval + recovery limitations: {lims}"
     );
 
+    // Unbound card with missing vulkan/opengl probes -> BOTH Detected and incomplete_evidence Unknown
+    let unbound_incomplete = rule
+        .evaluate(
+            &[evidence(scan_id, "gpu.unbound_card_count", json!(1), now)],
+            &ctx(scan_id, now),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unbound_incomplete.len(), 2);
+    assert!(
+        unbound_incomplete
+            .iter()
+            .any(|f| f.result == ResultStatus::Detected && finding_text(f).contains("unbound"))
+    );
+    assert!(unbound_incomplete.iter().any(|f| {
+        f.result == ResultStatus::Unknown
+            && finding_text(f).contains("gpu.vulkan_available")
+            && finding_text(f).contains("gpu.opengl_available")
+    }));
+
     // vulkan_available == "tool_missing" -> Unknown (never healthy)
     let vulkan_unknown = rule
         .evaluate(
-            &[evidence(
-                scan_id,
-                "gpu.vulkan_available",
-                json!("tool_missing"),
-                now,
-            )],
+            &[
+                evidence(scan_id, "gpu.unbound_card_count", json!(0), now),
+                evidence(scan_id, "gpu.vulkan_available", json!("tool_missing"), now),
+                evidence(scan_id, "gpu.opengl_available", json!(true), now),
+            ],
             &ctx(scan_id, now),
         )
         .await

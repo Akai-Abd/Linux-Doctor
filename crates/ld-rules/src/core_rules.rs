@@ -604,8 +604,9 @@ fn evaluate_apt_health(
         &mut findings,
         &mut missing_keys,
     );
+    check_package_probe_statuses(evidence, context, rule_id, rule_version, &mut findings);
 
-    if findings.is_empty() && !missing_keys.is_empty() {
+    if !missing_keys.is_empty() {
         findings.push(scoped_unknown_finding(
             context,
             rule_id,
@@ -622,6 +623,98 @@ fn evaluate_apt_health(
     }
 
     findings
+}
+
+fn check_package_probe_statuses(
+    evidence: &[Evidence],
+    context: &RuleContext,
+    rule_id: &str,
+    rule_version: &str,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(ev) = latest_evidence(evidence, "package.probe_statuses") else {
+        return;
+    };
+    let Some(entries) = ev.value.as_array() else {
+        findings.push(scoped_unknown_finding(
+            context,
+            rule_id,
+            rule_version,
+            "probe_statuses_malformed",
+            "Package probe status evidence is malformed",
+            "Expected 'package.probe_statuses' to be an array of probe status objects.",
+            vec![ev.id],
+            "Malformed package probe status evidence is treated as unknown.",
+        ));
+        return;
+    };
+
+    let unmet_key = deduplication_key(rule_id, "unmet_dependencies");
+    let sig_key = deduplication_key(rule_id, "signature_errors");
+    let has_apt_check_findings = findings
+        .iter()
+        .any(|f| f.deduplication_key == unmet_key || f.deduplication_key == sig_key);
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let Some(obj) = entry.as_object() else {
+            findings.push(scoped_unknown_finding(
+                context,
+                rule_id,
+                rule_version,
+                &format!("probe_malformed:{idx}"),
+                "Package probe status entry is malformed",
+                "Expected each 'package.probe_statuses' entry to be a JSON object.",
+                vec![ev.id],
+                "Malformed package probe status entries are treated as unknown.",
+            ));
+            continue;
+        };
+        let probe_id = obj
+            .get("probe_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .map_or_else(|| format!("entry_{idx}"), str::to_owned);
+        let Some(status) = obj.get("status").and_then(Value::as_str) else {
+            findings.push(scoped_unknown_finding(
+                context,
+                rule_id,
+                rule_version,
+                &format!("probe_unavailable:{probe_id}"),
+                "Package probe status could not be verified",
+                &format!("Package probe '{probe_id}' omitted a valid status string."),
+                vec![ev.id],
+                "Unverified package probes are never treated as healthy.",
+            ));
+            continue;
+        };
+        if status == "ok" {
+            continue;
+        }
+        if status == "non_zero_exit"
+            && matches!(probe_id.as_str(), "apt_get.check" | "apt.check")
+            && has_apt_check_findings
+        {
+            continue;
+        }
+        let reason_note = obj
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|reason| !reason.is_empty())
+            .map_or_else(String::new, |reason| format!(" Reason: {reason}."));
+        findings.push(scoped_unknown_finding(
+            context,
+            rule_id,
+            rule_version,
+            &format!("probe_unavailable:{probe_id}"),
+            "Package diagnostic probe did not complete cleanly",
+            &format!(
+                "Package probe '{probe_id}' reported status '{status}'.{reason_note} This probe cannot be treated as healthy."
+            ),
+            vec![ev.id],
+            "Incomplete, denied, missing, timed-out, or failed package probes are never treated as healthy.",
+        ));
+    }
 }
 
 fn check_interrupted_transactions(
@@ -794,41 +887,146 @@ impl DiagnosticRule for StorageHealthRule {
         evidence: &[Evidence],
         context: &RuleContext,
     ) -> Result<Vec<Finding>, AppError> {
-        let Some(ev) = latest_evidence(evidence, "storage.smart_status") else {
-            return Ok(vec![scoped_unknown_finding(
-                context,
-                self.id(),
-                self.version(),
-                "missing",
-                "Storage SMART health could not be verified",
-                "Evidence key 'storage.smart_status' was absent. This does not indicate a healthy drive or a hardware failure.",
-                Vec::new(),
-                "Missing SMART evidence is never treated as healthy or as hardware failure.",
-            )]);
-        };
+        let mut findings = Vec::new();
+        evaluate_smart_summary(evidence, context, self.id(), self.version(), &mut findings);
+        evaluate_smart_devices(evidence, context, self.id(), self.version(), &mut findings);
+        Ok(findings)
+    }
+}
 
-        let Some(status) = ev.value.as_str() else {
-            return Ok(vec![scoped_unknown_finding(
+fn evaluate_smart_summary(
+    evidence: &[Evidence],
+    context: &RuleContext,
+    rule_id: &str,
+    rule_version: &str,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(ev) = latest_evidence(evidence, "storage.smart_status") else {
+        findings.push(scoped_unknown_finding(
+            context,
+            rule_id,
+            rule_version,
+            "missing",
+            "Storage SMART health could not be verified",
+            "Evidence key 'storage.smart_status' was absent. This does not indicate a healthy drive or a hardware failure.",
+            Vec::new(),
+            "Missing SMART evidence is never treated as healthy or as hardware failure.",
+        ));
+        return;
+    };
+
+    let Some(status) = ev.value.as_str() else {
+        findings.push(scoped_unknown_finding(
+            context,
+            rule_id,
+            rule_version,
+            "malformed",
+            "Storage SMART status is malformed",
+            "Expected a string value for 'storage.smart_status'. This does not indicate a healthy drive or a hardware failure.",
+            vec![ev.id],
+            "Malformed SMART evidence is treated as unknown.",
+        ));
+        return;
+    };
+
+    match status {
+        "available" => {}
+        "hardware_failure" => findings.push(detected_finding(
+            context,
+            rule_id,
+            rule_version,
+            "hardware_failure",
+            "Storage SMART hardware failure reported",
+            "SMART health telemetry reported a failing drive condition.",
+            "A SMART failure indicator signals elevated risk of imminent drive failure and data loss.",
+            Severity::High,
+            Confidence::High,
+            vec![ev.id],
+            vec![
+                "Create a verified backup or read-only disk image before attempting offline recovery or hardware replacement."
+                    .to_owned(),
+            ],
+        )),
+        other => findings.push(scoped_unknown_finding(
+            context,
+            rule_id,
+            rule_version,
+            other,
+            "Storage SMART health is unavailable",
+            &format!(
+                "SMART probe reported status '{other}'. This does not indicate a healthy drive or a hardware failure."
+            ),
+            vec![ev.id],
+            "Unavailable SMART telemetry is never treated as healthy or as hardware failure.",
+        )),
+    }
+}
+
+fn evaluate_smart_devices(
+    evidence: &[Evidence],
+    context: &RuleContext,
+    rule_id: &str,
+    rule_version: &str,
+    findings: &mut Vec<Finding>,
+) {
+    let Some(ev) = latest_evidence(evidence, "storage.smart_devices") else {
+        return;
+    };
+    let Some(entries) = ev.value.as_array() else {
+        findings.push(scoped_unknown_finding(
+            context,
+            rule_id,
+            rule_version,
+            "smart_devices_malformed",
+            "Per-device SMART evidence is malformed",
+            "Expected 'storage.smart_devices' to be an array of device status objects.",
+            vec![ev.id],
+            "Malformed per-device SMART evidence is treated as unknown.",
+        ));
+        return;
+    };
+
+    for (idx, entry) in entries.iter().enumerate() {
+        let Some(obj) = entry.as_object() else {
+            findings.push(scoped_unknown_finding(
                 context,
-                self.id(),
-                self.version(),
-                "malformed",
-                "Storage SMART status is malformed",
-                "Expected a string value for 'storage.smart_status'. This does not indicate a healthy drive or a hardware failure.",
+                rule_id,
+                rule_version,
+                &format!("smart_device_malformed:{idx}"),
+                "Per-device SMART entry is malformed",
+                "Expected each 'storage.smart_devices' entry to be a JSON object.",
                 vec![ev.id],
-                "Malformed SMART evidence is treated as unknown.",
-            )]);
+                "Malformed per-device SMART entries are treated as unknown.",
+            ));
+            continue;
         };
-
-        match status {
-            "available" => Ok(Vec::new()),
-            "hardware_failure" => Ok(vec![detected_finding(
+        let (Some(device), Some(status)) = (
+            obj.get("device")
+                .and_then(Value::as_str)
+                .filter(|name| !name.trim().is_empty()),
+            obj.get("status").and_then(Value::as_str),
+        ) else {
+            findings.push(scoped_unknown_finding(
                 context,
-                self.id(),
-                self.version(),
-                "hardware_failure",
+                rule_id,
+                rule_version,
+                &format!("smart_device_malformed:{idx}"),
+                "Per-device SMART entry is incomplete",
+                "Expected string 'device' and 'status' fields in 'storage.smart_devices'.",
+                vec![ev.id],
+                "Incomplete per-device SMART entries are never treated as healthy.",
+            ));
+            continue;
+        };
+        match status {
+            "available" => {}
+            "hardware_failure" => findings.push(detected_finding(
+                context,
+                rule_id,
+                rule_version,
+                &format!("device_hardware_failure:{device}"),
                 "Storage SMART hardware failure reported",
-                "SMART health telemetry reported a failing drive condition.",
+                &format!("SMART health telemetry reported a failing condition for device '{device}'."),
                 "A SMART failure indicator signals elevated risk of imminent drive failure and data loss.",
                 Severity::High,
                 Confidence::High,
@@ -837,19 +1035,19 @@ impl DiagnosticRule for StorageHealthRule {
                     "Create a verified backup or read-only disk image before attempting offline recovery or hardware replacement."
                         .to_owned(),
                 ],
-            )]),
-            other => Ok(vec![scoped_unknown_finding(
+            )),
+            other => findings.push(scoped_unknown_finding(
                 context,
-                self.id(),
-                self.version(),
-                other,
-                "Storage SMART health is unavailable",
+                rule_id,
+                rule_version,
+                &format!("device_status:{device}"),
+                "Per-device SMART health is unavailable",
                 &format!(
-                    "SMART probe reported status '{other}'. This does not indicate a healthy drive or a hardware failure."
+                    "SMART probe for device '{device}' reported status '{other}'. This does not indicate a healthy drive or a hardware failure."
                 ),
                 vec![ev.id],
                 "Unavailable SMART telemetry is never treated as healthy or as hardware failure.",
-            )]),
+            )),
         }
     }
 }
@@ -916,7 +1114,7 @@ impl DiagnosticRule for GpuDriverRule {
             &mut missing_keys,
         );
 
-        if findings.is_empty() && !missing_keys.is_empty() {
+        if !missing_keys.is_empty() {
             findings.push(scoped_unknown_finding(
                 context,
                 self.id(),
