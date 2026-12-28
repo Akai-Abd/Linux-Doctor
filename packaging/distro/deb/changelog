@@ -1,0 +1,9 @@
+linux-doctor (0.1.0-1) unstable; urgency=medium
+
+  * Initial split packaging for linux-doctor-agent (hardened systemd unit,
+    D-Bus policy, Polkit actions, declarative diagnostic rules) and
+    linux-doctor-desktop (unprivileged headless client and QML UI tree).
+  * Native Qt 6/QML linking and cxx-qt bridge pinning remain pending Qt 6
+    development headers.
+
+ -- Abdurrahman <maintainers@linuxdoctor.invalid>  Mon, 28 Dec 2026 00:00:00 +0000

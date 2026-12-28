@@ -21,7 +21,7 @@ ScrollView {
         PlanSummary { Layout.fillWidth: true; plan: page.viewModel || ({}) }
         RiskDisclosure {
             Layout.fillWidth: true
-            risk: page.viewModel.risk || ({ label: "Informational", icon: "info-circle" })
+            risk: page.viewModel.risk || ({ label: "Unavailable", icon: "info-circle" })
             backupNotice: page.viewModel.backup_notice || ""
             availabilityNotice: page.viewModel.execution_availability || ""
         }

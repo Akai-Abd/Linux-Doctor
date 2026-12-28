@@ -378,7 +378,9 @@ fn open_dir_segments(
                         backup_error("Failed to set 0700 permissions on backup dir.")
                     })?;
                 }
-                let _ = fsync(&current);
+                fsync(&current).map_err(|_| {
+                    backup_error("Failed to fsync parent directory after directory creation.")
+                })?;
                 fd
             }
             Err(_) => {
@@ -482,7 +484,13 @@ fn atomic_write_file_nofollow(
             "Failed to write or fsync temporary backup file.",
         ));
     }
-    let _ = fchmod(&file, Mode::from_raw_mode(mode));
+    if fchmod(&file, Mode::from_raw_mode(mode)).is_err() {
+        drop(file);
+        let _ = unlinkat(dir_fd, tmp_name.as_str(), AtFlags::empty());
+        return Err(backup_error(
+            "Failed to set permissions on temporary backup file.",
+        ));
+    }
     drop(file);
     if renameat(dir_fd, tmp_name.as_str(), dir_fd, filename).is_err() {
         let _ = unlinkat(dir_fd, tmp_name.as_str(), AtFlags::empty());

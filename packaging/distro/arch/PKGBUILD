@@ -1,0 +1,52 @@
+# Maintainer: Abdurrahman <maintainers@linuxdoctor.invalid>
+pkgbase=linux-doctor
+pkgname=('linux-doctor-agent' 'linux-doctor-desktop')
+pkgver=0.1.0
+pkgrel=1
+arch=('x86_64' 'aarch64')
+url='https://github.com/Akai-Abd/Linux-Doctor'
+license=('MIT')
+makedepends=('cargo' 'pkgconf')
+source=("${pkgbase}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
+sha256sums=('SKIP') # Replace with verified release tarball checksum when tagging.
+
+build() {
+  cd "${srcdir}/Linux-Doctor-${pkgver}"
+  export CARGO_TARGET_DIR=target
+  cargo build --release --locked --package privileged-agent --package ld-desktop
+}
+
+package_linux-doctor-agent() {
+  pkgdesc='Linux Doctor privileged D-Bus agent, systemd unit, Polkit policies, and rules'
+  depends=('dbus' 'polkit')
+  install=linux-doctor.install
+
+  cd "${srcdir}/Linux-Doctor-${pkgver}"
+  install -Dm0755 target/release/privileged-agent \
+    "${pkgdir}/usr/libexec/linux-doctor/privileged-agent"
+  install -Dm0644 packaging/systemd/linux-doctor-agent.service \
+    "${pkgdir}/usr/lib/systemd/system/linux-doctor-agent.service"
+  install -Dm0644 packaging/dbus/org.linuxdoctor.Agent1.conf \
+    "${pkgdir}/usr/share/dbus-1/system.d/org.linuxdoctor.Agent1.conf"
+  install -Dm0644 packaging/dbus/org.linuxdoctor.Agent1.service \
+    "${pkgdir}/usr/share/dbus-1/system-services/org.linuxdoctor.Agent1.service"
+  install -Dm0644 packaging/polkit/org.linuxdoctor.agent.policy \
+    "${pkgdir}/usr/share/polkit-1/actions/org.linuxdoctor.agent.policy"
+  mkdir -p "${pkgdir}/usr/share/linux-doctor/rules"
+  cp -r rules/catalog rules/schemas "${pkgdir}/usr/share/linux-doctor/rules/"
+  install -Dm0644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm0644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}
+
+package_linux-doctor-desktop() {
+  pkgdesc='Linux Doctor unprivileged desktop client and declarative Qt 6/QML UI tree'
+  optdepends=('linux-doctor-agent: privileged operations via org.linuxdoctor.Agent1')
+
+  cd "${srcdir}/Linux-Doctor-${pkgver}"
+  install -Dm0755 target/release/linux-doctor-desktop \
+    "${pkgdir}/usr/bin/linux-doctor-desktop"
+  mkdir -p "${pkgdir}/usr/share/linux-doctor/qml"
+  cp -r apps/desktop/qml/. "${pkgdir}/usr/share/linux-doctor/qml/"
+  install -Dm0644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm0644 README.md "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

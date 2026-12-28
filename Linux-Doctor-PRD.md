@@ -688,6 +688,8 @@ states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
     independently.
 -   Publish compatibility notes and known limitations.
 
+*Current implementation baseline (2026-12-28, post-merge integration):* Split native packaging specs (`packaging/distro/{deb,rpm,arch}/`), Flatpak sandbox manifest (`packaging/distro/flatpak/`), and `.github/workflows/release.yml` (pinned Rust `1.95.0`, `--locked`, `SOURCE_DATE_EPOCH`, separate tarballs and CycloneDX 1.5 SBOMs, `SHA256SUMS`, `actions/attest-build-provenance`, secret-gated GPG signing) cover both `linux-doctor-agent` (`privileged-agent`, `packaging/{systemd,dbus,polkit}/`, `rules/`) and `linux-doctor-desktop` (`linux-doctor-desktop` headless client, `apps/desktop/qml/`). Flatpak strictly omits `privileged-agent`, `--filesystem=host`, and `--share=network`. `SqliteStorage` implements `KnowledgeCacheStore` over `migrations/0002_knowledge_cache.sql`. Native Qt 6/QML linking, `cxx-qt` bridge pinning, offline Flatpak Cargo vendoring, disposable VM install/upgrade/uninstall/rollback tests, and live TLS/Ed25519 crate integrations remain pending.
+
 ## 18. Observability and Support
 
 -   Structured local logs.
@@ -755,6 +757,7 @@ states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
 -   Sandbox testing
 -   Reviewed playbook publishing
 -   Compatibility and outcome tracking
+-   *Status:* Offline-first `ld-knowledge` client contracts (`ADR-011` `/api/v1` endpoints, `ConsentReceipt`-gated strict redaction payload builder, `SignatureVerifier`/`ContentTrustStore`, `KnowledgeCacheStore` mirroring `0002_knowledge_cache.sql` implemented by `SqliteStorage`) are implemented with fail-closed `OfflineTransport` and `DenyAllSignatureVerifier` defaults; live TLS HTTP adapter and real Ed25519 crate remain pending.
 
 ### Phase 7 --- Production maturity
 

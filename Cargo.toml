@@ -11,6 +11,7 @@ members = [
     "crates/ld-rules",
     "crates/ld-storage",
     "crates/ld-reporting",
+    "crates/ld-knowledge",
     "crates/ld-agent-protocol",
     "crates/ld-agent-client",
     "crates/ld-agent",
@@ -45,6 +46,7 @@ ld-config = { path = "crates/ld-config" }
 ld-contracts = { path = "crates/ld-contracts" }
 ld-diagnostics = { path = "crates/ld-diagnostics" }
 ld-domain = { path = "crates/ld-domain" }
+ld-knowledge = { path = "crates/ld-knowledge" }
 ld-operation-registry = { path = "crates/ld-operation-registry" }
 ld-platform = { path = "crates/ld-platform" }
 ld-playbooks = { path = "crates/ld-playbooks" }

@@ -1,0 +1,34 @@
+#!/usr/bin/make -f
+export CARGO_TERM_COLOR=never
+export SOURCE_DATE_EPOCH ?= $(shell date -u +%s)
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	cargo build --release --locked --package privileged-agent --package ld-desktop
+
+override_dh_auto_test:
+	# Unit/integration tests run in CI; packaging builds only the verified release binaries.
+
+override_dh_auto_install:
+	install -Dm0755 target/release/privileged-agent \
+		debian/linux-doctor-agent/usr/libexec/linux-doctor/privileged-agent
+	install -Dm0644 packaging/systemd/linux-doctor-agent.service \
+		debian/linux-doctor-agent/usr/lib/systemd/system/linux-doctor-agent.service
+	install -Dm0644 packaging/dbus/org.linuxdoctor.Agent1.conf \
+		debian/linux-doctor-agent/usr/share/dbus-1/system.d/org.linuxdoctor.Agent1.conf
+	install -Dm0644 packaging/dbus/org.linuxdoctor.Agent1.service \
+		debian/linux-doctor-agent/usr/share/dbus-1/system-services/org.linuxdoctor.Agent1.service
+	install -Dm0644 packaging/polkit/org.linuxdoctor.agent.policy \
+		debian/linux-doctor-agent/usr/share/polkit-1/actions/org.linuxdoctor.agent.policy
+	mkdir -p debian/linux-doctor-agent/usr/share/linux-doctor/rules
+	cp -r rules/catalog rules/schemas debian/linux-doctor-agent/usr/share/linux-doctor/rules/
+	install -Dm0644 LICENSE debian/linux-doctor-agent/usr/share/doc/linux-doctor-agent/copyright
+	install -Dm0644 README.md debian/linux-doctor-agent/usr/share/doc/linux-doctor-agent/README.md
+	install -Dm0755 target/release/linux-doctor-desktop \
+		debian/linux-doctor-desktop/usr/bin/linux-doctor-desktop
+	mkdir -p debian/linux-doctor-desktop/usr/share/linux-doctor/qml
+	cp -r apps/desktop/qml/. debian/linux-doctor-desktop/usr/share/linux-doctor/qml/
+	install -Dm0644 LICENSE debian/linux-doctor-desktop/usr/share/doc/linux-doctor-desktop/copyright
+	install -Dm0644 README.md debian/linux-doctor-desktop/usr/share/doc/linux-doctor-desktop/README.md

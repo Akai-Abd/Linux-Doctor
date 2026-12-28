@@ -1,0 +1,30 @@
+app-id: org.linuxdoctor.Desktop
+runtime: org.kde.Platform
+runtime-version: '6.8'
+sdk: org.kde.Sdk
+command: linux-doctor-desktop
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Least-privilege system bus talk permission for the host-installed privileged agent.
+  # Never ship privileged-agent inside the Flatpak sandbox.
+  - --system-talk-name=org.linuxdoctor.Agent1
+  # Network is intentionally omitted by default; optional remote knowledge requires explicit opt-in.
+modules:
+  - name: linux-doctor-desktop
+    buildsystem: simple
+    build-commands:
+      # Vendored Cargo sources are required for offline Flatpak builder environments.
+      - cargo build --release --locked --offline --package ld-desktop
+      - install -Dm0755 target/release/linux-doctor-desktop /app/bin/linux-doctor-desktop
+      - install -d /app/share/linux-doctor/qml
+      - cp -r apps/desktop/qml/. /app/share/linux-doctor/qml/
+      - install -d /app/share/linux-doctor/rules
+      - cp -r rules/catalog rules/schemas /app/share/linux-doctor/rules/
+      - install -Dm0644 LICENSE /app/share/licenses/org.linuxdoctor.Desktop/LICENSE
+      - install -Dm0644 README.md /app/share/doc/org.linuxdoctor.Desktop/README.md
+    sources:
+      - type: dir
+        path: ../../..

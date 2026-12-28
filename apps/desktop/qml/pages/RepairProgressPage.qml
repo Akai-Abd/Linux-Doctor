@@ -23,6 +23,8 @@ ScrollView {
             return "loading"
         case "succeeded":
             return (tx.outcome_label === "Repaired and verified") ? "success" : "failure"
+        case "partially_succeeded":
+            return "failure"
         case "failed":
         case "rolled_back":
         case "rollback_failed":

@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+  configure)
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+      systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    if command -v busctl >/dev/null 2>&1 && [ -S /run/dbus/system_bus_socket ]; then
+      busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+
+# Service linux-doctor-agent.service is D-Bus activated on demand (org.linuxdoctor.Agent1).
+# Do not enable or start an always-running daemon on install.
+exit 0

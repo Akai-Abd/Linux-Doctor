@@ -588,16 +588,26 @@ fn qml_approval_gating_frame_layouts_and_signals_are_honest() {
             .contains("requiredPhrase !== \"\" && typedPhrase.trim() === requiredPhrase")
     );
     assert!(approval_footer.contains("text: footer.typedPhrase"));
+    assert!(approval_footer.contains("id: phraseField"));
+    assert!(approval_footer.contains("phraseField.clear()"));
     assert!(approval_footer.contains("onPlanIdChanged: resetConfirmation()"));
     assert!(approval_footer.contains("onRequiredPhraseChanged: resetConfirmation()"));
 
     let review_page = fs::read_to_string(qml_root.join("pages/RepairReviewPage.qml")).unwrap();
     assert!(review_page.contains("requiresTypedConfirmation:"));
     assert!(review_page.contains("planId: page.viewModel.plan_id"));
+    assert!(review_page.contains("label: \"Unavailable\""));
+    assert!(!review_page.contains("label: \"Informational\""));
     assert!(
         review_page.contains("signal proceedToProgress(bool acknowledged, string typedPhrase)")
     );
     assert!(review_page.contains("page.proceedToProgress(acknowledged, typedPhrase)"));
+
+    let risk_disclosure =
+        fs::read_to_string(qml_root.join("components/RiskDisclosure.qml")).unwrap();
+    assert!(risk_disclosure.contains("label: \"Unavailable\""));
+    assert!(risk_disclosure.contains("qsTr(\"Unavailable\")"));
+    assert!(!risk_disclosure.contains("Informational"));
 
     // Finding #5: Scan ALL .qml files under apps/desktop/qml/ so every Frame block uses contentItem:.
     let mut checked_frames = 0usize;
@@ -652,6 +662,9 @@ fn qml_approval_gating_frame_layouts_and_signals_are_honest() {
     assert!(!progress_page.contains("status: \"idle\""));
     assert!(progress_page.contains("status: page.derivedBannerStatus()"));
     assert!(progress_page.contains("tx.outcome_label === \"Repaired and verified\""));
+    assert!(
+        progress_page.contains("case \"partially_succeeded\":\n            return \"failure\"")
+    );
 }
 
 fn collect_qml_files(dir: &Path, out: &mut Vec<PathBuf>) {

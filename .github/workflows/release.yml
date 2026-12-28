@@ -1,0 +1,241 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      allow_unsigned:
+        description: "Allow skipping GPG detached signing on manual workflow_dispatch runs"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  build-artifacts:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.95.0
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Compute reproducible SOURCE_DATE_EPOCH
+        id: epoch
+        run: |
+          EPOCH="$(git log -1 --format=%ct)"
+          echo "value=${EPOCH}" >> "${GITHUB_OUTPUT}"
+          echo "SOURCE_DATE_EPOCH=${EPOCH}" >> "${GITHUB_ENV}"
+
+      - name: Build privileged-agent and ld-desktop (locked, reproducible flags)
+        run: |
+          RUSTFLAGS="-D warnings --remap-path-prefix=${GITHUB_WORKSPACE}=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+            cargo build --release --locked --target "${{ matrix.target }}" --package privileged-agent --package ld-desktop
+
+      - name: Stage separate reproducible agent and desktop release bundles
+        run: |
+          VERSION="${GITHUB_REF_NAME:-0.1.0-manual}"
+
+          AGENT_NAME="linux-doctor-agent-${VERSION}-${{ matrix.target }}"
+          AGENT_STAGE="dist/${AGENT_NAME}"
+          mkdir -p "${AGENT_STAGE}/libexec/linux-doctor" \
+                   "${AGENT_STAGE}/lib/systemd/system" \
+                   "${AGENT_STAGE}/share/dbus-1/system.d" \
+                   "${AGENT_STAGE}/share/dbus-1/system-services" \
+                   "${AGENT_STAGE}/share/polkit-1/actions" \
+                   "${AGENT_STAGE}/share/linux-doctor/rules"
+          install -m0755 "target/${{ matrix.target }}/release/privileged-agent" \
+            "${AGENT_STAGE}/libexec/linux-doctor/privileged-agent"
+          install -m0644 packaging/systemd/linux-doctor-agent.service "${AGENT_STAGE}/lib/systemd/system/"
+          install -m0644 packaging/dbus/org.linuxdoctor.Agent1.conf "${AGENT_STAGE}/share/dbus-1/system.d/"
+          install -m0644 packaging/dbus/org.linuxdoctor.Agent1.service "${AGENT_STAGE}/share/dbus-1/system-services/"
+          install -m0644 packaging/polkit/org.linuxdoctor.agent.policy "${AGENT_STAGE}/share/polkit-1/actions/"
+          cp -r rules/catalog rules/schemas "${AGENT_STAGE}/share/linux-doctor/rules/"
+          install -m0644 LICENSE README.md "${AGENT_STAGE}/"
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C dist -cf - "${AGENT_NAME}" \
+            | gzip -n > "dist/${AGENT_NAME}.tar.gz"
+          rm -rf "${AGENT_STAGE}"
+
+          DESKTOP_NAME="linux-doctor-desktop-${VERSION}-${{ matrix.target }}"
+          DESKTOP_STAGE="dist/${DESKTOP_NAME}"
+          mkdir -p "${DESKTOP_STAGE}/bin" \
+                   "${DESKTOP_STAGE}/share/linux-doctor/qml" \
+                   "${DESKTOP_STAGE}/share/linux-doctor/rules"
+          install -m0755 "target/${{ matrix.target }}/release/linux-doctor-desktop" \
+            "${DESKTOP_STAGE}/bin/linux-doctor-desktop"
+          cp -r apps/desktop/qml/. "${DESKTOP_STAGE}/share/linux-doctor/qml/"
+          cp -r rules/catalog rules/schemas "${DESKTOP_STAGE}/share/linux-doctor/rules/"
+          install -m0644 LICENSE README.md "${DESKTOP_STAGE}/"
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C dist -cf - "${DESKTOP_NAME}" \
+            | gzip -n > "dist/${DESKTOP_NAME}.tar.gz"
+          rm -rf "${DESKTOP_STAGE}"
+
+      - name: Generate CycloneDX SBOMs for privileged-agent and ld-desktop dependency graphs
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          python3 - <<'EOF'
+          import datetime, json, os, subprocess
+
+          target = os.environ["TARGET"]
+          meta = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target]
+          ))
+          pkgs = {p["id"]: p for p in meta["packages"]}
+          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+          epoch = int(os.environ["SOURCE_DATE_EPOCH"])
+          ts = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          version = os.environ.get("VERSION") or "0.1.0-manual"
+
+          def write_sbom(root_pkg: str, component_name: str) -> None:
+              root = next(p["id"] for p in meta["packages"] if p["name"] == root_pkg)
+              seen = set()
+              stack = [root]
+              while stack:
+                  cid = stack.pop()
+                  if cid in seen:
+                      continue
+                  seen.add(cid)
+                  for dep in nodes[cid].get("deps", []):
+                      kinds = [dk.get("kind") for dk in dep.get("dep_kinds", [])]
+                      if any(k in (None, "build") for k in kinds) or not kinds:
+                          stack.append(dep["pkg"])
+              components = [
+                  {
+                      "type": "library",
+                      "name": pkg["name"],
+                      "version": pkg["version"],
+                      "purl": f"pkg:cargo/{pkg['name']}@{pkg['version']}",
+                      "licenses": [{"license": {"id": pkg["license"]}}] if pkg.get("license") else [],
+                  }
+                  for pkg in sorted((pkgs[i] for i in seen), key=lambda p: (p["name"], p["version"]))
+              ]
+              sbom = {
+                  "bomFormat": "CycloneDX",
+                  "specVersion": "1.5",
+                  "version": 1,
+                  "metadata": {
+                      "timestamp": ts,
+                      "component": {"type": "application", "name": component_name, "version": version},
+                  },
+                  "components": components,
+              }
+              out_path = os.path.join("dist", f"{component_name}-{version}-{target}.cdx.json")
+              with open(out_path, "w", encoding="utf-8") as fh:
+                  json.dump(sbom, fh, indent=2, sort_keys=True)
+                  fh.write("\n")
+
+          for root_pkg, component_name in (
+              ("privileged-agent", "linux-doctor-agent"),
+              ("ld-desktop", "linux-doctor-desktop"),
+          ):
+              write_sbom(root_pkg, component_name)
+          EOF
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.cdx.json > "SHA256SUMS-${{ matrix.target }}.txt"
+          sha256sum -c "SHA256SUMS-${{ matrix.target }}.txt"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.cdx.json
+
+      - name: GPG detached signing (required on tags; secret-gated on manual dispatch)
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned || 'false' }}
+        run: |
+          if [ -z "${GPG_PRIVATE_KEY}" ]; then
+            if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${ALLOW_UNSIGNED}" = "true" ]; then
+              echo "GPG_PRIVATE_KEY not configured; allow_unsigned=true on workflow_dispatch."
+              exit 0
+            fi
+            echo "ERROR: GPG_PRIVATE_KEY secret is required for release signing." >&2
+            exit 1
+          fi
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          chmod 700 "${GNUPGHOME}"
+          trap 'rm -rf "${GNUPGHOME}"' EXIT
+          printf '%s' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          for artifact in dist/*.tar.gz dist/SHA256SUMS-*.txt; do
+            printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --armor --detach-sign \
+              --pinentry-mode loopback --passphrase-fd 0 \
+              --output "${artifact}.asc" "${artifact}"
+          done
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-draft-release:
+    name: Publish Draft Release
+    needs: [build-artifacts]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Consolidate and verify SHA256SUMS
+        run: |
+          cd release-dist
+          cat SHA256SUMS-*.txt | sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --draft \
+            --generate-notes \
+            --notes "Linux Doctor split release bundles (${GITHUB_REF_NAME}): linux-doctor-agent (privileged D-Bus agent, systemd unit, Polkit policies, rules) and linux-doctor-desktop (unprivileged headless client, QML UI tree, rules). Note: native Qt 6/QML linking and cxx-qt bridge pinning remain pending Qt 6 development headers. Verify artifacts with SHA256SUMS and GitHub build provenance attestation." \
+            release-dist/*

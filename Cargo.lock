@@ -399,6 +399,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ld-knowledge"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ld-config",
+ "ld-domain",
+ "ld-reporting",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ld-operation-registry"
 version = "0.1.0"
 dependencies = [
@@ -484,6 +500,7 @@ dependencies = [
  "async-trait",
  "ld-config",
  "ld-domain",
+ "ld-knowledge",
  "rusqlite",
  "serde",
  "serde_json",
