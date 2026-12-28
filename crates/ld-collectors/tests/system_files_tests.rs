@@ -6,7 +6,10 @@ use ld_collectors::system_files::{
     ALLOWLISTED_CONFIG_PATHS, ConfigDiffRequest, MAX_DIFF_LINES, SystemFilesCollector,
     build_config_diff_preview,
 };
-use ld_collectors::{Collector, CollectorContext};
+use ld_collectors::{
+    Collector, CollectorContext, validate_fstab, validate_hosts, validate_ld_so_conf,
+    validate_nsswitch, validate_resolved_conf,
+};
 use ld_domain::{DiagnosticCategory, ErrorCode, Evidence, ScanId, ScanRequest, ScanScope};
 use serde_json::json;
 use std::fs;
@@ -452,7 +455,71 @@ fn allowlisted_config_paths_match_contract() {
             "/etc/resolv.conf",
             "/etc/nsswitch.conf",
             "/etc/ld.so.conf",
+            "/etc/systemd/resolved.conf",
         ]
+    );
+}
+
+#[test]
+fn public_validators_are_reexported_and_validate_resolved_conf_enforces_contract() {
+    assert!(validate_fstab("UUID=1111 / ext4 defaults 0 1\n").is_empty());
+    assert!(validate_hosts("127.0.0.1 localhost\n").is_empty());
+    assert!(validate_nsswitch("hosts: files dns\n").is_empty());
+    assert!(validate_ld_so_conf("/usr/local/lib\n").is_empty());
+
+    let valid = "[Resolve]\nDNS=1.1.1.1\n# comment\n; semicolon comment\nFallbackDNS=\n";
+    assert!(validate_resolved_conf(valid).is_empty());
+
+    let nul_issues = validate_resolved_conf("[Resolve]\nDNS=1.1.1.1\0\n");
+    assert!(!nul_issues.is_empty());
+
+    let ctrl_issues = validate_resolved_conf("[Resolve]\nDNS=SecretValueCtrl\x07\n");
+    assert!(!ctrl_issues.is_empty());
+    assert!(
+        ctrl_issues
+            .iter()
+            .all(|msg| !msg.contains("SecretValueCtrl"))
+    );
+
+    let garbage_issues = validate_resolved_conf("[Resolve]\ngarbage_SecretLine_no_equals\n");
+    assert_eq!(garbage_issues.len(), 1);
+    assert!(garbage_issues[0].contains("Line 2"));
+    assert!(!garbage_issues[0].contains("garbage_SecretLine_no_equals"));
+
+    let bad_key_issues = validate_resolved_conf("[Resolve]\nbad key=SecretValueKey\n");
+    assert_eq!(bad_key_issues.len(), 1);
+    assert!(bad_key_issues[0].contains("Line 2"));
+    assert!(!bad_key_issues[0].contains("SecretValueKey"));
+
+    let empty_section_issues = validate_resolved_conf("[]\n");
+    assert_eq!(empty_section_issues.len(), 1);
+    assert!(empty_section_issues[0].contains("Line 1"));
+
+    let unclosed_section_issues = validate_resolved_conf("[Resolve\n");
+    assert_eq!(unclosed_section_issues.len(), 1);
+    assert!(unclosed_section_issues[0].contains("Line 1"));
+}
+
+#[test]
+fn diff_preview_accepts_systemd_resolved_conf() {
+    let mut req = base_diff_request();
+    req.target_path = "/etc/systemd/resolved.conf".to_owned();
+    req.current_content = "[Resolve]\nDNS=8.8.8.8\n".to_owned();
+    req.proposed_content = "[Resolve]\nDNS=1.1.1.1\n".to_owned();
+
+    let preview =
+        build_config_diff_preview(&req).expect("resolved.conf should be allowlisted for diff");
+    assert_eq!(preview.target_path, "/etc/systemd/resolved.conf");
+    assert!(preview.has_changes);
+    assert!(
+        preview
+            .unified_diff
+            .contains("--- a/etc/systemd/resolved.conf")
+    );
+    assert!(
+        preview
+            .unified_diff
+            .contains("+++ b/etc/systemd/resolved.conf")
     );
 }
 

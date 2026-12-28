@@ -48,7 +48,8 @@ pub use storage::{
 pub use system_collectors::OsCollector;
 pub use system_files::{
     ALLOWLISTED_CONFIG_PATHS, ConfigDiffPreview, ConfigDiffRequest, MAX_DIFF_LINES,
-    SystemFileCheck, SystemFilesCollector, build_config_diff_preview,
+    SystemFileCheck, SystemFilesCollector, build_config_diff_preview, validate_fstab,
+    validate_hosts, validate_ld_so_conf, validate_nsswitch, validate_resolved_conf,
 };
 
 /// Execution context passed to every collector run (TDD §3.2).

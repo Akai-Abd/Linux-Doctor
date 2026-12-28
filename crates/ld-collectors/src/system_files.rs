@@ -36,6 +36,7 @@ pub const ALLOWLISTED_CONFIG_PATHS: &[&str] = &[
     "/etc/resolv.conf",
     "/etc/nsswitch.conf",
     "/etc/ld.so.conf",
+    "/etc/systemd/resolved.conf",
 ];
 
 /// Maximum number of lines emitted in a redacted unified diff preview.
@@ -619,7 +620,7 @@ fn simple_outcome(
 }
 
 /// Validates `/etc/fstab` syntax without echoing sensitive mount options.
-pub(crate) fn validate_fstab(content: &str) -> Vec<String> {
+pub fn validate_fstab(content: &str) -> Vec<String> {
     let mut issues = Vec::new();
     let mut seen_mounts = BTreeSet::new();
 
@@ -670,7 +671,7 @@ pub(crate) fn validate_fstab(content: &str) -> Vec<String> {
 }
 
 /// Validates `/etc/hosts` IP literals, host tokens, and loopback `localhost` presence.
-pub(crate) fn validate_hosts(content: &str) -> Vec<String> {
+pub fn validate_hosts(content: &str) -> Vec<String> {
     let mut issues = Vec::new();
     let mut has_localhost = false;
 
@@ -753,7 +754,7 @@ pub(crate) fn validate_resolv_conf(content: &str) -> Vec<String> {
 }
 
 /// Validates `/etc/nsswitch.conf` `database: services` syntax.
-pub(crate) fn validate_nsswitch(content: &str) -> Vec<String> {
+pub fn validate_nsswitch(content: &str) -> Vec<String> {
     let mut issues = Vec::new();
 
     for (idx, raw_line) in content.lines().enumerate() {
@@ -777,7 +778,7 @@ pub(crate) fn validate_nsswitch(content: &str) -> Vec<String> {
 }
 
 /// Validates `/etc/ld.so.conf` and `/etc/ld.so.conf.d/*.conf` directives.
-pub(crate) fn validate_ld_so_conf(content: &str) -> Vec<String> {
+pub fn validate_ld_so_conf(content: &str) -> Vec<String> {
     let mut issues = Vec::new();
     if content.contains('\0') {
         issues.push("File contains NUL bytes.".to_owned());
@@ -805,6 +806,62 @@ pub(crate) fn validate_ld_so_conf(content: &str) -> Vec<String> {
         if !body.starts_with('/') {
             issues.push(format!(
                 "Line {line_no} is not an absolute library directory path."
+            ));
+        }
+    }
+
+    issues
+}
+
+/// Validates `/etc/systemd/resolved.conf` INI-style section headers and `key=value` directives.
+pub fn validate_resolved_conf(content: &str) -> Vec<String> {
+    let mut issues = Vec::new();
+    if content.contains('\0') {
+        issues.push("File contains NUL bytes.".to_owned());
+        return issues;
+    }
+
+    for (idx, raw_line) in content.lines().enumerate() {
+        let line_no = idx + 1;
+        if raw_line
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        {
+            issues.push(format!(
+                "Line {line_no} contains disallowed control characters."
+            ));
+            continue;
+        }
+
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+
+        if line.starts_with('[') {
+            let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                issues.push(format!("Line {line_no} has a malformed section header."));
+                continue;
+            };
+            if section.is_empty()
+                || !section
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                issues.push(format!("Line {line_no} has an invalid section header."));
+            }
+            continue;
+        }
+
+        let Some((key, _value)) = line.split_once('=') else {
+            issues.push(format!(
+                "Line {line_no} is missing a '=' key-value separator."
+            ));
+            continue;
+        };
+        if key.is_empty() || key.chars().any(char::is_whitespace) {
+            issues.push(format!(
+                "Line {line_no} has an empty or whitespace-containing key."
             ));
         }
     }
