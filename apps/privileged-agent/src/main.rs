@@ -1,7 +1,7 @@
 //! Privileged D-Bus agent binary entry point (`org.linuxdoctor.Agent1`).
 //!
 //! Configured for on-demand D-Bus/systemd activation (`ADR-002`). Exposes only the
-//! 4 offline root operations via `PolkitAuthorizer` and an ownership-preserving `BackupStore`.
+//! 7 offline root operations via `PolkitAuthorizer` and an ownership-preserving `BackupStore`.
 
 use ld_agent::AgentCore;
 use ld_agent::polkit::{PolkitAuthorizer, PolkitFlags};

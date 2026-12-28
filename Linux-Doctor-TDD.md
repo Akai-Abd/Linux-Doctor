@@ -784,8 +784,13 @@ Failure:
   `GetSystemSnapshot`   category list     bounded snapshot  Read-only
                                           DTO               
 
-  `CheckOperation`      operation ID,     preflight result  Does not mutate
-                        JSON args                           
+  `CheckOperation`      operation ID,     preflight result  Does not mutate;
+                        JSON args                           `AgentDbusInterface::check_operation`
+                                                            runs async
+                                                            `AgentCore::check_operation_with_preflight`
+                                                            (sync `check_operation`
+                                                            retained; `TOKEN_TTL = 60s`
+                                                            unchanged)
 
   `AuthorizePlan`       plan digest,      short-lived       Triggers Polkit
                         operation IDs     authorization     
@@ -1697,7 +1702,36 @@ Each operation is compiled into the agent and registered at startup:
 
   `network.dns.flush_cache`          backend ID        Low               Usually not
                                                                          needed
+
+  `file.apply_config_edit`           `config_id`       Medium            Pre-edit backup
+                                     (`EditableConfigId`),               via `BackupStore`;
+                                     `proposed_content`,                 `org.linuxdoctor.agent.storage-recovery`
+                                     `expected_current_sha256`,          (`30s`, `Deduplicated`)
+                                     `source_distro_id`,
+                                     `source_version_id`
+
+  `file.apply_fstab_edit`            `proposed_content`, High            Pre-edit backup
+                                     `expected_current_sha256`,          via `BackupStore`;
+                                     `source_distro_id`,                 `org.linuxdoctor.agent.boot-repair`
+                                     `source_version_id`                 (`30s`, `Deduplicated`)
+
+  `boot.initramfs.rebuild`           `kernel_version`  High              Pre-rebuild backup
+                                     (`<= 118` chars)                    (up to `256 MiB`)
+                                                                         when prior image
+                                                                         exists; `None` if
+                                                                         `had_prior_image == false`;
+                                                                         `org.linuxdoctor.agent.boot-repair`
+                                                                         (`120s`, `NonIdempotent`)
   ----------------------------------------------------------------------------------------
+
+> **Phase 4 operation-registry & client contract notes (2026-12-28):**
+> - `OperationRegistry::with_default_operations` registers all **11** operations above; `OperationRegistry::with_privileged_offline_operations` (used by `privileged-agent`) registers **7** offline root operations (`file.backup_config`, `file.restore_config_backup`, `file.apply_config_edit`, `file.apply_fstab_edit`, `boot.initramfs.rebuild`, `systemd.system_service.restart`, `network.dns.flush_cache`).
+> - `ALLOWED_BINARIES` adds `/usr/sbin/update-initramfs` (Debian/Ubuntu/Linux Mint/Pop!\_OS: `-u -k <ver>` or `-c -k <ver>`) and `/usr/bin/dracut` (Fedora/Rocky/AlmaLinux/openSUSE\*: `--force /boot/initramfs-<ver>.img <ver>`). Arch `mkinitcpio` is deferred (`ErrorCode::CapabilityUnavailable` until preset resolution is implemented).
+> - `ALLOWLISTED_CONFIG_PATHS` in `ld-collectors::system_files` now includes `/etc/systemd/resolved.conf` (6 paths: `/etc/fstab`, `/etc/hosts`, `/etc/resolv.conf`, `/etc/nsswitch.conf`, `/etc/ld.so.conf`, `/etc/systemd/resolved.conf`), and `validate_fstab`, `validate_hosts`, `validate_nsswitch`, `validate_ld_so_conf`, and `validate_resolved_conf` are exported.
+> - `AllowlistedConfigId` adds `LdSoConf` (`ld_so_conf`, `etc/ld.so.conf`, `/etc/ld.so.conf`) and `absolute_path()`. `EditableConfigId` (`Hosts`, `NsswitchConf`, `ResolvedConf`, `LdSoConf`) structurally excludes `fstab` (routed through `file.apply_fstab_edit` under `POLKIT_BOOT_REPAIR`), `/etc/resolv.conf` (read-only diff preview only), and `wireplumber_conf`.
+> - `MAX_EDIT_CONTENT_BYTES = 256 KiB`; `validate_safe_strings_for_op` exempts only the top-level string `proposed_content` field for `file.apply_config_edit` and `file.apply_fstab_edit`. `file.apply_fstab_edit` enforces `validate_fstab` plus an active-`/` mount invariant (`has_active_root_mount`). `MAX_SYNTAX_SUMMARY_BYTES = 512`.
+> - `boot.initramfs.rebuild` enforces `MAX_KERNEL_VERSION_LEN = 118`, verifies regular-file `boot/vmlinuz-<ver>` (nofollow), checks `available_bytes_on_dir(&root.join("boot")) >= max(existing_size * 2, MIN_BOOT_FREE_BYTES)` (`128 MiB`), auto-restores a clobbered prior image on executor `Err`, non-zero exit, or missing/empty/invalid generated image, and returns `rollback_handle: None` honestly when `had_prior_image == false`.
+> - `AgentCore::check_operation_with_preflight` (wired into `AgentDbusInterface::check_operation`; sync `check_operation` and `TOKEN_TTL = 60s` unchanged) runs allowlist + strict schema + non-mutating `op.preflight` with `ld_config::redact_text` on failure reasons. `DbusAgentClient::connect_system_with_exec_timeout` (reusing shared `connect_system_bus`) lets `ld-app-service` pass `execution_timeout_for(max_op_timeout)` = `130s` (covering `boot.initramfs.rebuild`'s `120s` timeout). Live QEMU/KVM Polkit VM verification for the 3 new mutators is not yet executed.
 
 Never provide an operation such as `shell.run`, `command.execute`,
 `write_arbitrary_file`, or `delete_path`.
@@ -1798,6 +1832,8 @@ is terminal and retention policy permits deletion.
 A backup is not a rollback guarantee. The UI must explain limitations
 such as external state, hardware faults, package repository changes, and
 files that cannot be safely restored while in use.
+
+> **`ld-backup` Phase 4 additions (2026-12-28):** Alongside `MAX_BACKUP_BYTES = 16 MiB`, `ld-backup` defines `MAX_INITRAMFS_BACKUP_BYTES = 256 MiB`, size-bounded `BackupStore::{read_safe_file_with_limit,create_backup_with_limit,verify_backup_with_limit,restore_backup_with_limit}`, atomic nofollow `write_safe_file_preserving_stat`, and `available_bytes_on_dir` (via `rustix::fs::fstatvfs`). `validate_resource_id` permits `b'+'` (128-byte cap) for kernel version identifiers.
 
 ------------------------------------------------------------------------
 
