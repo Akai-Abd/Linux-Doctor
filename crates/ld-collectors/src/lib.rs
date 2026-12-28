@@ -16,6 +16,7 @@ pub mod audio;
 pub mod cpu_memory;
 pub mod gpu_display;
 pub mod hardware;
+pub mod kernel_boot;
 pub mod network;
 pub mod packages;
 pub mod probe;
@@ -28,6 +29,10 @@ pub use audio::AudioCollector;
 pub use cpu_memory::{CpuInfo, CpuMemoryCollector, MemoryInfo, parse_cpuinfo, parse_meminfo};
 pub use gpu_display::GpuCollector;
 pub use hardware::HardwareCollector;
+pub use kernel_boot::{
+    DkmsEntry, InstalledKernel, KernelBootCollector, decode_kernel_taint, parse_dkms_status,
+    parse_secure_boot_efivar,
+};
 pub use network::NetworkCollector;
 pub use packages::PackagesCollector;
 pub use services_logs::ServicesCollector;
