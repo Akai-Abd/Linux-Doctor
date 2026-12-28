@@ -1262,22 +1262,54 @@ fn public_api_does_not_leak_backend_crate_types() {
         }
     }
     let service_src = fs::read_to_string(src_dir.join("service.rs")).unwrap();
-    let pub_lines: Vec<&str> = service_src
-        .lines()
-        .filter(|line| {
-            let trimmed = line.trim_start();
-            trimmed.starts_with("pub fn ")
-                || trimmed.starts_with("pub async fn ")
-                || trimmed.starts_with("pub struct ")
-                || trimmed.starts_with("pub enum ")
-        })
-        .collect();
-    assert!(!pub_lines.is_empty());
-    for line in pub_lines {
+    let mut pub_sigs = Vec::new();
+    let mut current: Option<String> = None;
+    for raw_line in service_src.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if let Some(buf) = current.as_mut() {
+            if let Some(end_idx) = trimmed.find(['{', ';']) {
+                buf.push(' ');
+                buf.push_str(&trimmed[..=end_idx]);
+                pub_sigs.push(current.take().unwrap());
+            } else if !trimmed.is_empty() {
+                buf.push(' ');
+                buf.push_str(trimmed);
+            }
+            continue;
+        }
+        let is_pub_item = trimmed.starts_with("pub fn ")
+            || trimmed.starts_with("pub async fn ")
+            || trimmed.starts_with("pub struct ")
+            || trimmed.starts_with("pub enum ")
+            || trimmed.starts_with("pub type ");
+        if is_pub_item {
+            if let Some(end_idx) = trimmed.find(['{', ';']) {
+                pub_sigs.push(trimmed[..=end_idx].to_owned());
+            } else {
+                current = Some(trimmed.to_owned());
+            }
+        }
+    }
+    assert!(
+        current.is_none(),
+        "unterminated public item signature in service.rs"
+    );
+    assert!(!pub_sigs.is_empty());
+    assert!(
+        pub_sigs
+            .iter()
+            .any(|sig| sig.contains("execute_playbook_repair")
+                && sig.contains("AsyncActionState<RepairTransactionDto>")),
+        "expected full multi-line execute_playbook_repair signature to be inspected"
+    );
+    for sig in &pub_sigs {
         for token in forbidden {
             assert!(
-                !line.contains(token),
-                "public item in service.rs leaks backend crate token '{token}': {line}"
+                !sig.contains(token),
+                "public item in service.rs leaks backend crate token '{token}': {sig}"
             );
         }
     }

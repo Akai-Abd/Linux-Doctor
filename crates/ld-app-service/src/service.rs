@@ -615,11 +615,18 @@ impl AppService {
     ) -> AsyncActionState<RepairTransactionDto> {
         match outcome.state {
             RepairTransactionState::Succeeded => {
-                let summaries = self
+                let summaries = match self
                     .storage
                     .list_repair_transaction_summaries(MAX_LIST_ITEMS)
                     .await
-                    .unwrap_or_default();
+                {
+                    Ok(items) => items,
+                    Err(err) => {
+                        return AsyncActionState::Failure {
+                            error: SafeUiError::from_app_error(err),
+                        };
+                    }
+                };
                 if let Some(summary) = summaries.iter().find(|s| s.id == outcome.transaction_id) {
                     AsyncActionState::Success {
                         data: transaction_to_dto(summary),
