@@ -500,6 +500,7 @@ dependencies = [
  "async-trait",
  "ld-config",
  "ld-domain",
+ "ld-knowledge",
  "rusqlite",
  "serde",
  "serde_json",

@@ -1,5 +1,6 @@
 //! Local-first `SQLite` repositories and checksum-verified migrations (ADR-004, ADR-010).
 
+pub mod knowledge_cache;
 pub mod repair;
 
 pub use repair::{
@@ -764,7 +765,7 @@ fn apply_migrations(conn: &mut Connection) -> Result<(), AppError> {
     Ok(())
 }
 
-fn serialize_enum<T: serde::Serialize>(value: &T) -> Result<String, AppError> {
+pub(crate) fn serialize_enum<T: serde::Serialize>(value: &T) -> Result<String, AppError> {
     serde_json::to_value(value)
         .ok()
         .and_then(|val| val.as_str().map(str::to_owned))

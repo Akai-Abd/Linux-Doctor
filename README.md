@@ -223,7 +223,7 @@ All canonical specifications and coverage-verified implementation plans live dir
 | **4** | Advanced Recovery | System files, kernel/boot workflows, driver recovery, package downgrades, offline recovery guides | ⏳ Planned |
 | **5** | Intelligence | Root-cause correlation, local knowledge search, optional isolated AI assistant | ⏳ Planned |
 | **6** | Community Platform | Optional HTTPS REST API + PostgreSQL, sandbox testing, maintainer review &amp; deprecation workflow | ⏳ Planned |
-| **7** | Production Maturity | `packaging/distro/` (`.deb`, `.rpm`, Arch, Flatpak boundary notes) & `.github/workflows/release.yml` (CycloneDX SBOM, `SHA256SUMS`, provenance attestation, secret-gated GPG) added for `privileged-agent`; live TLS/Ed25519 adapters, desktop binary (Task 8), external audit & disposable VM matrix pending | 🚧 In Progress |
+| **7** | Production Maturity | Split `packaging/distro/` (`.deb`, `.rpm`, Arch, Flatpak) & `.github/workflows/release.yml` (separate tarballs, CycloneDX SBOMs, `SHA256SUMS`, provenance attestation, secret-gated GPG) added for `privileged-agent` and `linux-doctor-desktop`, plus `SqliteStorage` `KnowledgeCacheStore`; live TLS/Ed25519 adapters, native Qt 6/QML linking, external audit & disposable VM matrix pending | 🚧 In Progress |
 
 ---
 
@@ -237,7 +237,7 @@ Once Phase 1 workspace scaffolding is complete, development uses:
 - **Runtime state dir:** `$XDG_STATE_HOME/linux-doctor/` (defaults to `~/.local/state/linux-doctor/`)
 - **Current verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`, `cargo test -p ld-operation-registry -p ld-playbooks -p ld-backup -p ld-repair --test repair_fault_injection_tests`, `cargo test --test knowledge_and_packaging_tests`, `cargo run -p ld-desktop -- --scan-once --db <path> --scope vertical-slice`, `sh -n packaging/distro/deb/{postinst,prerm,postrm} packaging/distro/arch/linux-doctor.install`
 - **Desktop GUI note:** `apps/desktop/qml/` contains the declarative Qt 6/QML shell and all 16 `TDD §6.2` screens with keyboard focus and `Accessible.*` labels, while `apps/desktop` depends exclusively on `ld-app-service` (`TDD §6.4`). Native Qt 6/QML linking, `cxx-qt` bridge pinning, and live Wayland/X11/high-DPI/AT-SPI runtime checks require `qt6-base-dev` and `qt6-declarative-dev`.
-- **Packaging & release artifacts:** `packaging/distro/{deb,rpm,arch,flatpak}/` and `.github/workflows/release.yml` currently package `privileged-agent`, `packaging/{systemd,dbus,polkit}/`, `rules/`, `LICENSE`, and `README.md` (`apps/desktop` packaging integration in progress). Disposable VM install/upgrade/uninstall/rollback runs are not yet executed.
+- **Packaging & release artifacts:** `packaging/distro/{deb,rpm,arch}/` and `.github/workflows/release.yml` build split `linux-doctor-agent` (`privileged-agent`, `packaging/{systemd,dbus,polkit}/`, `rules/`) and `linux-doctor-desktop` (`linux-doctor-desktop`, `apps/desktop/qml/`, `rules/` in release tarball) packages with separate CycloneDX 1.5 SBOMs. Flatpak (`packaging/distro/flatpak/`) ships only the unprivileged desktop client and rules, never `privileged-agent`. Native Qt 6/QML linking, `cxx-qt` bridge pinning, vendored offline Flatpak Cargo sources, and disposable VM install/upgrade/uninstall/rollback runs remain pending.
 
 > Cross-spec conflicts (workspace layout, enums, timestamps, SQLite schema, D-Bus/REST contracts, and ADR numbering) are resolved in [docs/adr/](docs/adr/) (`ADR-001`–`ADR-012`).
 

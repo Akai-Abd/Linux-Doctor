@@ -1010,6 +1010,7 @@ async fn offline_startup_and_remote_outages_work_across_all_seven_endpoints() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements() {
     let root = repo_root();
     let required = [
@@ -1034,10 +1035,50 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "deb/install must not coexist with override_dh_auto_install"
     );
 
+    let deb_control = std::fs::read_to_string(root.join("packaging/distro/deb/control"))
+        .expect("read deb control");
+    let deb_rules =
+        std::fs::read_to_string(root.join("packaging/distro/deb/rules")).expect("read deb rules");
+    let deb_changelog = std::fs::read_to_string(root.join("packaging/distro/deb/changelog"))
+        .expect("read deb changelog");
+    assert!(deb_control.contains("Package: linux-doctor-agent"));
+    assert!(deb_control.contains("Package: linux-doctor-desktop"));
+    assert!(deb_control.contains("Recommends: linux-doctor-agent"));
+    assert!(deb_rules.contains("--package privileged-agent --package ld-desktop"));
+    assert!(deb_rules.contains("debian/linux-doctor-desktop/usr/bin/linux-doctor-desktop"));
+    assert!(deb_rules.contains("debian/linux-doctor-desktop/usr/share/linux-doctor/qml"));
+
     let rpm_spec = std::fs::read_to_string(root.join("packaging/distro/rpm/linux-doctor.spec"))
         .expect("read rpm spec");
     assert!(rpm_spec.contains("%autosetup -n Linux-Doctor-%{version}"));
     assert!(rpm_spec.contains("archive/refs/tags/v%{version}.tar.gz"));
+    assert!(rpm_spec.contains("%package -n linux-doctor-desktop"));
+    assert!(rpm_spec.contains("%files -n linux-doctor-desktop"));
+    assert!(rpm_spec.contains("--package privileged-agent --package ld-desktop"));
+    assert!(rpm_spec.contains("%{_bindir}/linux-doctor-desktop"));
+    assert!(rpm_spec.contains("%{_datadir}/linux-doctor/qml/"));
+
+    let pkgbuild = std::fs::read_to_string(root.join("packaging/distro/arch/PKGBUILD"))
+        .expect("read PKGBUILD");
+    assert!(pkgbuild.contains("pkgbase=linux-doctor"));
+    assert!(pkgbuild.contains("pkgname=('linux-doctor-agent' 'linux-doctor-desktop')"));
+    assert!(pkgbuild.contains("package_linux-doctor-agent()"));
+    assert!(pkgbuild.contains("package_linux-doctor-desktop()"));
+    assert!(pkgbuild.contains("install=linux-doctor.install"));
+    assert!(pkgbuild.contains("--package privileged-agent --package ld-desktop"));
+
+    let flatpak_manifest =
+        std::fs::read_to_string(root.join("packaging/distro/flatpak/org.linuxdoctor.Desktop.yml"))
+            .expect("read flatpak manifest");
+    assert!(flatpak_manifest.contains("--system-talk-name=org.linuxdoctor.Agent1"));
+    assert!(!flatpak_manifest.contains("--filesystem=host"));
+    assert!(!flatpak_manifest.contains("--share=network"));
+    assert!(
+        !flatpak_manifest.contains("cargo build --release --locked --package privileged-agent")
+    );
+    assert!(flatpak_manifest.contains("--package ld-desktop"));
+    assert!(flatpak_manifest.contains("/app/bin/linux-doctor-desktop"));
+    assert!(flatpak_manifest.contains("/app/share/linux-doctor/qml"));
 
     let release_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
         .expect("read release.yml");
@@ -1050,6 +1091,7 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "contents: read",
         "1.95.0",
         "--locked",
+        "--package privileged-agent --package ld-desktop",
         "SOURCE_DATE_EPOCH",
         "SHA256SUMS",
         "attest-build-provenance",
@@ -1060,7 +1102,11 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "GNUPGHOME=",
         "allow_unsigned",
         "meta[\"resolve\"][\"nodes\"]",
-        "linux-doctor-agent-{version}-{os.environ['TARGET']}.cdx.json",
+        "(\"privileged-agent\", \"linux-doctor-agent\")",
+        "(\"ld-desktop\", \"linux-doctor-desktop\")",
+        "f\"{component_name}-{version}-{target}.cdx.json\"",
+        "linux-doctor-agent-${VERSION}-${{ matrix.target }}",
+        "linux-doctor-desktop-${VERSION}-${{ matrix.target }}",
     ] {
         assert!(
             release_yml.contains(needle),
@@ -1077,6 +1123,26 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
     let flatpak_readme = std::fs::read_to_string(root.join("packaging/distro/flatpak/README.md"))
         .expect("read flatpak readme");
     assert!(flatpak_readme.contains("org.linuxdoctor.Agent1"));
+
+    for (name, content) in [
+        ("deb/control", deb_control.as_str()),
+        ("deb/rules", deb_rules.as_str()),
+        ("deb/changelog", deb_changelog.as_str()),
+        ("rpm/linux-doctor.spec", rpm_spec.as_str()),
+        ("arch/PKGBUILD", pkgbuild.as_str()),
+        (
+            "flatpak/org.linuxdoctor.Desktop.yml",
+            flatpak_manifest.as_str(),
+        ),
+        ("flatpak/README.md", flatpak_readme.as_str()),
+        (".github/workflows/release.yml", release_yml.as_str()),
+    ] {
+        let lower = content.to_ascii_lowercase();
+        assert!(
+            !lower.contains("pending task 8") && !lower.contains("pending merge of task 8"),
+            "{name} still contains stale Task 8 pending wording"
+        );
+    }
 }
 
 #[test]

@@ -6,10 +6,10 @@ export SOURCE_DATE_EPOCH ?= $(shell date -u +%s)
 	dh $@
 
 override_dh_auto_build:
-	cargo build --release --locked --package privileged-agent
+	cargo build --release --locked --package privileged-agent --package ld-desktop
 
 override_dh_auto_test:
-	# Unit/integration tests run in CI; packaging builds only the verified agent binary.
+	# Unit/integration tests run in CI; packaging builds only the verified release binaries.
 
 override_dh_auto_install:
 	install -Dm0755 target/release/privileged-agent \
@@ -26,3 +26,9 @@ override_dh_auto_install:
 	cp -r rules/catalog rules/schemas debian/linux-doctor-agent/usr/share/linux-doctor/rules/
 	install -Dm0644 LICENSE debian/linux-doctor-agent/usr/share/doc/linux-doctor-agent/copyright
 	install -Dm0644 README.md debian/linux-doctor-agent/usr/share/doc/linux-doctor-agent/README.md
+	install -Dm0755 target/release/linux-doctor-desktop \
+		debian/linux-doctor-desktop/usr/bin/linux-doctor-desktop
+	mkdir -p debian/linux-doctor-desktop/usr/share/linux-doctor/qml
+	cp -r apps/desktop/qml/. debian/linux-doctor-desktop/usr/share/linux-doctor/qml/
+	install -Dm0644 LICENSE debian/linux-doctor-desktop/usr/share/doc/linux-doctor-desktop/copyright
+	install -Dm0644 README.md debian/linux-doctor-desktop/usr/share/doc/linux-doctor-desktop/README.md

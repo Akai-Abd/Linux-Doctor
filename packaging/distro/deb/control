@@ -13,6 +13,19 @@ Depends: ${shlibs:Depends}, ${misc:Depends}, dbus, polkitd | policykit-1
 Description: Linux Doctor privileged agent and system policies
  On-demand D-Bus privileged agent (org.linuxdoctor.Agent1) with hardened
  systemd unit, Polkit policies, and declarative diagnostic rules.
+ Packaged separately from the unprivileged desktop client to preserve
+ least privilege.
+
+Package: linux-doctor-desktop
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends}
+Recommends: linux-doctor-agent
+Description: Linux Doctor unprivileged desktop client and QML UI tree
+ Unprivileged desktop client (linux-doctor-desktop) and declarative
+ Qt 6/QML component tree (/usr/share/linux-doctor/qml/). Talks optionally
+ to linux-doctor-agent over D-Bus (org.linuxdoctor.Agent1) for privileged
+ inspections and approved repairs.
  .
- Note: Unprivileged Qt 6/QML desktop GUI package (linux-doctor-desktop) is
- pending merge of Task 8 and is not yet included in this package.
+ Note: Native Qt 6/QML linking and cxx-qt bridge pinning are pending
+ Qt 6 development headers; the shipped binary currently runs in headless
+ mode (--scan-once / --dump-snapshot).
