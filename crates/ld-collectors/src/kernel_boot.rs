@@ -1,8 +1,8 @@
 //! Read-only collector for kernel, initramfs, modules, taint, DKMS, bootloader, and Secure Boot.
 
 use crate::probe::{
-    DEFAULT_MAX_PROBE_OUTPUT_BYTES, NoopProbeRunner, ProbeRequest, ProbeRunner, ProbeStatus,
-    SystemProbeRunner, emit_probe_evidence, resolve_allowlisted_binary,
+    DEFAULT_MAX_PROBE_OUTPUT_BYTES, NoopProbeRunner, ProbeOutput, ProbeRequest, ProbeRunner,
+    ProbeStatus, SystemProbeRunner, emit_probe_evidence, resolve_allowlisted_binary,
 };
 use crate::{
     Collector, CollectorContext, DirEntries, make_evidence_with_source, now_unix_millis,
@@ -312,6 +312,7 @@ struct BootloaderFsState {
 struct BootloaderState {
     kind: &'static str,
     entry_count: Option<u64>,
+    entry_count_source: EvidenceSource,
     status: &'static str,
     permission_denied: bool,
     source: EvidenceSource,
@@ -526,7 +527,7 @@ impl KernelBootCollector {
         running_kernel: Option<&str>,
         records: &mut Vec<Evidence>,
     ) {
-        let (status, entries, source) =
+        let (status, entries, source, allow_unverified_fallback) =
             if let Some(dkms_bin) = resolve_allowlisted_binary(&self.root, &["/usr/bin/dkms"]) {
                 let out = run_probe_bounded(
                     self.runner.as_ref(),
@@ -549,25 +550,7 @@ impl KernelBootCollector {
                     &out,
                     probe_ctx.observed_at,
                 );
-                match out.status {
-                    ProbeStatus::Ok => (
-                        "available",
-                        parse_dkms_status(&out.stdout),
-                        EvidenceSource::Command,
-                    ),
-                    ProbeStatus::PermissionDenied => {
-                        ("permission_denied", Vec::new(), EvidenceSource::Command)
-                    }
-                    ProbeStatus::ToolMissing => {
-                        let (fallback_status, fallback_entries) =
-                            scan_dkms_dir_fallback(&self.root, true);
-                        (fallback_status, fallback_entries, EvidenceSource::Procfs)
-                    }
-                    ProbeStatus::NonZeroExit
-                    | ProbeStatus::Unsupported
-                    | ProbeStatus::TimedOut
-                    | ProbeStatus::Failed => ("failed", Vec::new(), EvidenceSource::Command),
-                }
+                map_dkms_probe_output(&self.root, &out)
             } else {
                 push_ev(
                     records,
@@ -578,46 +561,49 @@ impl KernelBootCollector {
                     EvidenceSource::Command,
                 );
                 let (fallback_status, fallback_entries) = scan_dkms_dir_fallback(&self.root, false);
-                (fallback_status, fallback_entries, EvidenceSource::Procfs)
+                (
+                    fallback_status,
+                    fallback_entries,
+                    EvidenceSource::Procfs,
+                    true,
+                )
             };
 
-        let mismatches = compute_driver_mismatches(&entries, running_kernel);
-        records.push(make_evidence_with_source(
+        let mismatches =
+            compute_driver_mismatches(&entries, running_kernel, allow_unverified_fallback);
+        let entries_json = serde_json::to_value(&entries).unwrap_or_else(|_| json!([]));
+        push_ev(
+            records,
             probe_ctx.scan_id,
-            COLLECTOR_ID,
+            probe_ctx.observed_at,
             "boot.dkms.status",
             json!(status),
-            None,
-            probe_ctx.observed_at,
             source,
-        ));
-        records.push(make_evidence_with_source(
+        );
+        push_ev(
+            records,
             probe_ctx.scan_id,
-            COLLECTOR_ID,
+            probe_ctx.observed_at,
             "boot.dkms.entries",
-            serde_json::to_value(&entries).unwrap_or_else(|_| json!([])),
-            None,
-            probe_ctx.observed_at,
+            entries_json,
             source,
-        ));
-        records.push(make_evidence_with_source(
+        );
+        push_ev(
+            records,
             probe_ctx.scan_id,
-            COLLECTOR_ID,
+            probe_ctx.observed_at,
             "boot.driver_mismatch_count",
             json!(count_to_u64(mismatches.len())),
-            None,
-            probe_ctx.observed_at,
             source,
-        ));
-        records.push(make_evidence_with_source(
+        );
+        push_ev(
+            records,
             probe_ctx.scan_id,
-            COLLECTOR_ID,
+            probe_ctx.observed_at,
             "boot.driver_mismatches",
             json!(mismatches),
-            None,
-            probe_ctx.observed_at,
             source,
-        ));
+        );
     }
 
     async fn collect_secure_boot(
@@ -708,6 +694,7 @@ impl KernelBootCollector {
         let mut state = BootloaderState {
             kind: fs_state.kind,
             entry_count: fs_state.entry_count,
+            entry_count_source: EvidenceSource::Sysfs,
             status: fs_state.status,
             permission_denied: fs_state.permission_denied,
             source: EvidenceSource::Sysfs,
@@ -735,7 +722,7 @@ impl KernelBootCollector {
                 probe_ctx.observed_at,
                 "boot.bootloader.entry_count",
                 json!(count),
-                state.source,
+                state.entry_count_source,
             );
         }
         push_ev(
@@ -780,7 +767,11 @@ impl KernelBootCollector {
             &status_out,
             probe_ctx.observed_at,
         );
-        if status_out.status == ProbeStatus::Ok && state.kind == "unknown" {
+        if status_out.status == ProbeStatus::Ok
+            && !status_out.truncated
+            && state.kind == "unknown"
+            && bootctl_reports_systemd_boot(&status_out.stdout)
+        {
             state.kind = "systemd-boot";
             state.status = "available";
             state.source = EvidenceSource::Command;
@@ -809,15 +800,10 @@ impl KernelBootCollector {
             &list_out,
             probe_ctx.observed_at,
         );
-        if list_out.status == ProbeStatus::Ok {
-            let count = count_bootctl_entries(&list_out.stdout);
-            if state.kind == "unknown" {
-                state.kind = "systemd-boot";
-                state.source = EvidenceSource::Command;
-            }
-            if state.kind == "systemd-boot" || state.entry_count.is_none() {
-                state.entry_count = Some(count);
-            }
+        if list_out.status == ProbeStatus::Ok && !list_out.truncated && state.kind == "systemd-boot"
+        {
+            state.entry_count = Some(count_bootctl_entries(&list_out.stdout));
+            state.entry_count_source = EvidenceSource::Command;
             if state.status == "unavailable" {
                 state.status = "available";
             }
@@ -857,17 +843,16 @@ impl KernelBootCollector {
             &efi_out,
             probe_ctx.observed_at,
         );
-        if efi_out.status == ProbeStatus::Ok {
+        if efi_out.status == ProbeStatus::Ok
+            && !efi_out.truncated
+            && matches!(state.kind, "unknown" | "efibootmgr_only")
+        {
             // Count only; never retain raw device/partition paths from efibootmgr -v.
-            let efi_count = count_efibootmgr_entries(&efi_out.stdout);
-            if state.kind == "unknown" {
-                state.kind = "efibootmgr_only";
-                state.status = "available";
-                state.source = EvidenceSource::Command;
-            }
-            if state.entry_count.is_none() {
-                state.entry_count = Some(efi_count);
-            }
+            state.kind = "efibootmgr_only";
+            state.status = "available";
+            state.source = EvidenceSource::Command;
+            state.entry_count = Some(count_efibootmgr_entries(&efi_out.stdout));
+            state.entry_count_source = EvidenceSource::Command;
         } else if efi_out.status == ProbeStatus::PermissionDenied {
             state.permission_denied = true;
         }
@@ -1218,7 +1203,54 @@ fn scan_dkms_dir_fallback(root: &Path, binary_existed: bool) -> (&'static str, V
     (status, out)
 }
 
-fn compute_driver_mismatches(entries: &[DkmsEntry], running_kernel: Option<&str>) -> Vec<String> {
+fn map_dkms_probe_output(
+    root: &Path,
+    out: &ProbeOutput,
+) -> (&'static str, Vec<DkmsEntry>, EvidenceSource, bool) {
+    match out.status {
+        ProbeStatus::Ok if out.truncated => {
+            ("unavailable", Vec::new(), EvidenceSource::Command, false)
+        }
+        ProbeStatus::Ok => (
+            "available",
+            parse_dkms_status(&out.stdout),
+            EvidenceSource::Command,
+            false,
+        ),
+        ProbeStatus::PermissionDenied => (
+            "permission_denied",
+            Vec::new(),
+            EvidenceSource::Command,
+            false,
+        ),
+        ProbeStatus::ToolMissing => {
+            let (fallback_status, fallback_entries) = scan_dkms_dir_fallback(root, true);
+            (
+                fallback_status,
+                fallback_entries,
+                EvidenceSource::Procfs,
+                true,
+            )
+        }
+        ProbeStatus::NonZeroExit
+        | ProbeStatus::Unsupported
+        | ProbeStatus::TimedOut
+        | ProbeStatus::Failed => ("failed", Vec::new(), EvidenceSource::Command, false),
+    }
+}
+
+fn bootctl_reports_systemd_boot(output: &str) -> bool {
+    output.lines().any(|line| {
+        let lower = line.trim().to_ascii_lowercase();
+        lower.starts_with("product:") && lower.contains("systemd-boot")
+    })
+}
+
+fn compute_driver_mismatches(
+    entries: &[DkmsEntry],
+    running_kernel: Option<&str>,
+    allow_unverified_fallback: bool,
+) -> Vec<String> {
     let Some(running) = running_kernel else {
         return Vec::new();
     };
@@ -1229,13 +1261,14 @@ fn compute_driver_mismatches(entries: &[DkmsEntry], running_kernel: Option<&str>
 
     let mut mismatches = Vec::new();
     for (module, version) in pairs {
-        let installed_for_running = entries.iter().any(|entry| {
+        let covered_for_running = entries.iter().any(|entry| {
             entry.module == module
                 && entry.version == version
                 && entry.kernel == running
-                && entry.status == "installed"
+                && (entry.status == "installed"
+                    || (allow_unverified_fallback && entry.status == "unknown"))
         });
-        if !installed_for_running {
+        if !covered_for_running {
             let msg = format!(
                 "{module}/{version} (missing installed build for running kernel {running})"
             );

@@ -7,7 +7,9 @@ use ld_collectors::kernel_boot::{
 };
 use ld_collectors::probe::{NoopProbeRunner, ProbeOutput, ProbeRequest, ProbeRunner, ProbeStatus};
 use ld_collectors::{Collector, CollectorContext};
-use ld_domain::{DiagnosticCategory, ErrorCode, Evidence, ScanId, ScanRequest, ScanScope};
+use ld_domain::{
+    DiagnosticCategory, ErrorCode, Evidence, EvidenceSource, ScanId, ScanRequest, ScanScope,
+};
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
@@ -836,4 +838,259 @@ async fn zero_timeout_returns_invalid_argument() {
         .await
         .expect_err("zero timeout must fail");
     assert_eq!(err.code, ErrorCode::InvalidArgument);
+}
+
+fn truncated_ok_probe(stdout: &str) -> ProbeOutput {
+    ProbeOutput {
+        status: ProbeStatus::Ok,
+        exit_code: Some(0),
+        stdout: stdout.to_owned(),
+        stderr: String::new(),
+        truncated: true,
+        duration_ms: 5,
+        tool_version: None,
+        reason: None,
+    }
+}
+
+#[tokio::test]
+async fn truncated_probe_stdout_is_not_parsed_as_complete() {
+    let root = TempRoot::new("truncated-probes");
+    root.write("proc/sys/kernel/osrelease", "6.8.0-45-generic\n");
+    root.write("boot/loader/loader.conf", "default linux.conf\n");
+    root.write("usr/bin/dkms", "");
+    root.write("usr/bin/bootctl", "");
+    let (runner, _) = MockProbeRunner::new(vec![
+        (
+            "/usr/bin/dkms",
+            vec!["status"],
+            truncated_ok_probe("nvidia/550.100, 6.8.0-40-generic, x86_64: installed\n"),
+        ),
+        (
+            "/usr/bin/bootctl",
+            vec!["status", "--no-pager"],
+            truncated_ok_probe("Current Boot Loader:\n      Product: systemd-boot 255\n"),
+        ),
+        (
+            "/usr/bin/bootctl",
+            vec!["list", "--no-pager"],
+            truncated_ok_probe("  id: a.conf\ntitle: A\n"),
+        ),
+    ]);
+    let collector = KernelBootCollector::with_probe_runner(&root.0, 256 * 1024, Arc::new(runner));
+    let records = collector
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        find_evidence(&records, "boot.dkms.status").unwrap().value,
+        json!("unavailable")
+    );
+    assert_eq!(
+        find_evidence(&records, "boot.dkms.entries").unwrap().value,
+        json!([])
+    );
+    assert_eq!(
+        find_evidence(&records, "boot.driver_mismatch_count")
+            .unwrap()
+            .value,
+        json!(0)
+    );
+    assert_eq!(
+        find_evidence(&records, "probe.dkms.truncated")
+            .unwrap()
+            .value,
+        json!(true)
+    );
+    assert!(find_evidence(&records, "boot.bootloader.entry_count").is_none());
+
+    let efi_root = TempRoot::new("truncated-efibootmgr");
+    efi_root.write("usr/bin/bootctl", "");
+    efi_root.write("usr/bin/efibootmgr", "");
+    let (efi_runner, _) = MockProbeRunner::new(vec![
+        (
+            "/usr/bin/bootctl",
+            vec!["status", "--no-pager"],
+            truncated_ok_probe("Current Boot Loader:\n      Product: systemd-boot 255\n"),
+        ),
+        (
+            "/usr/bin/efibootmgr",
+            vec!["-v"],
+            truncated_ok_probe("Boot0001* Ubuntu\n"),
+        ),
+    ]);
+    let efi_collector =
+        KernelBootCollector::with_probe_runner(&efi_root.0, 256 * 1024, Arc::new(efi_runner));
+    let efi_records = efi_collector
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        find_evidence(&efi_records, "boot.bootloader.kind")
+            .unwrap()
+            .value,
+        json!("unknown")
+    );
+    assert_eq!(
+        find_evidence(&efi_records, "boot.bootloader.status")
+            .unwrap()
+            .value,
+        json!("unavailable")
+    );
+    assert!(find_evidence(&efi_records, "boot.bootloader.entry_count").is_none());
+}
+
+#[tokio::test]
+async fn var_lib_dkms_fallback_does_not_false_positive_for_running_kernel() {
+    let root = TempRoot::new("var-lib-dkms-running");
+    root.write("proc/sys/kernel/osrelease", "6.8.0-45-generic\n");
+    root.mkdir("var/lib/dkms/nvidia/550.100/6.8.0-45-generic/x86_64");
+
+    let collector = KernelBootCollector::with_root(&root.0);
+    let records = collector
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        find_evidence(&records, "boot.dkms.status").unwrap().value,
+        json!("tool_missing")
+    );
+    assert_eq!(
+        find_evidence(&records, "boot.driver_mismatch_count")
+            .unwrap()
+            .value,
+        json!(0)
+    );
+    assert_eq!(
+        find_evidence(&records, "boot.driver_mismatches")
+            .unwrap()
+            .value,
+        json!([])
+    );
+
+    let probe_root = TempRoot::new("dkms-probe-unknown");
+    probe_root.write("proc/sys/kernel/osrelease", "6.8.0-45-generic\n");
+    probe_root.write("usr/bin/dkms", "");
+    let (runner, _) = MockProbeRunner::new(vec![(
+        "/usr/bin/dkms",
+        vec!["status"],
+        ok_probe("nvidia/550.100, 6.8.0-45-generic, x86_64: \n"),
+    )]);
+    let probe_collector =
+        KernelBootCollector::with_probe_runner(&probe_root.0, 256 * 1024, Arc::new(runner));
+    let probe_records = probe_collector
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        find_evidence(&probe_records, "boot.driver_mismatch_count")
+            .unwrap()
+            .value,
+        json!(1)
+    );
+}
+
+#[tokio::test]
+async fn bootloader_probes_isolate_grub_and_verify_systemd_boot_and_source() {
+    let grub_root = TempRoot::new("grub-isolated");
+    grub_root.write(
+        "boot/grub/grub.cfg",
+        &"menuentry 'Oversized' {}\n".repeat(4),
+    );
+    grub_root.write("usr/bin/bootctl", "");
+    grub_root.write("usr/bin/efibootmgr", "");
+    let (grub_runner, _) = MockProbeRunner::new(vec![
+        (
+            "/usr/bin/bootctl",
+            vec!["status", "--no-pager"],
+            ok_probe("Current Boot Loader:\n      Product: GRUB 2.12\n"),
+        ),
+        ("/usr/bin/bootctl", vec!["list", "--no-pager"], ok_probe("")),
+        (
+            "/usr/bin/efibootmgr",
+            vec!["-v"],
+            ok_probe("Boot0001* Ubuntu\nBoot0002* UEFI OS\n"),
+        ),
+    ]);
+    // max_bytes=16 forces grub.cfg read to fail with oversized error so entry_count is None.
+    let grub_collector =
+        KernelBootCollector::with_probe_runner(&grub_root.0, 16, Arc::new(grub_runner));
+    let grub_records = grub_collector
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        find_evidence(&grub_records, "boot.bootloader.kind")
+            .unwrap()
+            .value,
+        json!("grub")
+    );
+    assert!(find_evidence(&grub_records, "boot.bootloader.entry_count").is_none());
+
+    let unknown_root = TempRoot::new("bootctl-non-systemd");
+    unknown_root.write("usr/bin/bootctl", "");
+    let (unknown_runner, _) = MockProbeRunner::new(vec![
+        (
+            "/usr/bin/bootctl",
+            vec!["status", "--no-pager"],
+            ok_probe("Current Boot Loader:\n      Product: GRUB 2.12\n"),
+        ),
+        (
+            "/usr/bin/bootctl",
+            vec!["list", "--no-pager"],
+            ok_probe("  id: a.conf\ntitle: A\n"),
+        ),
+    ]);
+    let unknown_collector = KernelBootCollector::with_probe_runner(
+        &unknown_root.0,
+        256 * 1024,
+        Arc::new(unknown_runner),
+    );
+    let unknown_records = unknown_collector
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        find_evidence(&unknown_records, "boot.bootloader.kind")
+            .unwrap()
+            .value,
+        json!("unknown")
+    );
+    assert!(find_evidence(&unknown_records, "boot.bootloader.entry_count").is_none());
+
+    let sd_root = TempRoot::new("systemd-boot-source");
+    sd_root.write("boot/loader/loader.conf", "default linux.conf\n");
+    sd_root.write("boot/loader/entries/a.conf", "title A\n");
+    sd_root.write("usr/bin/bootctl", "");
+    let (sd_runner, _) = MockProbeRunner::new(vec![
+        (
+            "/usr/bin/bootctl",
+            vec!["status", "--no-pager"],
+            ok_probe("Current Boot Loader:\n      Product: systemd-boot 255\n"),
+        ),
+        (
+            "/usr/bin/bootctl",
+            vec!["list", "--no-pager"],
+            ok_probe("  id: a.conf\ntitle: A\n  id: b.conf\ntitle: B\n"),
+        ),
+    ]);
+    let sd_collector =
+        KernelBootCollector::with_probe_runner(&sd_root.0, 256 * 1024, Arc::new(sd_runner));
+    let sd_records = sd_collector
+        .collect(&scan_request(), &collector_context())
+        .await
+        .unwrap();
+
+    let kind_ev = find_evidence(&sd_records, "boot.bootloader.kind").unwrap();
+    assert_eq!(kind_ev.value, json!("systemd-boot"));
+    assert_eq!(kind_ev.source, EvidenceSource::Sysfs);
+    let count_ev = find_evidence(&sd_records, "boot.bootloader.entry_count").unwrap();
+    assert_eq!(count_ev.value, json!(2));
+    assert_eq!(count_ev.source, EvidenceSource::Command);
 }
