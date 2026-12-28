@@ -1,15 +1,18 @@
 //! Unprivileged application service orchestrating platform discovery, scans, storage, and reporting.
 
 use crate::dto::{
-    AppSnapshotDto, RepairReviewDto, RepairTransactionDto, ReportPreviewDto, ScanRunDto,
+    AppSnapshotDto, RepairApprovalDto, RepairReviewDto, RepairTransactionDto, ReportPreviewDto,
+    ScanRunDto, TrustedKeyDto,
 };
 use crate::screens::{
     REPAIR_BACKEND_STATUS, SnapshotInput, build_snapshot, finding_to_detail, finding_to_list_item,
-    plan_to_review_dto, report_to_dto, scan_to_history_item,
+    plan_to_review_dto, report_to_dto, scan_to_history_item, transaction_to_dto,
 };
 use crate::state::{
     ApprovalGateResult, AsyncActionState, CancellationHandle, SafeUiError, evaluate_repair_approval,
 };
+use async_trait::async_trait;
+use ld_agent_client::{AgentClient, DbusAgentClient};
 use ld_collectors::{
     AudioCollector, Collector, CpuMemoryCollector, GpuCollector, NetworkCollector, OsCollector,
     ServicesCollector, StorageCollector,
@@ -17,19 +20,31 @@ use ld_collectors::{
 use ld_config::{AppConfig, MIN_AUDIT_RETENTION_DAYS};
 use ld_diagnostics::run_scan_cancellable;
 use ld_domain::{
-    DiagnosticCategory, ErrorCode, RepairPlan, ScanId, ScanRequest, ScanScope, UnixMillis,
+    AppError, DiagnosticCategory, ErrorCode, InitSystem, RepairPlan, RepairTransactionState,
+    ScanId, ScanRequest, ScanScope, UnixMillis,
 };
+use ld_operation_registry::{DirectHostExecutor, OperationRegistry};
 use ld_platform::{LinuxPlatformProvider, PlatformProvider, read_bounded_file};
+use ld_playbooks::{
+    BackupRequirement, Ed25519SignatureVerifier, PlatformTarget, Playbook, SignatureVerifier,
+    TrustStore, TrustedKey, canonical_playbook_payload,
+};
+use ld_repair::{NoopFaultInjector, RepairApprovalInput, RepairEngine, RepairOutcome, RiskPolicy};
 use ld_reporting::build_redacted_report;
 use ld_rules::yaml::YamlRule;
 use ld_rules::{DiagnosticRule, LowAvailableMemoryRule, UnsupportedDistributionRule};
 use ld_storage::{AppReadRepository, ScanRepository, SqliteStorage};
 use std::collections::HashMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_LIST_ITEMS: u32 = 50;
+const DEFERRED_PACKAGE_OPS: &[&str] = &[
+    "package.apt.refresh_metadata",
+    "package.dnf.refresh_metadata",
+];
 
 const CATALOG_RULES: &[(DiagnosticCategory, &str)] = &[
     (
@@ -67,13 +82,26 @@ const CATALOG_RULES: &[(DiagnosticCategory, &str)] = &[
 ];
 
 /// Unprivileged application service facade consumed by `apps/desktop`.
-#[derive(Debug)]
 pub struct AppService {
-    storage: SqliteStorage,
+    storage: Arc<SqliteStorage>,
     platform: LinuxPlatformProvider,
     root: PathBuf,
     architecture: String,
     default_config: AppConfig,
+    agent_client: Option<Arc<dyn AgentClient>>,
+}
+
+impl fmt::Debug for AppService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AppService")
+            .field("storage", &self.storage)
+            .field("platform", &self.platform)
+            .field("root", &self.root)
+            .field("architecture", &self.architecture)
+            .field("default_config", &self.default_config)
+            .field("has_custom_agent_client", &self.agent_client.is_some())
+            .finish()
+    }
 }
 
 /// Preset read-only scan scopes exposed cleanly to desktop shell launchers.
@@ -100,11 +128,12 @@ impl AppService {
         let arch = architecture.into();
         let platform = LinuxPlatformProvider::with_root(&root, &arch);
         Ok(Self {
-            storage,
+            storage: Arc::new(storage),
             platform,
             root,
             architecture: arch,
             default_config: AppConfig::default(),
+            agent_client: None,
         })
     }
 
@@ -130,12 +159,21 @@ impl AppService {
         let arch = architecture.into();
         let platform = LinuxPlatformProvider::with_root(&root, &arch);
         Ok(Self {
-            storage,
+            storage: Arc::new(storage),
             platform,
             root,
             architecture: arch,
             default_config: AppConfig::default(),
+            agent_client: None,
         })
+    }
+
+    /// Overrides the privileged agent client (used by integration tests).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_agent_client(mut self, client: Arc<dyn AgentClient>) -> Self {
+        self.agent_client = Some(client);
+        self
     }
 
     /// Runs a preset read-only scan profile without requiring callers to construct domain requests.
@@ -199,7 +237,7 @@ impl AppService {
             request,
             &collectors,
             &rules,
-            &self.storage,
+            self.storage.as_ref(),
             &platform_id,
             scan_cancel,
         )
@@ -467,6 +505,164 @@ impl AppService {
         }
     }
 
+    /// Validates an Ed25519-signed declarative playbook and executes it across the
+    /// unprivileged user-session vs privileged root-agent boundary.
+    ///
+    /// - Empty `trust_store_keys` and unsigned/invalid playbooks fail closed with
+    ///   `ErrorCode::PlaybookInvalid`.
+    /// - Deferred package operations (`package.{apt,dnf}.refresh_metadata`) fail honestly
+    ///   with `ErrorCode::CapabilityUnavailable`.
+    /// - `systemd.user_service.*` runs unprivileged in the caller's session without D-Bus.
+    /// - The 4 offline root operations lazily connect via `DbusAgentClient::connect_system()`.
+    pub async fn execute_playbook_repair(
+        &self,
+        playbook_yaml: &str,
+        trust_store_keys: &[TrustedKeyDto],
+        approval: RepairApprovalDto,
+    ) -> AsyncActionState<RepairTransactionDto> {
+        let now = now_unix_millis();
+        let (playbook, trust_store) =
+            match parse_and_verify_playbook(playbook_yaml, trust_store_keys, now) {
+                Ok(verified) => verified,
+                Err(error) => return AsyncActionState::Failure { error },
+            };
+
+        if let Err(error) = check_deferred_package_ops(&playbook) {
+            return AsyncActionState::Failure { error };
+        }
+
+        let agent = match self
+            .resolve_agent_client(playbook_needs_root_agent(&playbook))
+            .await
+        {
+            Ok(client) => client,
+            Err(error) => return AsyncActionState::Failure { error },
+        };
+
+        let platform = self.load_platform_target().await;
+        let registry = Arc::new(build_app_operation_registry());
+        let repository: Arc<dyn ld_storage::RepairRepository> = self.storage.clone();
+        let engine = RepairEngine::new_local_user_session(
+            registry,
+            repository,
+            agent,
+            Arc::new(Ed25519SignatureVerifier),
+            trust_store,
+            Arc::new(NoopFaultInjector),
+            RiskPolicy::default(),
+        );
+        let approval_input = RepairApprovalInput {
+            approved_step_ids: approval.approved_step_ids,
+            typed_confirmation: approval.typed_confirmation,
+            impact_disclosed: approval.impact_disclosed,
+            recovery_guidance: approval.recovery_guidance,
+            is_fix_all: approval.is_fix_all,
+            actor: approval.actor,
+        };
+
+        let outcome = match engine
+            .execute_playbook(&playbook, &platform, &approval_input, now)
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                return AsyncActionState::Failure {
+                    error: SafeUiError::from_app_error(err),
+                };
+            }
+        };
+
+        self.outcome_to_action_state(&outcome).await
+    }
+
+    async fn resolve_agent_client(
+        &self,
+        needs_root_agent: bool,
+    ) -> Result<Arc<dyn AgentClient>, SafeUiError> {
+        if !needs_root_agent {
+            return Ok(Arc::new(UnconnectedAgentClient));
+        }
+        if let Some(client) = &self.agent_client {
+            return Ok(Arc::clone(client));
+        }
+        let client = DbusAgentClient::connect_system()
+            .await
+            .map_err(SafeUiError::from_app_error)?;
+        Ok(Arc::new(client))
+    }
+
+    async fn load_platform_target(&self) -> PlatformTarget {
+        if let Ok(os) = self.platform.os_info().await {
+            PlatformTarget {
+                distro_id: os.id,
+                architecture: os.architecture,
+                init_system: os.init_system,
+                kernel_version: Some(os.kernel_release),
+            }
+        } else {
+            PlatformTarget {
+                distro_id: "unknown".to_owned(),
+                architecture: self.architecture.clone(),
+                init_system: InitSystem::Unknown,
+                kernel_version: None,
+            }
+        }
+    }
+
+    async fn outcome_to_action_state(
+        &self,
+        outcome: &RepairOutcome,
+    ) -> AsyncActionState<RepairTransactionDto> {
+        match outcome.state {
+            RepairTransactionState::Succeeded => {
+                let summaries = self
+                    .storage
+                    .list_repair_transaction_summaries(MAX_LIST_ITEMS)
+                    .await
+                    .unwrap_or_default();
+                if let Some(summary) = summaries.iter().find(|s| s.id == outcome.transaction_id) {
+                    AsyncActionState::Success {
+                        data: transaction_to_dto(summary),
+                    }
+                } else {
+                    AsyncActionState::Failure {
+                        error: SafeUiError::new(
+                            ErrorCode::InternalError,
+                            "Repair transaction completed but could not be reloaded from local storage.",
+                            false,
+                            Some("Refresh repair history and inspect audit logs."),
+                            outcome.transaction_id.to_string(),
+                        ),
+                    }
+                }
+            }
+            RepairTransactionState::Cancelled => AsyncActionState::Cancelled {
+                message: outcome.result_label.clone(),
+            },
+            _ => {
+                let code = outcome
+                    .failure_code
+                    .as_deref()
+                    .and_then(|label| {
+                        serde_json::from_value::<ErrorCode>(serde_json::Value::String(
+                            label.to_owned(),
+                        ))
+                        .ok()
+                    })
+                    .unwrap_or(ErrorCode::OperationFailed);
+                AsyncActionState::Failure {
+                    error: SafeUiError::new(
+                        code,
+                        outcome.result_label.clone(),
+                        false,
+                        outcome.recovery_guidance.as_deref(),
+                        outcome.transaction_id.to_string(),
+                    ),
+                }
+            }
+        }
+    }
+
     fn build_collectors(&self) -> Vec<Arc<dyn Collector>> {
         let max_bytes = ld_platform::DEFAULT_MAX_FILE_BYTES;
         vec![
@@ -595,4 +791,183 @@ fn now_unix_millis() -> UnixMillis {
         .and_then(|dur| i64::try_from(dur.as_millis()).ok())
         .unwrap_or(0);
     UnixMillis(millis)
+}
+
+fn parse_and_verify_playbook(
+    playbook_yaml: &str,
+    trust_store_keys: &[TrustedKeyDto],
+    now: UnixMillis,
+) -> Result<(Playbook, TrustStore), SafeUiError> {
+    if trust_store_keys.is_empty() {
+        return Err(SafeUiError::new(
+            ErrorCode::PlaybookInvalid,
+            "Trusted signing key store is empty; refusing playbook execution (fail-closed).",
+            false,
+            Some("Configure at least one valid Ed25519 trusted key before running a playbook."),
+            "ld-app-service",
+        ));
+    }
+
+    let playbook = Playbook::from_yaml(playbook_yaml).map_err(SafeUiError::from_app_error)?;
+    let signature = playbook.signature.as_ref().ok_or_else(|| {
+        SafeUiError::new(
+            ErrorCode::PlaybookInvalid,
+            "Playbook signature is missing; unsigned playbooks are rejected.",
+            false,
+            Some("Use a reviewed, Ed25519-signed playbook."),
+            "ld-app-service",
+        )
+    })?;
+
+    let trust_store = TrustStore::new(trust_store_keys.iter().map(|key| TrustedKey {
+        key_id: key.key_id.clone(),
+        algorithm: key.algorithm.clone(),
+        public_key_hex: key.public_key_hex.clone(),
+        revoked: key.revoked,
+        expires_at: key.expires_at,
+    }));
+    let payload = canonical_playbook_payload(&playbook).map_err(SafeUiError::from_app_error)?;
+    Ed25519SignatureVerifier
+        .verify_signature(&payload, signature, &trust_store, now)
+        .map_err(SafeUiError::from_app_error)?;
+
+    Ok((playbook, trust_store))
+}
+
+fn check_deferred_package_ops(playbook: &Playbook) -> Result<(), SafeUiError> {
+    for step in &playbook.operations {
+        let candidate_ids = [
+            Some(step.operation_id.as_str()),
+            step.verify.as_ref().map(|v| v.operation_id.as_str()),
+            step.rollback.as_ref().map(|r| r.operation_id.as_str()),
+        ];
+        for op_id in candidate_ids.into_iter().flatten() {
+            if DEFERRED_PACKAGE_OPS.contains(&op_id) {
+                return Err(SafeUiError::new(
+                    ErrorCode::CapabilityUnavailable,
+                    format!(
+                        "Operation '{op_id}' is deferred from the offline privileged root agent."
+                    ),
+                    false,
+                    Some("Package metadata refresh operations are not enabled in this build."),
+                    "ld-app-service",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn playbook_needs_root_agent(playbook: &Playbook) -> bool {
+    playbook.operations.iter().any(|step| {
+        if matches!(step.backup, BackupRequirement::Required { .. }) {
+            return true;
+        }
+        let is_user = |op_id: &str| op_id.starts_with("systemd.user_service.");
+        !is_user(&step.operation_id)
+            || step
+                .verify
+                .as_ref()
+                .is_some_and(|v| !is_user(&v.operation_id))
+            || step
+                .rollback
+                .as_ref()
+                .is_some_and(|r| !is_user(&r.operation_id))
+    })
+}
+
+fn build_app_operation_registry() -> OperationRegistry {
+    let executor = Arc::new(DirectHostExecutor);
+    let mut registry = OperationRegistry::with_user_session_operations(executor.clone());
+    let privileged = OperationRegistry::with_privileged_offline_operations(executor);
+    for id in privileged.ids() {
+        if let Ok(op) = privileged.get(id) {
+            let _ = registry.register(op);
+        }
+    }
+    registry
+}
+
+struct UnconnectedAgentClient;
+
+fn unconnected_agent_error() -> AppError {
+    AppError {
+        code: ErrorCode::AgentUnavailable,
+        message: "Privileged root agent is not connected for this user-session operation."
+            .to_owned(),
+        retryable: false,
+        user_action: None,
+        correlation_id: "ld-app-service".to_owned(),
+        details: None,
+    }
+}
+
+#[async_trait]
+impl AgentClient for UnconnectedAgentClient {
+    async fn get_agent_info(&self) -> Result<ld_agent_protocol::AgentInfoResponse, AppError> {
+        Err(unconnected_agent_error())
+    }
+
+    async fn get_system_snapshot(
+        &self,
+        _categories: Vec<String>,
+    ) -> Result<serde_json::Value, AppError> {
+        Err(unconnected_agent_error())
+    }
+
+    async fn check_operation(
+        &self,
+        _req: ld_agent_protocol::CheckOperationRequest,
+    ) -> Result<ld_agent_protocol::CheckOperationResponse, AppError> {
+        Err(unconnected_agent_error())
+    }
+
+    async fn authorize_plan(
+        &self,
+        _req: ld_agent_protocol::AuthorizePlanRequest,
+    ) -> Result<ld_agent_protocol::AuthorizePlanResponse, AppError> {
+        Err(unconnected_agent_error())
+    }
+
+    async fn execute_operation(
+        &self,
+        _req: ld_agent_protocol::ExecuteOperationRequest,
+    ) -> Result<ld_agent_protocol::ExecuteOperationResponse, AppError> {
+        Err(unconnected_agent_error())
+    }
+
+    async fn verify_operation(
+        &self,
+        _transaction_id: String,
+        _operation_id: String,
+        _arguments: serde_json::Value,
+    ) -> Result<bool, AppError> {
+        Err(unconnected_agent_error())
+    }
+
+    async fn rollback_operation(
+        &self,
+        _req: ld_agent_protocol::RollbackOperationRequest,
+    ) -> Result<(), AppError> {
+        Err(unconnected_agent_error())
+    }
+
+    async fn get_operation_status(
+        &self,
+        _transaction_id: String,
+    ) -> Result<serde_json::Value, AppError> {
+        Err(unconnected_agent_error())
+    }
+
+    async fn cancel_transaction(&self, _transaction_id: String) -> Result<bool, AppError> {
+        Err(unconnected_agent_error())
+    }
+
+    async fn get_audit_events(
+        &self,
+        _cursor: u64,
+        _limit: u32,
+    ) -> Result<ld_agent_protocol::AuditPage, AppError> {
+        Err(unconnected_agent_error())
+    }
 }

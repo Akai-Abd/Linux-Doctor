@@ -10,12 +10,17 @@ authors.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+ld-agent-client.workspace = true
+ld-agent-protocol.workspace = true
 ld-capabilities.workspace = true
 ld-collectors.workspace = true
 ld-config.workspace = true
 ld-diagnostics.workspace = true
 ld-domain.workspace = true
+ld-operation-registry.workspace = true
 ld-platform.workspace = true
+ld-playbooks.workspace = true
+ld-repair.workspace = true
 ld-reporting.workspace = true
 ld-rules.workspace = true
 ld-storage.workspace = true
@@ -25,6 +30,12 @@ tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
+ed25519-dalek.workspace = true
+ld-agent-client.workspace = true
+ld-agent-protocol.workspace = true
+ld-playbooks.workspace = true
+serde_yaml_ng.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [[test]]

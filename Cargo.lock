@@ -352,7 +352,9 @@ dependencies = [
  "async-trait",
  "ld-agent-client",
  "ld-agent-protocol",
+ "ld-backup",
  "ld-domain",
+ "ld-operation-registry",
  "libc",
  "serde",
  "serde_json",
@@ -389,17 +391,24 @@ name = "ld-app-service"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "ed25519-dalek",
+ "ld-agent-client",
+ "ld-agent-protocol",
  "ld-capabilities",
  "ld-collectors",
  "ld-config",
  "ld-diagnostics",
  "ld-domain",
+ "ld-operation-registry",
  "ld-platform",
+ "ld-playbooks",
+ "ld-repair",
  "ld-reporting",
  "ld-rules",
  "ld-storage",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "tokio",
  "uuid",
 ]
@@ -694,6 +703,8 @@ name = "privileged-agent"
 version = "0.1.0"
 dependencies = [
  "ld-agent",
+ "ld-backup",
+ "ld-operation-registry",
  "tokio",
  "zbus",
 ]

@@ -2,20 +2,38 @@
 //!
 //! Runs against `ld-app-service` only (verifying the strict `TDD §6.4` facade boundary).
 
+use async_trait::async_trait;
+use ed25519_dalek::{Signer, SigningKey};
+use ld_agent_client::AgentClient;
+use ld_agent_protocol::{
+    AgentInfoResponse, AuditPage, AuthorizePlanRequest, AuthorizePlanResponse,
+    CheckOperationRequest, CheckOperationResponse, ExecuteOperationRequest,
+    ExecuteOperationResponse, RollbackOperationRequest,
+};
 use ld_app_service::{
     AppService, ApprovalGateResult, AsyncActionState, CancellationHandle, MetricDisplay,
-    ProgressState, SamplingMode, ScreenId, evaluate_repair_approval,
-    is_running_as_root_from_status, repair_outcome_label, required_confirmation_phrase,
-    result_status_label, risk_display, severity_display, transaction_outcome_label,
+    ProgressState, RepairApprovalDto, SamplingMode, ScreenId, TrustedKeyDto,
+    evaluate_repair_approval, is_running_as_root_from_status, repair_outcome_label,
+    required_confirmation_phrase, result_status_label, risk_display, severity_display,
+    transaction_outcome_label,
 };
 use ld_domain::{
-    DiagnosticCategory, ErrorCode, FindingId, RepairPlan, RepairPlanId, RepairRisk, RepairStepId,
-    RepairStepPreview, RepairStepResult, RepairStepState, RepairTransaction, RepairTransactionId,
-    RepairTransactionState, ResultStatus, ScanRequest, ScanScope, Severity, UnixMillis,
+    AppError, DiagnosticCategory, ErrorCode, FindingId, InitSystem, RepairPlan, RepairPlanId,
+    RepairRisk, RepairStepId, RepairStepPreview, RepairStepResult, RepairStepState,
+    RepairTransaction, RepairTransactionId, RepairTransactionState, ResultStatus, ReviewStatus,
+    ScanRequest, ScanScope, Severity, UnixMillis,
 };
+use ld_playbooks::{
+    BackupRequirement, Playbook, PlaybookPlatforms, PlaybookSignature, PlaybookStep,
+    canonical_playbook_payload,
+};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -749,4 +767,522 @@ fn has_top_level_content_item(frame_block: &str) -> bool {
         }
     }
     found_content_item
+}
+
+fn lower_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn test_ed25519_keypair(seed_byte: u8) -> (SigningKey, TrustedKeyDto) {
+    let signing_key = SigningKey::from_bytes(&[seed_byte; 32]);
+    let verifying_key = signing_key.verifying_key();
+    let dto = TrustedKeyDto {
+        key_id: format!("test-ed25519-{seed_byte}"),
+        algorithm: "ed25519".to_owned(),
+        public_key_hex: lower_hex(verifying_key.as_bytes()),
+        revoked: false,
+        expires_at: UnixMillis(4_102_444_800_000), // 2100-01-01T00:00:00Z
+    };
+    (signing_key, dto)
+}
+
+fn ubuntu_fixture(label: &str) -> FixtureRoot {
+    let root = FixtureRoot::new(label);
+    root.write(
+        "etc/os-release",
+        "ID=ubuntu\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n",
+    );
+    root.write("proc/sys/kernel/osrelease", "6.8.0-generic\n");
+    root.write("run/systemd/system/.keep", "");
+    root
+}
+
+fn build_signed_playbook_yaml(
+    id: &str,
+    risk: RepairRisk,
+    steps: Vec<PlaybookStep>,
+    signing_key: &SigningKey,
+    key_id: &str,
+) -> String {
+    let mut pb = Playbook {
+        id: id.to_owned(),
+        version: "1.0.0".to_owned(),
+        title: format!("Test playbook {id}"),
+        description: "Integration test playbook for ld-app-service.".to_owned(),
+        platforms: PlaybookPlatforms {
+            distro_ids: vec!["ubuntu".to_owned()],
+            architectures: vec!["x86_64".to_owned()],
+            init_systems: vec![InitSystem::Systemd],
+            min_kernel: None,
+            max_kernel: None,
+        },
+        risk,
+        requires_reboot: false,
+        review_status: ReviewStatus::Verified,
+        deprecation: None,
+        evidence_requirements: Vec::new(),
+        operations: steps,
+        signature: None,
+    };
+    let payload = canonical_playbook_payload(&pb).expect("canonical payload");
+    let sig = signing_key.sign(&payload);
+    pb.signature = Some(PlaybookSignature {
+        key_id: key_id.to_owned(),
+        algorithm: "ed25519".to_owned(),
+        signature_hex: lower_hex(&sig.to_bytes()),
+        signed_at: UnixMillis(1_760_000_000_000),
+    });
+    serde_yaml_ng::to_string(&pb).expect("serialize playbook yaml")
+}
+
+#[derive(Default)]
+struct FakeAgentClient {
+    calls: Mutex<Vec<String>>,
+    last_authorized_ops: Mutex<Vec<String>>,
+    verify_result: bool,
+}
+
+impl FakeAgentClient {
+    fn new(verify_result: bool) -> Self {
+        Self {
+            calls: Mutex::new(Vec::new()),
+            last_authorized_ops: Mutex::new(Vec::new()),
+            verify_result,
+        }
+    }
+
+    fn recorded_calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn authorized_ops(&self) -> Vec<String> {
+        self.last_authorized_ops.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl AgentClient for FakeAgentClient {
+    async fn get_agent_info(&self) -> Result<AgentInfoResponse, AppError> {
+        self.calls.lock().unwrap().push("get_agent_info".to_owned());
+        Ok(AgentInfoResponse {
+            protocol_version: 1,
+            agent_version: "0.1.0-fake".to_owned(),
+            capabilities: vec![
+                "file.backup_config".to_owned(),
+                "file.restore_config_backup".to_owned(),
+                "systemd.system_service.restart".to_owned(),
+                "network.dns.flush_cache".to_owned(),
+            ],
+        })
+    }
+
+    async fn get_system_snapshot(&self, _categories: Vec<String>) -> Result<Value, AppError> {
+        Ok(json!({}))
+    }
+
+    async fn check_operation(
+        &self,
+        req: CheckOperationRequest,
+    ) -> Result<CheckOperationResponse, AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("check:{}", req.operation_id));
+        Ok(CheckOperationResponse {
+            allowed: true,
+            risk: RepairRisk::Low,
+            reasons: Vec::new(),
+            requires_backup: false,
+        })
+    }
+
+    async fn authorize_plan(
+        &self,
+        req: AuthorizePlanRequest,
+    ) -> Result<AuthorizePlanResponse, AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("authorize:{}", req.operation_ids.join(",")));
+        *self.last_authorized_ops.lock().unwrap() = req.operation_ids;
+        Ok(AuthorizePlanResponse {
+            authorization_token: "fake-ephemeral-token-do-not-persist".to_owned(),
+            expires_at_ms: 4_102_444_800_000,
+        })
+    }
+
+    async fn execute_operation(
+        &self,
+        req: ExecuteOperationRequest,
+    ) -> Result<ExecuteOperationResponse, AppError> {
+        assert_eq!(
+            req.authorization_token,
+            "fake-ephemeral-token-do-not-persist"
+        );
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("execute:{}", req.operation_id));
+        let rollback_handle = if req.operation_id == "file.backup_config" {
+            Some(json!({
+                "backup_id": "11111111-1111-4111-8111-111111111111",
+                "checksum_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "size_bytes": 128u64,
+            }))
+        } else {
+            Some(json!({
+                "service_name": "systemd-resolved",
+                "previous_state": "active",
+            }))
+        };
+        Ok(ExecuteOperationResponse {
+            summary: format!("Executed {}", req.operation_id),
+            changed_resources: vec![req.operation_id],
+            rollback_handle,
+        })
+    }
+
+    async fn verify_operation(
+        &self,
+        _transaction_id: String,
+        operation_id: String,
+        _arguments: Value,
+    ) -> Result<bool, AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("verify:{operation_id}"));
+        Ok(self.verify_result)
+    }
+
+    async fn rollback_operation(&self, req: RollbackOperationRequest) -> Result<(), AppError> {
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("rollback:{}", req.operation_id));
+        Ok(())
+    }
+
+    async fn get_operation_status(&self, _transaction_id: String) -> Result<Value, AppError> {
+        Ok(json!({}))
+    }
+
+    async fn cancel_transaction(&self, _transaction_id: String) -> Result<bool, AppError> {
+        Ok(false)
+    }
+
+    async fn get_audit_events(&self, _cursor: u64, _limit: u32) -> Result<AuditPage, AppError> {
+        Ok(AuditPage {
+            items: Vec::new(),
+            next_cursor: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn execute_playbook_repair_rejects_unsigned_and_empty_trust_store_fail_closed() {
+    let root = ubuntu_fixture("unsigned");
+    let fake_agent = Arc::new(FakeAgentClient::new(true));
+    let service = AppService::open_in_memory(root.0.clone(), "x86_64")
+        .unwrap()
+        .with_agent_client(fake_agent.clone());
+
+    let (signing_key, trusted_key) = test_ed25519_keypair(7);
+    let unsigned_pb = Playbook {
+        id: "net.flush_dns_unsigned".to_owned(),
+        version: "1.0.0".to_owned(),
+        title: "Unsigned flush DNS".to_owned(),
+        description: "Must be rejected.".to_owned(),
+        platforms: PlaybookPlatforms {
+            distro_ids: vec!["ubuntu".to_owned()],
+            architectures: vec!["x86_64".to_owned()],
+            init_systems: vec![InitSystem::Systemd],
+            min_kernel: None,
+            max_kernel: None,
+        },
+        risk: RepairRisk::Low,
+        requires_reboot: false,
+        review_status: ReviewStatus::Verified,
+        deprecation: None,
+        evidence_requirements: Vec::new(),
+        operations: vec![PlaybookStep {
+            id: "flush".to_owned(),
+            operation_id: "network.dns.flush_cache".to_owned(),
+            arguments: json!({ "backend_id": "systemd-resolved" }),
+            timeout_seconds: 15,
+            preconditions: Vec::new(),
+            backup: BackupRequirement::None,
+            verify: None,
+            rollback: None,
+        }],
+        signature: None,
+    };
+    let unsigned_yaml = serde_yaml_ng::to_string(&unsigned_pb).unwrap();
+    let approval = RepairApprovalDto {
+        approved_step_ids: vec!["flush".to_owned()],
+        typed_confirmation: None,
+        impact_disclosed: true,
+        recovery_guidance: None,
+        is_fix_all: false,
+        actor: "test-user".to_owned(),
+    };
+
+    // Unsigned playbook with non-empty trust store -> PlaybookInvalid
+    match service
+        .execute_playbook_repair(
+            &unsigned_yaml,
+            std::slice::from_ref(&trusted_key),
+            approval.clone(),
+        )
+        .await
+    {
+        AsyncActionState::Failure { error } => assert_eq!(error.code, ErrorCode::PlaybookInvalid),
+        other => panic!("expected PlaybookInvalid for unsigned playbook, got {other:?}"),
+    }
+
+    // Signed playbook with EMPTY trust store -> PlaybookInvalid (fail-closed)
+    let signed_yaml = build_signed_playbook_yaml(
+        "net.flush_dns_signed",
+        RepairRisk::Low,
+        unsigned_pb.operations,
+        &signing_key,
+        &trusted_key.key_id,
+    );
+    match service
+        .execute_playbook_repair(&signed_yaml, &[], approval)
+        .await
+    {
+        AsyncActionState::Failure { error } => assert_eq!(error.code, ErrorCode::PlaybookInvalid),
+        other => panic!("expected PlaybookInvalid for empty trust store, got {other:?}"),
+    }
+
+    assert!(fake_agent.recorded_calls().is_empty());
+}
+
+#[tokio::test]
+async fn execute_playbook_repair_returns_capability_unavailable_for_deferred_package_ops() {
+    let root = ubuntu_fixture("deferred-pkg");
+    let fake_agent = Arc::new(FakeAgentClient::new(true));
+    let service = AppService::open_in_memory(root.0.clone(), "x86_64")
+        .unwrap()
+        .with_agent_client(fake_agent.clone());
+    let (signing_key, trusted_key) = test_ed25519_keypair(9);
+
+    for (id, op_id) in [
+        ("pkg.apt_refresh", "package.apt.refresh_metadata"),
+        ("pkg.dnf_refresh", "package.dnf.refresh_metadata"),
+    ] {
+        let yaml = build_signed_playbook_yaml(
+            id,
+            RepairRisk::Low,
+            vec![PlaybookStep {
+                id: "refresh".to_owned(),
+                operation_id: op_id.to_owned(),
+                arguments: json!({}),
+                timeout_seconds: 60,
+                preconditions: Vec::new(),
+                backup: BackupRequirement::None,
+                verify: None,
+                rollback: None,
+            }],
+            &signing_key,
+            &trusted_key.key_id,
+        );
+        let approval = RepairApprovalDto {
+            approved_step_ids: vec!["refresh".to_owned()],
+            typed_confirmation: None,
+            impact_disclosed: true,
+            recovery_guidance: None,
+            is_fix_all: false,
+            actor: "test-user".to_owned(),
+        };
+        match service
+            .execute_playbook_repair(&yaml, std::slice::from_ref(&trusted_key), approval)
+            .await
+        {
+            AsyncActionState::Failure { error } => {
+                assert_eq!(error.code, ErrorCode::CapabilityUnavailable);
+                assert!(error.message.contains("deferred") || error.message.contains("offline"));
+            }
+            other => {
+                panic!("expected CapabilityUnavailable for deferred op {op_id}, got {other:?}")
+            }
+        }
+    }
+
+    assert!(fake_agent.recorded_calls().is_empty());
+}
+
+#[tokio::test]
+async fn execute_playbook_repair_succeeds_end_to_end_with_ed25519_playbook_and_fake_agent() {
+    let root = ubuntu_fixture("e2e-ed25519");
+    let fake_agent = Arc::new(FakeAgentClient::new(true));
+    let service = AppService::open_in_memory(root.0.clone(), "x86_64")
+        .unwrap()
+        .with_agent_client(fake_agent.clone());
+    let (signing_key, trusted_key) = test_ed25519_keypair(42);
+
+    let yaml = build_signed_playbook_yaml(
+        "network.restart_resolved_with_backup",
+        RepairRisk::Low,
+        vec![PlaybookStep {
+            id: "restart_resolved".to_owned(),
+            operation_id: "systemd.system_service.restart".to_owned(),
+            arguments: json!({ "service_name": "systemd-resolved" }),
+            timeout_seconds: 30,
+            preconditions: Vec::new(),
+            backup: BackupRequirement::Required {
+                config_id: "resolved_conf".to_owned(),
+            },
+            verify: None,
+            rollback: None,
+        }],
+        &signing_key,
+        &trusted_key.key_id,
+    );
+    let approval = RepairApprovalDto {
+        approved_step_ids: vec!["restart_resolved".to_owned()],
+        typed_confirmation: None,
+        impact_disclosed: true,
+        recovery_guidance: None,
+        is_fix_all: false,
+        actor: "test-user".to_owned(),
+    };
+
+    let tx_dto = match service
+        .execute_playbook_repair(&yaml, &[trusted_key], approval)
+        .await
+    {
+        AsyncActionState::Success { data } => data,
+        other => panic!("expected end-to-end repair success, got {other:?}"),
+    };
+
+    assert_eq!(tx_dto.state, RepairTransactionState::Succeeded);
+    assert_eq!(tx_dto.outcome_label, "Repaired and verified");
+    assert_eq!(tx_dto.playbook_id, "network.restart_resolved_with_backup");
+    assert_eq!(tx_dto.steps.len(), 1);
+    assert_eq!(
+        tx_dto.steps[0].operation_id,
+        "systemd.system_service.restart"
+    );
+    assert_eq!(tx_dto.steps[0].verification_passed, Some(true));
+
+    let calls = fake_agent.recorded_calls();
+    assert!(calls.iter().any(|c| c.starts_with("authorize:")));
+    let auth_idx = calls.iter().position(|c| c.starts_with("authorize:")).unwrap();
+    let backup_idx = calls
+        .iter()
+        .position(|c| c == "execute:file.backup_config")
+        .unwrap();
+    let exec_idx = calls
+        .iter()
+        .position(|c| c == "execute:systemd.system_service.restart")
+        .unwrap();
+    let verify_idx = calls
+        .iter()
+        .position(|c| c == "verify:systemd.system_service.restart")
+        .unwrap();
+    assert!(auth_idx < backup_idx && backup_idx < exec_idx && exec_idx < verify_idx);
+    assert_eq!(
+        fake_agent.authorized_ops(),
+        vec![
+            "file.backup_config".to_owned(),
+            "systemd.system_service.restart".to_owned(),
+        ]
+    );
+
+    let snapshot = service.load_snapshot().await.unwrap();
+    assert_eq!(snapshot.repair_history.transactions.len(), 1);
+    assert_eq!(
+        snapshot.repair_history.transactions[0].outcome_label,
+        "Repaired and verified"
+    );
+}
+
+#[tokio::test]
+async fn offline_read_only_startup_succeeds_without_system_dbus_or_agent() {
+    let root = ubuntu_fixture("offline-startup");
+    root.write(
+        "proc/cpuinfo",
+        "processor\t: 0\nmodel name\t: Offline CPU\n",
+    );
+    root.write(
+        "proc/meminfo",
+        "MemTotal:       4000000 kB\nMemAvailable:   2000000 kB\n",
+    );
+
+    let service = AppService::open_in_memory(root.0.clone(), "x86_64").unwrap();
+    let snapshot = service.load_snapshot().await.unwrap();
+    assert!(snapshot.overview.system_name.contains("Ubuntu"));
+
+    let req = ScanRequest {
+        profile_id: None,
+        scope: ScanScope {
+            categories: vec![DiagnosticCategory::System, DiagnosticCategory::CpuMemory],
+            device_ids: Vec::new(),
+        },
+        requested_collectors: Vec::new(),
+        timeout_ms: 5_000,
+        include_sensitive_local_evidence: false,
+    };
+    match service.run_readonly_scan(&req, None).await {
+        AsyncActionState::Success { data } => assert!(!data.running_as_root),
+        other => panic!("expected offline read-only scan success, got {other:?}"),
+    }
+}
+
+#[test]
+fn public_api_does_not_leak_backend_crate_types() {
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let forbidden = [
+        "ld_storage",
+        "rusqlite",
+        "ld_agent_protocol",
+        "zbus",
+        "ld_agent::",
+        "ld_operation_registry",
+    ];
+    for file in ["lib.rs", "dto.rs", "state.rs", "labels.rs"] {
+        let content: String = fs::read_to_string(src_dir.join(file))
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for token in forbidden {
+            assert!(
+                !content.contains(token),
+                "public module {file} must not reference backend crate token '{token}'"
+            );
+        }
+    }
+    let service_src = fs::read_to_string(src_dir.join("service.rs")).unwrap();
+    let pub_lines: Vec<&str> = service_src
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            trimmed.starts_with("pub fn ")
+                || trimmed.starts_with("pub async fn ")
+                || trimmed.starts_with("pub struct ")
+                || trimmed.starts_with("pub enum ")
+        })
+        .collect();
+    assert!(!pub_lines.is_empty());
+    for line in pub_lines {
+        for token in forbidden {
+            assert!(
+                !line.contains(token),
+                "public item in service.rs leaks backend crate token '{token}': {line}"
+            );
+        }
+    }
+    let lib_src = fs::read_to_string(src_dir.join("lib.rs")).unwrap();
+    assert!(!lib_src.contains("ld_agent_client"));
+    assert!(!lib_src.contains("ld_playbooks"));
+    assert!(!lib_src.contains("ld_repair"));
 }
