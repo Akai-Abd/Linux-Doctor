@@ -1357,6 +1357,9 @@ fn phase_2_ubuntu_fixture(label: &str) -> FixtureRoot {
         "var/lib/dpkg/status",
         "Package: bash\nStatus: install ok installed\nVersion: 5.2.21-2ubuntu4\n\n",
     );
+    // Present an allowlisted probe binary under the fixture root so ServicesCollector
+    // actually calls ProbeRunner, making the NoopProbeRunner assertion falsifiable.
+    root.write("usr/bin/systemctl", "");
     root
 }
 
@@ -1400,6 +1403,10 @@ fn assert_phase_2_evidence(evidence_json: &[Value]) {
             json!("skipped_offline_default"),
         ),
         // Fixture roots must use NoopProbeRunner and never execute host binaries.
+        (
+            "probe.services.failed_units.reason",
+            json!("Probe execution is disabled for fixture roots."),
+        ),
         ("service.failed_units_status", json!("tool_missing")),
         ("memory.physical_ram_health_proven", json!(false)),
         ("audio.audible_output_verified", json!(false)),
