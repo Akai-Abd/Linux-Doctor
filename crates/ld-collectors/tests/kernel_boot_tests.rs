@@ -1333,3 +1333,166 @@ async fn dkms_resolves_and_prefers_usr_sbin_dkms() {
     assert_eq!(captured_both.len(), 1);
     assert_eq!(captured_both[0].program, "/usr/sbin/dkms");
 }
+
+fn non_zero_probe(exit_code: i32, stdout: &str, stderr: &str, truncated: bool) -> ProbeOutput {
+    ProbeOutput {
+        status: ProbeStatus::NonZeroExit,
+        exit_code: Some(exit_code),
+        stdout: stdout.to_owned(),
+        stderr: stderr.to_owned(),
+        truncated,
+        duration_ms: 5,
+        tool_version: None,
+        reason: Some(format!("exited with status {exit_code}")),
+    }
+}
+
+#[tokio::test]
+async fn bootctl_permission_denied_exit_reports_systemd_boot_without_efibootmgr_overwrite() {
+    let root = TempRoot::new("bootctl-perm-denied");
+    root.mkdir("sys/firmware/efi");
+    root.write("usr/bin/bootctl", "");
+    root.write("usr/bin/efibootmgr", "");
+    let (runner, requests) = MockProbeRunner::new(vec![
+        (
+            "/usr/bin/bootctl",
+            vec!["status", "--no-pager"],
+            non_zero_probe(
+                1,
+                "Current Boot Loader:\n      Product: systemd-boot 255.4-1ubuntu8.19\n",
+                "Failed to read \"/boot/efi/EFI/systemd\": Permission denied\n\
+                 Failed to open '/boot/efi//loader/loader.conf': Permission denied\n",
+                false,
+            ),
+        ),
+        (
+            "/usr/bin/bootctl",
+            vec!["list", "--no-pager"],
+            non_zero_probe(
+                1,
+                "",
+                "Failed to open '/boot/efi//loader/loader.conf': Permission denied\n",
+                false,
+            ),
+        ),
+        (
+            "/usr/bin/efibootmgr",
+            vec!["-v"],
+            ok_probe("BootCurrent: 0001\nBootOrder: 0001\nBoot0001* Linux Boot Manager\n"),
+        ),
+    ]);
+
+    let records = KernelBootCollector::with_probe_runner(&root.0, 256 * 1024, Arc::new(runner))
+        .collect(&scan_request(), &collector_context())
+        .await
+        .expect("collection must succeed");
+
+    let kind_ev = find_evidence(&records, "boot.bootloader.kind").unwrap();
+    assert_eq!(kind_ev.value, json!("systemd-boot"));
+    assert_eq!(kind_ev.source, EvidenceSource::Command);
+
+    let status_ev = find_evidence(&records, "boot.bootloader.status").unwrap();
+    assert_eq!(status_ev.value, json!("permission_denied"));
+    assert_eq!(status_ev.source, EvidenceSource::Command);
+
+    assert!(find_evidence(&records, "boot.bootloader.entry_count").is_none());
+    assert_eq!(
+        find_evidence(&records, "probe.efibootmgr.status")
+            .unwrap()
+            .value,
+        json!("ok")
+    );
+    assert_eq!(
+        find_evidence(&records, "boot.bootloader_write_performed")
+            .unwrap()
+            .value,
+        json!(false)
+    );
+    assert_eq!(requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn bootctl_nonzero_non_permission_error_does_not_classify_systemd_boot() {
+    let root = TempRoot::new("bootctl-nonzero-other");
+    root.mkdir("sys/firmware/efi");
+    root.write("usr/bin/bootctl", "");
+    let (runner, _) = MockProbeRunner::new(vec![
+        (
+            "/usr/bin/bootctl",
+            vec!["status", "--no-pager"],
+            non_zero_probe(
+                1,
+                "Current Boot Loader:\n      Product: systemd-boot 255\n",
+                "Failed to query boot loader\n",
+                false,
+            ),
+        ),
+        (
+            "/usr/bin/bootctl",
+            vec!["list", "--no-pager"],
+            non_zero_probe(1, "", "Failed to query boot loader\n", false),
+        ),
+    ]);
+
+    let records = KernelBootCollector::with_probe_runner(&root.0, 256 * 1024, Arc::new(runner))
+        .collect(&scan_request(), &collector_context())
+        .await
+        .expect("collection must succeed");
+
+    assert_eq!(
+        find_evidence(&records, "boot.bootloader.kind")
+            .unwrap()
+            .value,
+        json!("unknown")
+    );
+    assert_eq!(
+        find_evidence(&records, "boot.bootloader.status")
+            .unwrap()
+            .value,
+        json!("unavailable")
+    );
+    assert!(find_evidence(&records, "boot.bootloader.entry_count").is_none());
+}
+
+#[tokio::test]
+async fn bootctl_truncated_permission_denied_exit_does_not_classify_systemd_boot() {
+    let root = TempRoot::new("bootctl-perm-denied-truncated");
+    root.mkdir("sys/firmware/efi");
+    root.write("usr/bin/bootctl", "");
+    let (runner, _) = MockProbeRunner::new(vec![
+        (
+            "/usr/bin/bootctl",
+            vec!["status", "--no-pager"],
+            non_zero_probe(
+                1,
+                "Current Boot Loader:\n      Product: systemd-boot 255\n",
+                "Failed to open '/boot/efi//loader/loader.conf': Permission denied\n",
+                true,
+            ),
+        ),
+        (
+            "/usr/bin/bootctl",
+            vec!["list", "--no-pager"],
+            non_zero_probe(1, "", "Failed to query boot loader\n", false),
+        ),
+    ]);
+
+    let records = KernelBootCollector::with_probe_runner(&root.0, 256 * 1024, Arc::new(runner))
+        .collect(&scan_request(), &collector_context())
+        .await
+        .expect("collection must succeed");
+
+    assert_eq!(
+        find_evidence(&records, "boot.bootloader.kind")
+            .unwrap()
+            .value,
+        json!("unknown")
+    );
+    assert_eq!(
+        find_evidence(&records, "boot.bootloader.status")
+            .unwrap()
+            .value,
+        json!("permission_denied")
+    );
+    assert!(find_evidence(&records, "boot.bootloader.entry_count").is_none());
+}
