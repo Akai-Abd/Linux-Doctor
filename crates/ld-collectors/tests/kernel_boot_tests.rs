@@ -1240,3 +1240,96 @@ async fn boot_kernels_status_reflects_boot_dir_readability() {
         );
     }
 }
+
+#[tokio::test]
+async fn dkms_resolves_and_prefers_usr_sbin_dkms() {
+    let root_only_sbin = TempRoot::new("dkms-sbin-only");
+    root_only_sbin.write("proc/sys/kernel/osrelease", "6.8.0-45-generic\n");
+    root_only_sbin.write("usr/sbin/dkms", "");
+    let (runner_sbin, requests_sbin) = MockProbeRunner::new(vec![(
+        "/usr/sbin/dkms",
+        vec!["status"],
+        ok_probe("nvidia/550.100, 6.8.0-45-generic, x86_64: installed\n"),
+    )]);
+
+    let records_sbin = KernelBootCollector::with_probe_runner(
+        &root_only_sbin.0,
+        256 * 1024,
+        Arc::new(runner_sbin),
+    )
+    .collect(&scan_request(), &collector_context())
+    .await
+    .expect("collection with /usr/sbin/dkms must succeed");
+
+    assert_eq!(
+        find_evidence(&records_sbin, "probe.dkms.status")
+            .unwrap()
+            .value,
+        json!("ok")
+    );
+    assert_eq!(
+        find_evidence(&records_sbin, "boot.dkms.status")
+            .unwrap()
+            .value,
+        json!("available")
+    );
+    assert_eq!(
+        find_evidence(&records_sbin, "boot.driver_mismatch_count")
+            .unwrap()
+            .value,
+        json!(0)
+    );
+    let entries: Vec<DkmsEntry> = serde_json::from_value(
+        find_evidence(&records_sbin, "boot.dkms.entries")
+            .unwrap()
+            .value
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        entries,
+        vec![DkmsEntry {
+            module: "nvidia".to_owned(),
+            version: "550.100".to_owned(),
+            kernel: "6.8.0-45-generic".to_owned(),
+            arch: "x86_64".to_owned(),
+            status: "installed".to_owned(),
+        }]
+    );
+    {
+        let captured_sbin = requests_sbin.lock().unwrap();
+        assert_eq!(captured_sbin.len(), 1);
+        assert_eq!(captured_sbin[0].program, "/usr/sbin/dkms");
+        assert_eq!(captured_sbin[0].args, vec!["status"]);
+        assert_eq!(
+            captured_sbin[0].capture_version_args,
+            Some(&["--version"][..])
+        );
+    }
+
+    let root_both = TempRoot::new("dkms-both");
+    root_both.write("proc/sys/kernel/osrelease", "6.8.0-45-generic\n");
+    root_both.write("usr/sbin/dkms", "");
+    root_both.write("usr/bin/dkms", "");
+    let (runner_both, requests_both) = MockProbeRunner::new(vec![(
+        "/usr/sbin/dkms",
+        vec!["status"],
+        ok_probe("nvidia/550.100, 6.8.0-45-generic, x86_64: installed\n"),
+    )]);
+
+    let records_both =
+        KernelBootCollector::with_probe_runner(&root_both.0, 256 * 1024, Arc::new(runner_both))
+            .collect(&scan_request(), &collector_context())
+            .await
+            .expect("collection with both dkms paths must succeed");
+
+    assert_eq!(
+        find_evidence(&records_both, "probe.dkms.status")
+            .unwrap()
+            .value,
+        json!("ok")
+    );
+    let captured_both = requests_both.lock().unwrap();
+    assert_eq!(captured_both.len(), 1);
+    assert_eq!(captured_both[0].program, "/usr/sbin/dkms");
+}

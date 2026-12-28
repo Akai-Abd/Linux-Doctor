@@ -549,7 +549,9 @@ impl KernelBootCollector {
         records: &mut Vec<Evidence>,
     ) {
         let (status, entries, source, allow_unverified_fallback) =
-            if let Some(dkms_bin) = resolve_allowlisted_binary(&self.root, &["/usr/bin/dkms"]) {
+            if let Some(dkms_bin) =
+                resolve_allowlisted_binary(&self.root, &["/usr/sbin/dkms", "/usr/bin/dkms"])
+            {
                 let out = run_probe_bounded(
                     self.runner.as_ref(),
                     ProbeRequest {

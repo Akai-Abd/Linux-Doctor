@@ -45,6 +45,7 @@ pub const READ_ONLY_ALLOWED_BINARIES: &[&str] = &[
     "/usr/bin/apt-cache",
     "/usr/bin/apt-config",
     "/usr/bin/apt-get",
+    "/usr/sbin/dkms",
     "/usr/bin/dkms",
     "/usr/bin/bootctl",
     "/usr/bin/efibootmgr",
@@ -224,6 +225,7 @@ pub fn validate_probe_request(request: &ProbeRequest) -> Result<(), String> {
             request.program,
             "/usr/bin/apt-get"
                 | "/usr/bin/dpkg"
+                | "/usr/sbin/dkms"
                 | "/usr/bin/dkms"
                 | "/usr/bin/bootctl"
                 | "/usr/bin/efibootmgr"
@@ -241,7 +243,7 @@ pub fn validate_probe_request(request: &ProbeRequest) -> Result<(), String> {
     match request.program {
         "/usr/bin/apt-get" => validate_apt_get_args(&request.args)?,
         "/usr/bin/dpkg" => validate_dpkg_args(&request.args)?,
-        "/usr/bin/dkms" => validate_dkms_args(&request.args)?,
+        "/usr/sbin/dkms" | "/usr/bin/dkms" => validate_dkms_args(&request.args)?,
         "/usr/bin/bootctl" => validate_bootctl_args(&request.args)?,
         "/usr/bin/efibootmgr" => validate_efibootmgr_args(&request.args)?,
         "/usr/bin/mokutil" => validate_mokutil_args(&request.args)?,
