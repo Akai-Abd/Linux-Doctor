@@ -1,5 +1,6 @@
 //! Declarative YAML playbook schema, trust store, signature gate, and plan digest (ADR-007).
 
+use ed25519_dalek::{Signature, VerifyingKey};
 use ld_agent_protocol::is_valid_operation_id;
 use ld_domain::{AppError, ErrorCode, InitSystem, RepairRisk, ReviewStatus, UnixMillis};
 use serde::{Deserialize, Serialize};
@@ -320,6 +321,81 @@ impl SignatureVerifier for DenyAllSignatureVerifier {
             "No cryptographic playbook signature verifier is configured; refusing execution (fail-closed).",
         ))
     }
+}
+
+/// Pure-Rust strict Ed25519 signature verifier (`ADR-007`).
+///
+/// Requires `algorithm == "ed25519"`, a lowercase 64-character hex public key (32 bytes),
+/// a lowercase 128-character hex signature (64 bytes), and verifies with
+/// [`VerifyingKey::verify_strict`] to reject malleable signatures and small-order keys.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Ed25519SignatureVerifier;
+
+impl SignatureVerifier for Ed25519SignatureVerifier {
+    fn verify_signature(
+        &self,
+        canonical_payload: &[u8],
+        signature: &PlaybookSignature,
+        trust_store: &TrustStore,
+        now: UnixMillis,
+    ) -> Result<(), AppError> {
+        let key = trust_store.validate_key_for_signature(signature, now)?;
+        if key.algorithm != "ed25519" {
+            return Err(playbook_error(
+                ErrorCode::PlaybookInvalid,
+                "Ed25519 verifier only accepts algorithm \"ed25519\".",
+            ));
+        }
+        let pk_bytes = decode_hex_exact::<32>(&key.public_key_hex).ok_or_else(|| {
+            playbook_error(
+                ErrorCode::PlaybookInvalid,
+                "Trusted Ed25519 public key hex must be 64 lowercase hex characters.",
+            )
+        })?;
+        let sig_bytes = decode_hex_exact::<64>(&signature.signature_hex).ok_or_else(|| {
+            playbook_error(
+                ErrorCode::PlaybookInvalid,
+                "Ed25519 signature hex must be 128 lowercase hex characters.",
+            )
+        })?;
+        let verifying_key = VerifyingKey::from_bytes(&pk_bytes).map_err(|_| {
+            playbook_error(
+                ErrorCode::PlaybookInvalid,
+                "Trusted Ed25519 public key bytes are invalid.",
+            )
+        })?;
+        let parsed_sig = Signature::from_bytes(&sig_bytes);
+        verifying_key
+            .verify_strict(canonical_payload, &parsed_sig)
+            .map_err(|_| {
+                playbook_error(
+                    ErrorCode::PlaybookInvalid,
+                    "Ed25519 playbook signature verification failed.",
+                )
+            })
+    }
+}
+
+fn decode_hex_nibble_lower(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_exact<const N: usize>(hex: &str) -> Option<[u8; N]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != N * 2 {
+        return None;
+    }
+    let mut out = [0_u8; N];
+    for (dst, pair) in out.iter_mut().zip(bytes.chunks_exact(2)) {
+        let hi = decode_hex_nibble_lower(pair[0])?;
+        let lo = decode_hex_nibble_lower(pair[1])?;
+        *dst = (hi << 4) | lo;
+    }
+    Some(out)
 }
 
 /// Result of full playbook validation containing the immutable SHA-256 `plan_digest`.
