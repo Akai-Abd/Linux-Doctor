@@ -789,15 +789,22 @@ impl KernelBootCollector {
             &status_out,
             probe_ctx.observed_at,
         );
-        if status_out.status == ProbeStatus::Ok
-            && !status_out.truncated
+        if !status_out.truncated
             && state.kind == "unknown"
+            && (status_out.status == ProbeStatus::Ok
+                || (status_out.status == ProbeStatus::NonZeroExit
+                    && is_permission_denied_output(&status_out)))
             && bootctl_reports_systemd_boot(&status_out.stdout)
         {
             state.kind = "systemd-boot";
-            state.status = "available";
             state.source = EvidenceSource::Command;
-        } else if status_out.status == ProbeStatus::PermissionDenied {
+            if status_out.status == ProbeStatus::Ok {
+                state.status = "available";
+            } else {
+                state.status = "permission_denied";
+                state.permission_denied = true;
+            }
+        } else if is_permission_denied_output(&status_out) {
             state.permission_denied = true;
         }
 
@@ -829,7 +836,7 @@ impl KernelBootCollector {
             if state.status == "unavailable" {
                 state.status = "available";
             }
-        } else if list_out.status == ProbeStatus::PermissionDenied {
+        } else if is_permission_denied_output(&list_out) {
             state.permission_denied = true;
         }
     }
@@ -1269,6 +1276,15 @@ fn map_dkms_probe_output(
         | ProbeStatus::TimedOut
         | ProbeStatus::Failed => ("failed", Vec::new(), EvidenceSource::Command, false),
     }
+}
+
+fn is_permission_denied_output(out: &ProbeOutput) -> bool {
+    out.status == ProbeStatus::PermissionDenied
+        || (out.status == ProbeStatus::NonZeroExit
+            && out
+                .stderr
+                .to_ascii_lowercase()
+                .contains("permission denied"))
 }
 
 fn bootctl_reports_systemd_boot(output: &str) -> bool {
