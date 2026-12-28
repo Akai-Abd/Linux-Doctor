@@ -724,3 +724,217 @@ async fn informational_op_still_requires_capability_token() {
         .expect_err("informational op on root agent must require token");
     assert_eq!(err.code, ErrorCode::AuthorizationExpired);
 }
+
+async fn authorize_one(core: &AgentCore, sender: &str, digest: &str, op_id: &str) -> String {
+    core.authorize_plan(
+        sender,
+        &AuthorizePlanRequest {
+            plan_digest: digest.to_owned(),
+            operation_ids: vec![op_id.to_owned()],
+        },
+    )
+    .await
+    .expect("authorize single op")
+    .authorization_token
+}
+
+#[tokio::test]
+async fn blocks_cross_user_transaction_journal_poisoning_and_unexecuted_op_verify() {
+    let tmp = TempDir::new("tx-poison");
+    let (core, _cfg_root, _calls) = setup_live_core(&tmp);
+    let digest = format!("sha256:{}", "f".repeat(64));
+
+    let alice_token = authorize_one(&core, ":1.10", &digest, "file.backup_config").await;
+    let tx_id = Uuid::new_v4().to_string();
+    core.execute_operation(
+        ":1.10",
+        &ExecuteOperationRequest {
+            authorization_token: alice_token,
+            plan_digest: digest.clone(),
+            operation_id: "file.backup_config".to_owned(),
+            arguments: json!({ "config_id": "resolved_conf" }),
+            transaction_id: tx_id.clone(),
+            step_id: Uuid::new_v4().to_string(),
+        },
+    )
+    .await
+    .expect("alice backup executes");
+
+    // Alice cannot verify an op she never executed in this transaction.
+    let unexec_err = core
+        .verify_operation(
+            ":1.10",
+            &VerifyOperationRequest {
+                transaction_id: tx_id.clone(),
+                operation_id: "file.restore_config_backup".to_owned(),
+                arguments: json!({ "backup_id": Uuid::new_v4() }),
+            },
+        )
+        .await
+        .expect_err("verify for unexecuted op in transaction must fail");
+    assert_eq!(unexec_err.code, ErrorCode::NotFound);
+
+    // Bob cannot poison Alice's transaction via execute_operation or rollback_operation.
+    let bob_exec_token = authorize_one(&core, ":1.20", &digest, "file.backup_config").await;
+    let poison_exec = core
+        .execute_operation(
+            ":1.20",
+            &ExecuteOperationRequest {
+                authorization_token: bob_exec_token,
+                plan_digest: digest.clone(),
+                operation_id: "file.backup_config".to_owned(),
+                arguments: json!({ "config_id": "hosts" }),
+                transaction_id: tx_id.clone(),
+                step_id: Uuid::new_v4().to_string(),
+            },
+        )
+        .await
+        .expect_err("bob must not poison alice tx via execute");
+    assert_eq!(poison_exec.code, ErrorCode::PermissionDenied);
+
+    let bob_rb_token = authorize_one(&core, ":1.20", &digest, "file.restore_config_backup").await;
+    let poison_rb = core
+        .rollback_operation(
+            ":1.20",
+            &RollbackOperationRequest {
+                authorization_token: bob_rb_token,
+                plan_digest: digest,
+                transaction_id: tx_id.clone(),
+                operation_id: "file.restore_config_backup".to_owned(),
+                handle: json!({}),
+            },
+        )
+        .await
+        .expect_err("bob must not poison alice tx via rollback");
+    assert_eq!(poison_rb.code, ErrorCode::PermissionDenied);
+
+    // No journal entry for tx_id belongs to Bob, and Bob is still denied verify_operation.
+    let entries: Vec<_> = core
+        .journal_entries()
+        .into_iter()
+        .filter(|e| e.transaction_id == tx_id)
+        .collect();
+    assert!(entries.iter().all(|e| e.owner_sender == ":1.10"));
+    let verify_err = core
+        .verify_operation(
+            ":1.20",
+            &VerifyOperationRequest {
+                transaction_id: tx_id,
+                operation_id: "file.backup_config".to_owned(),
+                arguments: json!({ "config_id": "resolved_conf" }),
+            },
+        )
+        .await
+        .expect_err("bob must still be denied verify");
+    assert_eq!(verify_err.code, ErrorCode::PermissionDenied);
+}
+
+#[tokio::test]
+async fn non_rollbackable_ops_omit_rollback_tokens_and_evict_completed_tokens() {
+    let tmp = TempDir::new("rb-token-filter");
+    let (core, _cfg_root, _calls) = setup_live_core(&tmp);
+    let digest = format!("sha256:{}", "1".repeat(64));
+
+    // Non-rollbackable op token must reject rollback_operation without journaling rollback entries.
+    let auth = core
+        .authorize_plan(
+            ":1.10",
+            &AuthorizePlanRequest {
+                plan_digest: digest.clone(),
+                operation_ids: vec!["file.backup_config".to_owned()],
+            },
+        )
+        .await
+        .expect("authorize backup");
+    let tx_id = Uuid::new_v4().to_string();
+    let rb_err = core
+        .rollback_operation(
+            ":1.10",
+            &RollbackOperationRequest {
+                authorization_token: auth.authorization_token,
+                plan_digest: digest.clone(),
+                transaction_id: tx_id.clone(),
+                operation_id: "file.backup_config".to_owned(),
+                handle: json!({}),
+            },
+        )
+        .await
+        .expect_err("non-rollbackable op must not have rollback token");
+    assert_eq!(rb_err.code, ErrorCode::PermissionDenied);
+    assert!(
+        core.journal_entries()
+            .into_iter()
+            .all(|e| e.transaction_id != tx_id)
+    );
+
+    // Executing 65 non-rollbackable plans exceeds MAX_ACTIVE_TOKENS (64), proving immediate eviction.
+    for _ in 0..65 {
+        let token = core
+            .authorize_plan(
+                ":1.10",
+                &AuthorizePlanRequest {
+                    plan_digest: digest.clone(),
+                    operation_ids: vec!["file.backup_config".to_owned()],
+                },
+            )
+            .await
+            .expect("authorize must not hit MAX_ACTIVE_TOKENS after prior completions");
+        core.execute_operation(
+            ":1.10",
+            &ExecuteOperationRequest {
+                authorization_token: token.authorization_token,
+                plan_digest: digest.clone(),
+                operation_id: "file.backup_config".to_owned(),
+                arguments: json!({ "config_id": "hosts" }),
+                transaction_id: Uuid::new_v4().to_string(),
+                step_id: Uuid::new_v4().to_string(),
+            },
+        )
+        .await
+        .expect("backup executes");
+    }
+}
+
+#[tokio::test]
+async fn verify_operation_denies_mixed_owner_journal_entries() {
+    let tmp = TempDir::new("mixed-owner");
+    let journal_path = tmp.0.join("state/agent-journal.jsonl");
+    fs::create_dir_all(journal_path.parent().unwrap()).expect("mkdir state");
+    let tx_id = Uuid::new_v4().to_string();
+    let entries = [
+        serde_json::json!({
+            "transaction_id": tx_id,
+            "step_id": Uuid::new_v4().to_string(),
+            "operation_id": "file.backup_config",
+            "state": "succeeded",
+            "updated_at_ms": 1_000,
+            "owner_sender": ":1.10"
+        }),
+        serde_json::json!({
+            "transaction_id": tx_id,
+            "step_id": Uuid::new_v4().to_string(),
+            "operation_id": "file.backup_config",
+            "state": "succeeded",
+            "updated_at_ms": 1_001,
+            "owner_sender": ":1.20"
+        }),
+    ];
+    fs::write(&journal_path, format!("{}\n{}\n", entries[0], entries[1]))
+        .expect("write mixed journal");
+
+    let (core, _cfg_root, _calls) = setup_live_core(&tmp);
+    for sender in [":1.10", ":1.20"] {
+        let err = core
+            .verify_operation(
+                sender,
+                &VerifyOperationRequest {
+                    transaction_id: tx_id.clone(),
+                    operation_id: "file.backup_config".to_owned(),
+                    arguments: json!({ "config_id": "resolved_conf" }),
+                },
+            )
+            .await
+            .expect_err("mixed-owner transaction must be denied");
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+    }
+}

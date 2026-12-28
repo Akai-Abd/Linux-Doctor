@@ -384,13 +384,15 @@ impl AgentCore {
             ));
         }
 
+        let allowed_rollback_counts = self.build_rollback_counts(&op_counts);
+
         guard.tokens.insert(
             token.clone(),
             CapabilityToken {
                 bus_sender: bus_sender.to_owned(),
                 plan_digest: req.plan_digest.clone(),
-                remaining_exec_counts: op_counts.clone(),
-                allowed_rollback_counts: op_counts,
+                remaining_exec_counts: op_counts,
+                allowed_rollback_counts,
                 expires_at,
             },
         );
@@ -817,7 +819,8 @@ impl AgentCore {
             ),
         };
         let Some(count) = primary.get_mut(operation_id) else {
-            let was_authorized = other.contains_key(operation_id);
+            let was_authorized =
+                matches!(use_kind, TokenUse::Execute) && other.contains_key(operation_id);
             guard.tokens.remove(token);
             let (event, code, msg) = if was_authorized {
                 (
@@ -849,6 +852,21 @@ impl AgentCore {
         Ok(())
     }
 
+    fn build_rollback_counts(&self, op_counts: &HashMap<String, usize>) -> HashMap<String, usize> {
+        let Some(op_registry) = &self.op_registry else {
+            return op_counts.clone();
+        };
+        op_counts
+            .iter()
+            .filter(|(op_id, _)| {
+                op_registry
+                    .get(op_id)
+                    .is_ok_and(|op| op.metadata().rollback_supported)
+            })
+            .map(|(op_id, &count)| (op_id.clone(), count))
+            .collect()
+    }
+
     fn verify_transaction_owner(
         &self,
         bus_sender: &str,
@@ -857,13 +875,16 @@ impl AgentCore {
     ) -> Result<(), AppError> {
         let mut guard = self.lock_state()?;
         let mut found_any = false;
-        let mut owned = false;
+        let mut all_match_sender = true;
+        let mut found_op = false;
         for entry in &guard.journal {
             if entry.transaction_id == tx_id {
                 found_any = true;
-                if entry.owner_sender == bus_sender {
-                    owned = true;
-                    break;
+                if entry.owner_sender != bus_sender {
+                    all_match_sender = false;
+                }
+                if entry.operation_id == op_id {
+                    found_op = true;
                 }
             }
         }
@@ -873,7 +894,7 @@ impl AgentCore {
                 "No journaled transaction found for verification.",
             ));
         }
-        if !owned {
+        if !all_match_sender {
             push_audit(
                 &mut guard.audit,
                 make_audit_event(bus_sender, "verify.forbidden", Some(op_id), "denied"),
@@ -881,6 +902,12 @@ impl AgentCore {
             return Err(agent_error(
                 ErrorCode::PermissionDenied,
                 "Caller does not own this transaction.",
+            ));
+        }
+        if !found_op {
+            return Err(agent_error(
+                ErrorCode::NotFound,
+                "Operation was not executed in this transaction.",
             ));
         }
         Ok(())
@@ -903,6 +930,23 @@ impl AgentCore {
             owner_sender: bus_sender.to_owned(),
         };
         let mut guard = self.lock_state()?;
+        if guard.journal.iter().any(|existing| {
+            existing.transaction_id == transaction_id && existing.owner_sender != bus_sender
+        }) {
+            push_audit(
+                &mut guard.audit,
+                make_audit_event(
+                    bus_sender,
+                    "transaction.ownership_conflict",
+                    Some(operation_id),
+                    "denied",
+                ),
+            );
+            return Err(agent_error(
+                ErrorCode::PermissionDenied,
+                "Transaction identifier belongs to a different caller.",
+            ));
+        }
         append_journal_entry(&guard.journal_path, &entry)?;
         guard.journal.push(entry);
         Ok(())
