@@ -12,6 +12,7 @@ authors.workspace = true
 async-trait.workspace = true
 ld-agent-protocol.workspace = true
 ld-backup.workspace = true
+ld-collectors.workspace = true
 ld-config.workspace = true
 ld-domain.workspace = true
 serde.workspace = true

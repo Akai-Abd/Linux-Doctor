@@ -1,0 +1,965 @@
+//! Integration tests for Phase 4 privileged mutating recovery operations.
+
+use async_trait::async_trait;
+use ld_backup::{BackupStore, MAX_INITRAMFS_BACKUP_BYTES, sha256_hex};
+use ld_domain::{AppError, ErrorCode, RepairRisk, RepairStepId, RepairTransactionId, UnixMillis};
+use ld_operation_registry::{
+    AllowlistedConfigId, CommandOutput, DirectHostExecutor, EditableConfigId, HostExecutor,
+    IdempotencyClass, OperationContext, OperationRegistry, POLKIT_BOOT_REPAIR,
+    POLKIT_STORAGE_RECOVERY,
+};
+use serde_json::json;
+use std::fs::{self, File};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use uuid::Uuid;
+
+struct TestHarness {
+    root: PathBuf,
+    cfg_root: PathBuf,
+    store: Arc<BackupStore>,
+    ctx: OperationContext,
+}
+
+impl TestHarness {
+    fn new(label: &str) -> Self {
+        let root = std::env::temp_dir().join(format!("ld-phase4-{label}-{}", Uuid::new_v4()));
+        let backup_root = root.join("backups");
+        let cfg_root = root.join("rootfs");
+        fs::create_dir_all(&cfg_root).expect("mkdir cfg_root");
+        let store = Arc::new(BackupStore::open_or_create(&backup_root).expect("backup store"));
+        let ctx = OperationContext {
+            transaction_id: RepairTransactionId::new(),
+            step_id: RepairStepId::new(),
+            correlation_id: format!("phase4-{label}"),
+            backup_store: Some(store.clone()),
+            config_root: Some(cfg_root.clone()),
+            now: UnixMillis(1_800_000_000_000),
+        };
+        Self {
+            root,
+            cfg_root,
+            store,
+            ctx,
+        }
+    }
+
+    fn write_file(&self, rel: &str, bytes: &[u8], mode: u32) -> PathBuf {
+        let path = self.cfg_root.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("mkdir parent");
+        }
+        fs::write(&path, bytes).expect("write fixture file");
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).expect("chmod fixture");
+        path
+    }
+
+    fn write_os_release(&self, rel: &str, content: &str) {
+        self.write_file(rel, content.as_bytes(), 0o644);
+    }
+
+    fn write_ubuntu_os_release(&self) {
+        self.write_os_release("etc/os-release", "ID=ubuntu\nVERSION_ID=\"24.04\"\n");
+    }
+
+    fn backup_count(&self) -> usize {
+        fs::read_dir(self.store.root_path())
+            .expect("read backup dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".meta.json"))
+            .count()
+    }
+}
+
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+type RecordedCall = (&'static str, Vec<String>);
+type MockHandler = Box<dyn Fn(&str, &[String]) -> Result<CommandOutput, AppError> + Send + Sync>;
+
+struct MockExecutor {
+    calls: Arc<Mutex<Vec<RecordedCall>>>,
+    handler: MockHandler,
+}
+
+impl MockExecutor {
+    fn new(
+        handler: impl Fn(&str, &[String]) -> Result<CommandOutput, AppError> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            calls: Arc::new(Mutex::new(Vec::new())),
+            handler: Box::new(handler),
+        }
+    }
+
+    fn calls(&self) -> Vec<RecordedCall> {
+        self.calls.lock().expect("calls lock").clone()
+    }
+}
+
+#[async_trait]
+impl HostExecutor for MockExecutor {
+    async fn run(
+        &self,
+        program: &'static str,
+        args: &[String],
+        _timeout: Duration,
+    ) -> Result<CommandOutput, AppError> {
+        self.calls
+            .lock()
+            .expect("calls lock")
+            .push((program, args.to_vec()));
+        (self.handler)(program, args)
+    }
+}
+
+fn ok_output() -> CommandOutput {
+    CommandOutput {
+        exit_code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+    }
+}
+
+fn read_mode(path: &Path) -> u32 {
+    fs::metadata(path).expect("metadata").permissions().mode() & 0o7777
+}
+
+#[test]
+fn registry_contains_all_eleven_default_and_seven_offline_ops_with_expected_metadata() {
+    let reg = OperationRegistry::with_default_operations(Arc::new(DirectHostExecutor));
+    assert_eq!(reg.ids().len(), 11);
+
+    let offline =
+        OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+    assert_eq!(offline.ids().len(), 7);
+
+    let cfg = offline
+        .get("file.apply_config_edit")
+        .expect("config edit")
+        .metadata();
+    assert_eq!(cfg.polkit_action_id, POLKIT_STORAGE_RECOVERY);
+    assert_eq!(cfg.risk, RepairRisk::Medium);
+    assert!(cfg.requires_backup);
+    assert!(cfg.rollback_supported);
+    assert!(cfg.supports_verification);
+    assert_eq!(cfg.idempotency, IdempotencyClass::Deduplicated);
+    assert_eq!(cfg.timeout_seconds, 30);
+
+    let fstab = offline
+        .get("file.apply_fstab_edit")
+        .expect("fstab edit")
+        .metadata();
+    assert_eq!(fstab.polkit_action_id, POLKIT_BOOT_REPAIR);
+    assert_eq!(fstab.risk, RepairRisk::High);
+    assert!(fstab.requires_backup);
+    assert!(fstab.rollback_supported);
+    assert!(fstab.supports_verification);
+    assert_eq!(fstab.idempotency, IdempotencyClass::Deduplicated);
+    assert_eq!(fstab.timeout_seconds, 30);
+
+    let initramfs = offline
+        .get("boot.initramfs.rebuild")
+        .expect("initramfs rebuild")
+        .metadata();
+    assert_eq!(initramfs.polkit_action_id, POLKIT_BOOT_REPAIR);
+    assert_eq!(initramfs.risk, RepairRisk::High);
+    assert!(initramfs.requires_backup);
+    assert!(initramfs.rollback_supported);
+    assert!(initramfs.supports_verification);
+    assert_eq!(initramfs.idempotency, IdempotencyClass::NonIdempotent);
+    assert_eq!(initramfs.timeout_seconds, 120);
+
+    assert_eq!(AllowlistedConfigId::LdSoConf.as_str(), "ld_so_conf");
+    assert_eq!(
+        AllowlistedConfigId::LdSoConf.relative_path(),
+        "etc/ld.so.conf"
+    );
+    assert_eq!(
+        AllowlistedConfigId::LdSoConf.absolute_path(),
+        "/etc/ld.so.conf"
+    );
+    assert_eq!(
+        EditableConfigId::ResolvedConf.absolute_path(),
+        "/etc/systemd/resolved.conf"
+    );
+}
+
+#[test]
+fn validate_operation_call_exempts_proposed_content_only_for_edit_ops() {
+    let reg = OperationRegistry::with_default_operations(Arc::new(DirectHostExecutor));
+    let digest = sha256_hex(b"old");
+
+    // Valid newlines, '#', and ';' inside proposed_content pass for both edit ops.
+    reg.validate_operation_call(
+        "file.apply_config_edit",
+        &json!({
+            "config_id": "resolved_conf",
+            "proposed_content": "[Resolve]\n# comment\n; semicolon comment\nDNS=1.1.1.1\n",
+            "expected_current_sha256": digest,
+            "source_distro_id": "ubuntu",
+            "source_version_id": "24.04",
+        }),
+    )
+    .expect("resolved_conf content with newlines/#/; passes");
+
+    reg.validate_operation_call(
+        "file.apply_fstab_edit",
+        &json!({
+            "proposed_content": "# root mount\nUUID=1234 / ext4 defaults 0 1\n",
+            "expected_current_sha256": digest,
+            "source_distro_id": "ubuntu",
+            "source_version_id": "24.04",
+        }),
+    )
+    .expect("fstab content with newlines/# passes");
+
+    // Control characters (NUL and BEL) in proposed_content are rejected.
+    for bad in ["[Resolve]\n\0DNS=1.1.1.1\n", "[Resolve]\n\x07DNS=1.1.1.1\n"] {
+        let err = reg
+            .validate_operation_call(
+                "file.apply_config_edit",
+                &json!({
+                    "config_id": "resolved_conf",
+                    "proposed_content": bad,
+                    "expected_current_sha256": digest,
+                    "source_distro_id": "ubuntu",
+                    "source_version_id": "24.04",
+                }),
+            )
+            .expect_err("control char must fail");
+        assert_eq!(err.code, ErrorCode::InvalidArgument);
+    }
+
+    // Semicolon in non-content field must still be rejected.
+    let err = reg
+        .validate_operation_call(
+            "file.apply_config_edit",
+            &json!({
+                "config_id": "resolved_conf",
+                "proposed_content": "[Resolve]\n",
+                "expected_current_sha256": digest,
+                "source_distro_id": "ubuntu;rm",
+                "source_version_id": "24.04",
+            }),
+        )
+        .expect_err("semicolon in source_distro_id must fail");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+    // Oversized proposed_content (> 256 KiB) must be rejected.
+    let oversized = format!("# {}\n", "a".repeat(256 * 1024));
+    let err = reg
+        .validate_operation_call(
+            "file.apply_config_edit",
+            &json!({
+                "config_id": "resolved_conf",
+                "proposed_content": oversized,
+                "expected_current_sha256": digest,
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+        )
+        .expect_err("oversized content must fail");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+    // Other ops do NOT get proposed_content exemption.
+    let err = reg
+        .validate_operation_call(
+            "file.backup_config",
+            &json!({
+                "config_id": "hosts",
+                "proposed_content": "line1\n;line2",
+            }),
+        )
+        .expect_err("backup_config must not exempt proposed_content");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+
+    // Non-string proposed_content must still fail validation.
+    let err = reg
+        .validate_operation_call(
+            "file.apply_config_edit",
+            &json!({
+                "config_id": "hosts",
+                "proposed_content": ["127.0.0.1 localhost;bad"],
+                "expected_current_sha256": digest,
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+        )
+        .expect_err("non-string proposed_content must fail");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
+async fn apply_config_edit_happy_path_for_all_four_editable_configs() {
+    let cases = [
+        (
+            "hosts",
+            "etc/hosts",
+            "127.0.0.1 localhost\n",
+            "127.0.0.1 localhost\n::1 localhost\n",
+            0o644,
+        ),
+        (
+            "nsswitch_conf",
+            "etc/nsswitch.conf",
+            "hosts: files dns\n",
+            "hosts: files resolve dns\n",
+            0o640,
+        ),
+        (
+            "resolved_conf",
+            "etc/systemd/resolved.conf",
+            "[Resolve]\n# default\n",
+            "[Resolve]\n; tuned\nDNS=9.9.9.9\n",
+            0o644,
+        ),
+        (
+            "ld_so_conf",
+            "etc/ld.so.conf",
+            "include /etc/ld.so.conf.d/*.conf\n",
+            "include /etc/ld.so.conf.d/*.conf\n/usr/local/lib\n",
+            0o644,
+        ),
+    ];
+
+    let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+    let op = reg.get("file.apply_config_edit").expect("config edit op");
+
+    for (config_id, rel, orig, proposed, mode) in cases {
+        let h = TestHarness::new(config_id);
+        h.write_ubuntu_os_release();
+        let target = h.write_file(rel, orig.as_bytes(), mode);
+        let args = json!({
+            "config_id": config_id,
+            "proposed_content": proposed,
+            "expected_current_sha256": sha256_hex(orig.as_bytes()),
+            "source_distro_id": "ubuntu",
+            "source_version_id": "24.04",
+        });
+
+        let pf = op.preflight(&args, &h.ctx).await.expect("preflight");
+        assert!(pf.allowed, "{config_id} preflight must allow: {pf:?}");
+        assert!(pf.requires_backup);
+
+        let res = op.execute(&args, &h.ctx).await.expect("execute");
+        assert_eq!(res.changed_resources, vec![format!("config:{config_id}")]);
+        assert_eq!(h.backup_count(), 1);
+        assert_eq!(fs::read_to_string(&target).expect("read after"), proposed);
+        assert_eq!(read_mode(&target), mode);
+        assert!(op.verify(&args, &h.ctx).await.expect("verify"));
+
+        let handle = res.rollback_handle.expect("rollback handle");
+        assert_eq!(handle["config_id"], json!(config_id));
+        assert_eq!(
+            handle["expected_post_sha256"],
+            json!(sha256_hex(proposed.as_bytes()))
+        );
+        op.rollback(&handle, &h.ctx).await.expect("rollback");
+        assert_eq!(fs::read_to_string(&target).expect("read restored"), orig);
+        assert_eq!(read_mode(&target), mode);
+    }
+}
+
+#[tokio::test]
+async fn apply_config_edit_structurally_excludes_fstab_resolv_and_wireplumber() {
+    let h = TestHarness::new("exclude");
+    h.write_ubuntu_os_release();
+    let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+    let op = reg.get("file.apply_config_edit").expect("config edit op");
+    let digest = sha256_hex(b"orig");
+
+    for forbidden in ["fstab", "resolv_conf", "wireplumber_conf"] {
+        let args = json!({
+            "config_id": forbidden,
+            "proposed_content": "x\n",
+            "expected_current_sha256": digest,
+            "source_distro_id": "ubuntu",
+            "source_version_id": "24.04",
+        });
+        assert_eq!(
+            op.validate_arguments(&args).expect_err("must reject").code,
+            ErrorCode::InvalidArgument
+        );
+        let rb = json!({
+            "pre_edit_backup_id": Uuid::new_v4(),
+            "config_id": forbidden,
+            "expected_post_sha256": digest,
+        });
+        assert_eq!(
+            op.rollback(&rb, &h.ctx)
+                .await
+                .expect_err("must reject")
+                .code,
+            ErrorCode::InvalidArgument
+        );
+    }
+}
+
+#[tokio::test]
+async fn apply_config_edit_noop_creates_no_backup() {
+    let h = TestHarness::new("noop");
+    h.write_ubuntu_os_release();
+    let content = "127.0.0.1 localhost\n";
+    let target = h.write_file("etc/hosts", content.as_bytes(), 0o644);
+    let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+    let op = reg.get("file.apply_config_edit").expect("config edit op");
+    let args = json!({
+        "config_id": "hosts",
+        "proposed_content": content,
+        "expected_current_sha256": sha256_hex(content.as_bytes()),
+        "source_distro_id": "ubuntu",
+        "source_version_id": "24.04",
+    });
+
+    let res = op.execute(&args, &h.ctx).await.expect("noop execute");
+    assert!(res.changed_resources.is_empty());
+    assert!(res.rollback_handle.is_none());
+    assert_eq!(h.backup_count(), 0);
+    assert_eq!(fs::read_to_string(&target).expect("read"), content);
+}
+
+#[tokio::test]
+async fn apply_config_edit_rejects_cas_distro_and_syntax() {
+    let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+    let op = reg.get("file.apply_config_edit").expect("config edit op");
+    let orig = "127.0.0.1 localhost\n";
+    let proposed = "127.0.0.1 localhost\n::1 localhost\n";
+
+    // Stale CAS digest
+    let h = TestHarness::new("cas");
+    h.write_ubuntu_os_release();
+    h.write_file("etc/hosts", orig.as_bytes(), 0o644);
+    let stale_args = json!({
+        "config_id": "hosts",
+        "proposed_content": proposed,
+        "expected_current_sha256": sha256_hex(b"different"),
+        "source_distro_id": "ubuntu",
+        "source_version_id": "24.04",
+    });
+    assert!(
+        !op.preflight(&stale_args, &h.ctx)
+            .await
+            .expect("preflight")
+            .allowed
+    );
+    assert_eq!(
+        op.execute(&stale_args, &h.ctx)
+            .await
+            .expect_err("cas mismatch")
+            .code,
+        ErrorCode::Conflict
+    );
+
+    // Cross-distro mismatch
+    let cross_distro = json!({
+        "config_id": "hosts",
+        "proposed_content": proposed,
+        "expected_current_sha256": sha256_hex(orig.as_bytes()),
+        "source_distro_id": "fedora",
+        "source_version_id": "41",
+    });
+    assert!(
+        !op.preflight(&cross_distro, &h.ctx)
+            .await
+            .expect("preflight")
+            .allowed
+    );
+    assert_eq!(
+        op.execute(&cross_distro, &h.ctx)
+            .await
+            .expect_err("cross distro")
+            .code,
+        ErrorCode::UnsafeOperation
+    );
+
+    // Cross-version mismatch
+    let cross_ver = json!({
+        "config_id": "hosts",
+        "proposed_content": proposed,
+        "expected_current_sha256": sha256_hex(orig.as_bytes()),
+        "source_distro_id": "ubuntu",
+        "source_version_id": "22.04",
+    });
+    assert_eq!(
+        op.execute(&cross_ver, &h.ctx)
+            .await
+            .expect_err("cross version")
+            .code,
+        ErrorCode::UnsafeOperation
+    );
+
+    // Syntax error (invalid IP and missing localhost)
+    let bad_syntax = json!({
+        "config_id": "hosts",
+        "proposed_content": "not-an-ip broken\n",
+        "expected_current_sha256": sha256_hex(orig.as_bytes()),
+        "source_distro_id": "ubuntu",
+        "source_version_id": "24.04",
+    });
+    assert!(
+        !op.preflight(&bad_syntax, &h.ctx)
+            .await
+            .expect("preflight")
+            .allowed
+    );
+    assert_eq!(
+        op.execute(&bad_syntax, &h.ctx)
+            .await
+            .expect_err("syntax error")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+}
+
+#[tokio::test]
+async fn apply_config_edit_rejects_symlink_target() {
+    let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+    let op = reg.get("file.apply_config_edit").expect("config edit op");
+    let orig = "127.0.0.1 localhost\n";
+    let proposed = "127.0.0.1 localhost\n::1 localhost\n";
+
+    // Symlink target
+    let hs = TestHarness::new("symlink");
+    hs.write_ubuntu_os_release();
+    let outside = hs.root.join("outside-hosts");
+    fs::write(&outside, orig).expect("write outside");
+    fs::create_dir_all(hs.cfg_root.join("etc")).expect("mkdir etc");
+    symlink(&outside, hs.cfg_root.join("etc/hosts")).expect("symlink hosts");
+    let valid_args = json!({
+        "config_id": "hosts",
+        "proposed_content": proposed,
+        "expected_current_sha256": sha256_hex(orig.as_bytes()),
+        "source_distro_id": "ubuntu",
+        "source_version_id": "24.04",
+    });
+    assert!(
+        !op.preflight(&valid_args, &hs.ctx)
+            .await
+            .expect("preflight")
+            .allowed
+    );
+    assert_eq!(
+        op.execute(&valid_args, &hs.ctx)
+            .await
+            .expect_err("symlink escape")
+            .code,
+        ErrorCode::BackupFailed
+    );
+}
+
+#[tokio::test]
+async fn apply_config_edit_os_release_missing_fails_and_usr_lib_fallback_succeeds() {
+    let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+    let op = reg.get("file.apply_config_edit").expect("config edit op");
+    let orig = "127.0.0.1 localhost\n";
+    let proposed = "127.0.0.1 localhost\n::1 localhost\n";
+    let valid_args = json!({
+        "config_id": "hosts",
+        "proposed_content": proposed,
+        "expected_current_sha256": sha256_hex(orig.as_bytes()),
+        "source_distro_id": "ubuntu",
+        "source_version_id": "24.04",
+    });
+
+    // Missing os-release fails closed
+    let hm = TestHarness::new("no-os-release");
+    hm.write_file("etc/hosts", orig.as_bytes(), 0o644);
+    assert!(
+        !op.preflight(&valid_args, &hm.ctx)
+            .await
+            .expect("preflight")
+            .allowed
+    );
+    assert_eq!(
+        op.execute(&valid_args, &hm.ctx)
+            .await
+            .expect_err("missing os-release")
+            .code,
+        ErrorCode::PreconditionFailed
+    );
+
+    // Fallback to usr/lib/os-release works with single quotes
+    let hf = TestHarness::new("os-release-fallback");
+    hf.write_os_release("usr/lib/os-release", "ID='Ubuntu'\nVERSION_ID='24.04'\n");
+    hf.write_file("etc/hosts", orig.as_bytes(), 0o644);
+    let res = op
+        .execute(&valid_args, &hf.ctx)
+        .await
+        .expect("fallback os-release succeeds");
+    assert_eq!(res.changed_resources, vec!["config:hosts"]);
+}
+
+#[tokio::test]
+async fn apply_fstab_edit_roundtrip_and_guards() {
+    let h = TestHarness::new("fstab");
+    h.write_ubuntu_os_release();
+    let orig = "UUID=root-1 / ext4 errors=remount-ro 0 1\n";
+    let proposed = "UUID=root-1 / ext4 defaults,noatime 0 1\nUUID=home-2 /home ext4 defaults 0 2\n";
+    let target = h.write_file("etc/fstab", orig.as_bytes(), 0o644);
+
+    let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+    let op = reg.get("file.apply_fstab_edit").expect("fstab edit op");
+
+    // Missing active '/' mount (even if commented) is rejected.
+    let no_root = json!({
+        "proposed_content": "# UUID=root-1 / ext4 defaults 0 1\nUUID=home-2 /home ext4 defaults 0 2\n",
+        "expected_current_sha256": sha256_hex(orig.as_bytes()),
+        "source_distro_id": "ubuntu",
+        "source_version_id": "24.04",
+    });
+    assert!(
+        !op.preflight(&no_root, &h.ctx)
+            .await
+            .expect("preflight")
+            .allowed
+    );
+    assert_eq!(
+        op.execute(&no_root, &h.ctx)
+            .await
+            .expect_err("missing root")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    // Valid edit + verify + rollback
+    let args = json!({
+        "proposed_content": proposed,
+        "expected_current_sha256": sha256_hex(orig.as_bytes()),
+        "source_distro_id": "ubuntu",
+        "source_version_id": "24.04",
+    });
+    let res = op.execute(&args, &h.ctx).await.expect("execute fstab");
+    assert_eq!(res.changed_resources, vec!["config:fstab"]);
+    assert_eq!(fs::read_to_string(&target).expect("read fstab"), proposed);
+    assert!(op.verify(&args, &h.ctx).await.expect("verify fstab"));
+
+    let handle = res.rollback_handle.expect("fstab rollback handle");
+    assert_eq!(handle["config_id"], json!("fstab"));
+
+    // Rollback rejects mismatched config_id
+    let wrong_cfg = json!({
+        "pre_edit_backup_id": handle["pre_edit_backup_id"],
+        "config_id": "hosts",
+        "expected_post_sha256": handle["expected_post_sha256"],
+    });
+    assert_eq!(
+        op.rollback(&wrong_cfg, &h.ctx)
+            .await
+            .expect_err("wrong config_id")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    // Rollback rejects backup belonging to another resource_id
+    h.write_file("etc/hosts", b"127.0.0.1 localhost\n", 0o644);
+    let hosts_backup = h
+        .store
+        .create_backup(
+            &h.cfg_root,
+            "etc/hosts",
+            "hosts",
+            h.ctx.transaction_id,
+            h.ctx.now,
+        )
+        .expect("hosts backup");
+    let wrong_resource = json!({
+        "pre_edit_backup_id": hosts_backup.id,
+        "config_id": "fstab",
+        "expected_post_sha256": handle["expected_post_sha256"],
+    });
+    assert_eq!(
+        op.rollback(&wrong_resource, &h.ctx)
+            .await
+            .expect_err("wrong resource_id")
+            .code,
+        ErrorCode::BackupFailed
+    );
+
+    op.rollback(&handle, &h.ctx).await.expect("rollback fstab");
+    assert_eq!(fs::read_to_string(&target).expect("read restored"), orig);
+}
+
+#[tokio::test]
+async fn initramfs_rebuild_ubuntu_update_with_plus_version_verify_and_rollback() {
+    let ver = "6.8.0-155+custom";
+    let h = TestHarness::new("initramfs-ubuntu-u");
+    h.write_ubuntu_os_release();
+    h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel-image", 0o644);
+    let initrd_rel = format!("boot/initrd.img-{ver}");
+    let initrd_path = h.write_file(&initrd_rel, b"old-initrd-bytes", 0o600);
+
+    let initrd_for_mock = initrd_path.clone();
+    let mock = Arc::new(MockExecutor::new(move |_program, _args| {
+        fs::write(&initrd_for_mock, b"rebuilt-initrd-bytes").expect("mock write initrd");
+        Ok(ok_output())
+    }));
+    let reg = OperationRegistry::with_privileged_offline_operations(mock.clone());
+    let op = reg.get("boot.initramfs.rebuild").expect("initramfs op");
+    let args = json!({ "kernel_version": ver });
+
+    let pf = op.preflight(&args, &h.ctx).await.expect("preflight");
+    assert!(pf.allowed, "preflight should allow: {pf:?}");
+
+    let res = op.execute(&args, &h.ctx).await.expect("execute");
+    assert_eq!(res.changed_resources, vec![format!("initramfs:{ver}")]);
+    assert_eq!(
+        mock.calls(),
+        vec![(
+            "/usr/sbin/update-initramfs",
+            vec!["-u".to_owned(), "-k".to_owned(), ver.to_owned()]
+        )]
+    );
+    assert_eq!(
+        fs::read(&initrd_path).expect("read rebuilt"),
+        b"rebuilt-initrd-bytes"
+    );
+    assert!(op.verify(&args, &h.ctx).await.expect("verify"));
+
+    let handle = res.rollback_handle.expect("rollback handle present");
+    assert_eq!(handle["initramfs_rel_path"], json!(initrd_rel));
+    op.rollback(&handle, &h.ctx).await.expect("rollback");
+    assert_eq!(
+        fs::read(&initrd_path).expect("read restored"),
+        b"old-initrd-bytes"
+    );
+    assert_eq!(read_mode(&initrd_path), 0o600);
+}
+
+#[tokio::test]
+async fn initramfs_rebuild_ubuntu_create_missing_has_no_rollback_handle() {
+    let ver = "6.8.0-156-generic";
+    let h = TestHarness::new("initramfs-ubuntu-c");
+    h.write_ubuntu_os_release();
+    h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    let initrd_path = h.cfg_root.join(format!("boot/initrd.img-{ver}"));
+
+    let initrd_for_mock = initrd_path.clone();
+    let mock = Arc::new(MockExecutor::new(move |_program, _args| {
+        fs::write(&initrd_for_mock, b"new-initrd").expect("mock create initrd");
+        Ok(ok_output())
+    }));
+    let reg = OperationRegistry::with_privileged_offline_operations(mock.clone());
+    let op = reg.get("boot.initramfs.rebuild").expect("initramfs op");
+    let args = json!({ "kernel_version": ver });
+
+    let res = op.execute(&args, &h.ctx).await.expect("execute -c");
+    assert!(res.rollback_handle.is_none());
+    assert_eq!(h.backup_count(), 0);
+    assert_eq!(
+        mock.calls(),
+        vec![(
+            "/usr/sbin/update-initramfs",
+            vec!["-c".to_owned(), "-k".to_owned(), ver.to_owned()]
+        )]
+    );
+    assert!(op.verify(&args, &h.ctx).await.expect("verify"));
+}
+
+#[tokio::test]
+async fn initramfs_rebuild_fedora_uses_dracut_and_arch_is_unavailable() {
+    let ver = "6.11.4-301.fc41.x86_64";
+    let h = TestHarness::new("initramfs-fedora");
+    h.write_os_release("etc/os-release", "ID=fedora\nVERSION_ID=41\n");
+    h.write_file("usr/bin/dracut", b"", 0o755);
+    h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    let img_path = h.write_file(&format!("boot/initramfs-{ver}.img"), b"old-img", 0o644);
+
+    let img_for_mock = img_path.clone();
+    let mock = Arc::new(MockExecutor::new(move |_program, _args| {
+        fs::write(&img_for_mock, b"new-dracut-img").expect("mock write dracut");
+        Ok(ok_output())
+    }));
+    let reg = OperationRegistry::with_privileged_offline_operations(mock.clone());
+    let op = reg.get("boot.initramfs.rebuild").expect("initramfs op");
+    let args = json!({ "kernel_version": ver });
+
+    let res = op.execute(&args, &h.ctx).await.expect("fedora execute");
+    assert!(res.rollback_handle.is_some());
+    assert_eq!(
+        mock.calls(),
+        vec![(
+            "/usr/bin/dracut",
+            vec![
+                "--force".to_owned(),
+                format!("/boot/initramfs-{ver}.img"),
+                ver.to_owned()
+            ]
+        )]
+    );
+    assert!(op.verify(&args, &h.ctx).await.expect("verify dracut"));
+
+    // Arch Linux (even without VERSION_ID, matching real Arch /etc/os-release)
+    let ha = TestHarness::new("initramfs-arch");
+    ha.write_os_release("etc/os-release", "ID=arch\n");
+    ha.write_file("boot/vmlinuz-6.11.4-arch1-1", b"kernel", 0o644);
+    let err = op
+        .execute(&json!({ "kernel_version": "6.11.4-arch1-1" }), &ha.ctx)
+        .await
+        .expect_err("arch must be unavailable");
+    assert_eq!(err.code, ErrorCode::CapabilityUnavailable);
+}
+
+#[tokio::test]
+async fn initramfs_rebuild_validation_failures_restore_and_symlink_guards() {
+    let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+    let op = reg.get("boot.initramfs.rebuild").expect("initramfs op");
+
+    // Bad kernel versions
+    let too_long = "a".repeat(129);
+    for bad in ["-foo", "../x", "6.8/foo", "", "6.8 foo", too_long.as_str()] {
+        assert_eq!(
+            op.validate_arguments(&json!({ "kernel_version": bad }))
+                .expect_err("bad kernel version must fail")
+                .code,
+            ErrorCode::InvalidArgument,
+            "expected InvalidArgument for {bad:?}"
+        );
+    }
+
+    // Executor failure returns OperationFailed referencing backup ID
+    let ver = "6.8.0-100-generic";
+    let h = TestHarness::new("initramfs-fail");
+    h.write_ubuntu_os_release();
+    h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    h.write_file(&format!("boot/initrd.img-{ver}"), b"good-initrd", 0o644);
+
+    let fail_mock = Arc::new(MockExecutor::new(|_p, _a| {
+        Ok(CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "secret=SHOULD_NOT_LEAK".to_owned(),
+        })
+    }));
+    let fail_op = OperationRegistry::with_privileged_offline_operations(fail_mock)
+        .get("boot.initramfs.rebuild")
+        .expect("op");
+    let err = fail_op
+        .execute(&json!({ "kernel_version": ver }), &h.ctx)
+        .await
+        .expect_err("nonzero exit fails");
+    assert_eq!(err.code, ErrorCode::OperationFailed);
+    assert!(!err.message.contains("SHOULD_NOT_LEAK"));
+    let details = err.details.expect("failure details include backup id");
+    assert!(details["pre_rebuild_backup_id"].is_string());
+    assert!(
+        err.message
+            .contains(details["pre_rebuild_backup_id"].as_str().expect("str"))
+    );
+    assert_eq!(h.backup_count(), 1);
+
+    // Executor producing empty output immediately restores prior backup
+    let img_path = h.cfg_root.join(format!("boot/initrd.img-{ver}"));
+    let img_for_empty = img_path.clone();
+    let empty_mock = Arc::new(MockExecutor::new(move |_p, _a| {
+        fs::write(&img_for_empty, b"").expect("truncate initrd");
+        Ok(ok_output())
+    }));
+    let empty_op = OperationRegistry::with_privileged_offline_operations(empty_mock)
+        .get("boot.initramfs.rebuild")
+        .expect("op");
+    let err = empty_op
+        .execute(&json!({ "kernel_version": ver }), &h.ctx)
+        .await
+        .expect_err("empty output fails");
+    assert_eq!(err.code, ErrorCode::OperationFailed);
+    assert_eq!(
+        fs::read(&img_path).expect("restored after empty output"),
+        b"good-initrd"
+    );
+}
+
+#[tokio::test]
+async fn initramfs_rebuild_rejects_oversized_symlinks_and_tampered_rollback() {
+    let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+    let op = reg.get("boot.initramfs.rebuild").expect("initramfs op");
+    let ver = "6.8.0-100-generic";
+    let h = TestHarness::new("initramfs-bad-rollback");
+
+    // Oversized prior initramfs (257 MiB sparse file) is rejected without reading
+    let ho = TestHarness::new("initramfs-oversize");
+    ho.write_ubuntu_os_release();
+    ho.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    ho.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    let big_path = ho.cfg_root.join(format!("boot/initrd.img-{ver}"));
+    let big = File::create(&big_path).expect("create sparse file");
+    let oversized = u64::try_from(MAX_INITRAMFS_BACKUP_BYTES).expect("fits u64") + 1024 * 1024;
+    big.set_len(oversized).expect("set sparse len");
+    assert!(
+        !op.preflight(&json!({ "kernel_version": ver }), &ho.ctx)
+            .await
+            .expect("preflight")
+            .allowed
+    );
+    assert_eq!(
+        op.execute(&json!({ "kernel_version": ver }), &ho.ctx)
+            .await
+            .expect_err("oversized rejected")
+            .code,
+        ErrorCode::BackupFailed
+    );
+
+    // Symlink boot/ directory is rejected
+    let hsb = TestHarness::new("initramfs-symlink-boot");
+    hsb.write_ubuntu_os_release();
+    hsb.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    let real_boot = hsb.root.join("real-boot");
+    fs::create_dir_all(&real_boot).expect("mkdir real-boot");
+    fs::write(real_boot.join(format!("vmlinuz-{ver}")), b"kernel").expect("write vmlinuz");
+    symlink(&real_boot, hsb.cfg_root.join("boot")).expect("symlink boot");
+    assert!(
+        !op.preflight(&json!({ "kernel_version": ver }), &hsb.ctx)
+            .await
+            .expect("preflight")
+            .allowed
+    );
+    assert_eq!(
+        op.execute(&json!({ "kernel_version": ver }), &hsb.ctx)
+            .await
+            .expect_err("symlink boot rejected")
+            .code,
+        ErrorCode::BackupFailed
+    );
+
+    // Symlink initrd.img file is rejected
+    let hsi = TestHarness::new("initramfs-symlink-img");
+    hsi.write_ubuntu_os_release();
+    hsi.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    hsi.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    let outside_img = hsi.root.join("outside.img");
+    fs::write(&outside_img, b"outside").expect("write outside");
+    symlink(
+        &outside_img,
+        hsi.cfg_root.join(format!("boot/initrd.img-{ver}")),
+    )
+    .expect("symlink initrd");
+    assert_eq!(
+        op.execute(&json!({ "kernel_version": ver }), &hsi.ctx)
+            .await
+            .expect_err("symlink initrd rejected")
+            .code,
+        ErrorCode::BackupFailed
+    );
+
+    // Rollback rejects tampered initramfs_rel_path
+    let bad_handle = json!({
+        "pre_rebuild_backup_id": Uuid::new_v4(),
+        "kernel_version": ver,
+        "initramfs_rel_path": "etc/passwd",
+    });
+    assert_eq!(
+        op.rollback(&bad_handle, &h.ctx)
+            .await
+            .expect_err("tampered rel path rejected")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+}

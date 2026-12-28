@@ -561,6 +561,7 @@ dependencies = [
  "async-trait",
  "ld-agent-protocol",
  "ld-backup",
+ "ld-collectors",
  "ld-config",
  "ld-domain",
  "serde",

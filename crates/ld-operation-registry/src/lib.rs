@@ -16,6 +16,10 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod phase4_ops;
+
+use phase4_ops::{BootInitramfsRebuildOp, FileApplyConfigEditOp, FileApplyFstabEditOp};
+
 /// Explicitly prohibited generic execution operation IDs (ADR-003, TDD §8.2).
 pub const PROHIBITED_OPERATIONS: &[&str] = &[
     "shell.run",
@@ -31,6 +35,8 @@ const ALLOWED_BINARIES: &[&str] = &[
     "/usr/bin/dnf",
     "/usr/bin/resolvectl",
     "/usr/bin/nscd",
+    "/usr/sbin/update-initramfs",
+    "/usr/bin/dracut",
 ];
 
 /// Polkit action IDs aligned with `packaging/polkit/org.linuxdoctor.agent.policy`.
@@ -39,6 +45,8 @@ pub const POLKIT_SERVICE_CONTROL: &str = "org.linuxdoctor.agent.service-control"
 pub const POLKIT_PACKAGE_REPAIR: &str = "org.linuxdoctor.agent.package-repair";
 /// Polkit action ID for scoped config backup/restore operations.
 pub const POLKIT_STORAGE_RECOVERY: &str = "org.linuxdoctor.agent.storage-recovery";
+/// Polkit action ID for boot-critical recovery operations (`fstab` edits, initramfs rebuilds).
+pub const POLKIT_BOOT_REPAIR: &str = "org.linuxdoctor.agent.boot-repair";
 
 /// Idempotency classification required for every compiled operation (`ADR-003`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,27 +339,89 @@ pub enum AllowlistedConfigId {
     NsswitchConf,
     /// `etc/wireplumber/wireplumber.conf`
     WireplumberConf,
+    /// `etc/ld.so.conf`
+    LdSoConf,
 }
 
 impl AllowlistedConfigId {
-    fn as_str(self) -> &'static str {
+    /// Returns the canonical `snake_case` identifier string.
+    pub fn as_str(self) -> &'static str {
         match self {
             Self::ResolvedConf => "resolved_conf",
             Self::Fstab => "fstab",
             Self::Hosts => "hosts",
             Self::NsswitchConf => "nsswitch_conf",
             Self::WireplumberConf => "wireplumber_conf",
+            Self::LdSoConf => "ld_so_conf",
         }
     }
 
-    fn relative_path(self) -> &'static str {
+    /// Returns the fixed relative path under `config_root`.
+    pub fn relative_path(self) -> &'static str {
         match self {
             Self::ResolvedConf => "etc/systemd/resolved.conf",
             Self::Fstab => "etc/fstab",
             Self::Hosts => "etc/hosts",
             Self::NsswitchConf => "etc/nsswitch.conf",
             Self::WireplumberConf => "etc/wireplumber/wireplumber.conf",
+            Self::LdSoConf => "etc/ld.so.conf",
         }
+    }
+
+    /// Returns the canonical absolute configuration file path.
+    pub fn absolute_path(self) -> &'static str {
+        match self {
+            Self::ResolvedConf => "/etc/systemd/resolved.conf",
+            Self::Fstab => "/etc/fstab",
+            Self::Hosts => "/etc/hosts",
+            Self::NsswitchConf => "/etc/nsswitch.conf",
+            Self::WireplumberConf => "/etc/wireplumber/wireplumber.conf",
+            Self::LdSoConf => "/etc/ld.so.conf",
+        }
+    }
+}
+
+/// Configuration identifiers editable via `file.apply_config_edit` (`storage-recovery`).
+///
+/// Structurally excludes `fstab` (handled separately by `file.apply_fstab_edit` under
+/// `boot-repair`), `resolv.conf`, and `wireplumber_conf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditableConfigId {
+    /// `etc/hosts`
+    Hosts,
+    /// `etc/nsswitch.conf`
+    NsswitchConf,
+    /// `etc/systemd/resolved.conf`
+    ResolvedConf,
+    /// `etc/ld.so.conf`
+    LdSoConf,
+}
+
+impl EditableConfigId {
+    /// Converts to the broader [`AllowlistedConfigId`].
+    pub fn to_allowlisted(self) -> AllowlistedConfigId {
+        match self {
+            Self::Hosts => AllowlistedConfigId::Hosts,
+            Self::NsswitchConf => AllowlistedConfigId::NsswitchConf,
+            Self::ResolvedConf => AllowlistedConfigId::ResolvedConf,
+            Self::LdSoConf => AllowlistedConfigId::LdSoConf,
+        }
+    }
+
+    /// Returns the canonical `snake_case` identifier string.
+    pub fn as_str(self) -> &'static str {
+        self.to_allowlisted().as_str()
+    }
+
+    /// Returns the fixed relative path under `config_root`.
+    pub fn relative_path(self) -> &'static str {
+        self.to_allowlisted().relative_path()
+    }
+
+    /// Returns the canonical absolute configuration file path.
+    pub fn absolute_path(self) -> &'static str {
+        self.to_allowlisted().absolute_path()
     }
 }
 
@@ -441,7 +511,7 @@ impl OperationRegistry {
         Self::default()
     }
 
-    /// Creates a registry populated with all 8 canonical TDD §8.2 operations.
+    /// Creates a registry populated with all 11 canonical TDD §8.2 and Phase 4 operations.
     ///
     /// # Panics
     ///
@@ -465,11 +535,16 @@ impl OperationRegistry {
             }),
             Arc::new(FileBackupConfigOp),
             Arc::new(FileRestoreConfigBackupOp),
+            Arc::new(FileApplyConfigEditOp),
+            Arc::new(FileApplyFstabEditOp),
+            Arc::new(BootInitramfsRebuildOp {
+                executor: executor.clone(),
+            }),
             Arc::new(FlushDnsCacheOp { executor }),
         ])
     }
 
-    /// Creates a registry populated strictly with the 4 offline root-agent operations.
+    /// Creates a registry populated strictly with the 7 offline root-agent operations.
     ///
     /// # Panics
     ///
@@ -478,6 +553,11 @@ impl OperationRegistry {
         Self::from_built_in(vec![
             Arc::new(FileBackupConfigOp),
             Arc::new(FileRestoreConfigBackupOp),
+            Arc::new(FileApplyConfigEditOp),
+            Arc::new(FileApplyFstabEditOp),
+            Arc::new(BootInitramfsRebuildOp {
+                executor: executor.clone(),
+            }),
             Arc::new(SystemServiceRestartOp {
                 executor: executor.clone(),
             }),
@@ -577,13 +657,31 @@ impl OperationRegistry {
         args: &Value,
     ) -> Result<OperationMetadata, AppError> {
         let op = self.get(operation_id)?;
-        validate_safe_strings(args)?;
+        validate_safe_strings_for_op(operation_id, args)?;
         op.validate_arguments(args)?;
         Ok(op.metadata())
     }
 }
 
-fn validate_safe_strings(value: &Value) -> Result<(), AppError> {
+fn validate_safe_strings_for_op(operation_id: &str, args: &Value) -> Result<(), AppError> {
+    let exempt_proposed_content = matches!(
+        operation_id,
+        "file.apply_config_edit" | "file.apply_fstab_edit"
+    );
+    if exempt_proposed_content && let Value::Object(map) = args {
+        for (k, v) in map {
+            validate_safe_strings(&Value::String(k.clone()))?;
+            if k == "proposed_content" && v.is_string() {
+                continue;
+            }
+            validate_safe_strings(v)?;
+        }
+        return Ok(());
+    }
+    validate_safe_strings(args)
+}
+
+pub(crate) fn validate_safe_strings(value: &Value) -> Result<(), AppError> {
     match value {
         Value::String(s)
             if s.contains("..")
@@ -612,7 +710,7 @@ fn validate_safe_strings(value: &Value) -> Result<(), AppError> {
     Ok(())
 }
 
-fn parse_strict<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T, AppError> {
+pub(crate) fn parse_strict<T: for<'de> Deserialize<'de>>(args: &Value) -> Result<T, AppError> {
     validate_safe_strings(args)?;
     serde_json::from_value(args.clone()).map_err(|_| {
         op_error(
@@ -1485,7 +1583,7 @@ impl RepairOperation for FlushDnsCacheOp {
     }
 }
 
-fn op_error(code: ErrorCode, message: &str) -> AppError {
+pub(crate) fn op_error(code: ErrorCode, message: &str) -> AppError {
     AppError {
         code,
         message: redact_text(message).0,
@@ -1656,6 +1754,9 @@ mod tests {
         assert_eq!(
             offline.ids(),
             vec![
+                "boot.initramfs.rebuild",
+                "file.apply_config_edit",
+                "file.apply_fstab_edit",
                 "file.backup_config",
                 "file.restore_config_backup",
                 "network.dns.flush_cache",
