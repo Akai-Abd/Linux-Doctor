@@ -1,9 +1,9 @@
 //! Unprivileged application service orchestrating platform discovery, scans, storage, and reporting.
 
 use crate::dto::{
-    AppSnapshotDto, CorrelationReportVm, KnowledgeSearchResponseVm, RecommendationsReportVm,
-    RepairApprovalDto, RepairReviewDto, RepairTransactionDto, ReportPreviewDto, ScanRunDto,
-    TrustedKeyDto,
+    AppSnapshotDto, CorrelationReportVm, FindingDetailDto, KnowledgeSearchResponseVm,
+    RecommendationsReportVm, RepairApprovalDto, RepairReviewDto, RepairTransactionDto,
+    ReportPreviewDto, ScanRunDto, TrustedKeyDto,
 };
 use crate::recommendations::build_recommendations;
 use crate::screens::{
@@ -200,17 +200,48 @@ impl AppService {
             }
             ScanProfile::FullReadOnly => Vec::new(),
         };
-        let request = ScanRequest {
-            profile_id: None,
-            scope: ScanScope {
-                categories,
-                device_ids: Vec::new(),
-            },
-            requested_collectors: Vec::new(),
-            timeout_ms,
-            include_sensitive_local_evidence: false,
-            allow_network_probes: false,
-        };
+        let request = readonly_scan_request(categories, timeout_ms);
+        self.run_readonly_scan(&request, cancel).await
+    }
+
+    /// Runs a read-only diagnostic scan scoped to the requested snake-case category IDs.
+    ///
+    /// An empty `categories` slice delegates to [`ScanProfile::FullReadOnly`].
+    /// Unrecognized category names fail closed with [`ErrorCode::InvalidArgument`].
+    pub async fn run_categories_scan(
+        &self,
+        categories: &[String],
+        timeout_ms: u64,
+        cancel: Option<&CancellationHandle>,
+    ) -> AsyncActionState<ScanRunDto> {
+        if categories.is_empty() {
+            return self
+                .run_profile_scan(ScanProfile::FullReadOnly, timeout_ms, cancel)
+                .await;
+        }
+
+        let mut parsed_categories = Vec::with_capacity(categories.len());
+        for raw in categories {
+            let trimmed = raw.trim();
+            match serde_json::from_value::<DiagnosticCategory>(serde_json::Value::String(
+                trimmed.to_owned(),
+            )) {
+                Ok(category) => parsed_categories.push(category),
+                Err(_) => {
+                    return AsyncActionState::Failure {
+                        error: SafeUiError::new(
+                            ErrorCode::InvalidArgument,
+                            format!("Unknown diagnostic category: '{trimmed}'."),
+                            false,
+                            Some("Provide valid snake_case diagnostic category IDs."),
+                            "ld-app-service",
+                        ),
+                    };
+                }
+            }
+        }
+
+        let request = readonly_scan_request(parsed_categories, timeout_ms);
         self.run_readonly_scan(&request, cancel).await
     }
 
@@ -356,6 +387,49 @@ impl AppService {
             report_preview,
             running_as_root: is_running_as_root(),
         }))
+    }
+
+    /// Loads a redacted [`FindingDetailDto`] for `finding_id` from the latest persisted scan.
+    ///
+    /// Returns `Ok(None)` when no scan exists yet or when `finding_id` is not present in the
+    /// latest scan.
+    ///
+    /// # Errors
+    ///
+    /// Returns a safe [`SafeUiError`] if local storage queries fail.
+    pub async fn load_finding_detail(
+        &self,
+        finding_id: &str,
+    ) -> Result<Option<FindingDetailDto>, SafeUiError> {
+        let Some(latest) = self
+            .storage
+            .list_scans(1)
+            .await
+            .map_err(SafeUiError::from_app_error)?
+            .into_iter()
+            .next()
+        else {
+            return Ok(None);
+        };
+
+        let findings = self
+            .storage
+            .list_findings(latest.id)
+            .await
+            .map_err(SafeUiError::from_app_error)?;
+        let Some(finding) = findings.iter().find(|f| f.id.to_string() == finding_id) else {
+            return Ok(None);
+        };
+
+        let evidence = self
+            .storage
+            .list_evidence(latest.id)
+            .await
+            .map_err(SafeUiError::from_app_error)?;
+        let ev_map: HashMap<String, &_> =
+            evidence.iter().map(|ev| (ev.id.to_string(), ev)).collect();
+
+        Ok(Some(finding_to_detail(finding, &ev_map)))
     }
 
     /// Builds a redacted report preview for `scan_id` (or the latest scan when `None`).
@@ -920,6 +994,20 @@ impl AppService {
     }
 }
 
+fn readonly_scan_request(categories: Vec<DiagnosticCategory>, timeout_ms: u64) -> ScanRequest {
+    ScanRequest {
+        profile_id: None,
+        scope: ScanScope {
+            categories,
+            device_ids: Vec::new(),
+        },
+        requested_collectors: Vec::new(),
+        timeout_ms,
+        include_sensitive_local_evidence: false,
+        allow_network_probes: false,
+    }
+}
+
 fn build_rules(
     categories: &[DiagnosticCategory],
 ) -> Result<Vec<Arc<dyn DiagnosticRule>>, SafeUiError> {
@@ -1431,5 +1519,210 @@ mod tests {
             privileged_exec_timeout(),
             std::time::Duration::from_secs(130)
         );
+    }
+
+    struct TempFixtureRoot(PathBuf);
+
+    impl TempFixtureRoot {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ld-app-service-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temp fixture dir");
+            Self(dir)
+        }
+
+        fn write(&self, rel: &str, content: &str) {
+            let target = self.0.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).expect("create parent dirs");
+            }
+            std::fs::write(target, content).expect("write fixture file");
+        }
+    }
+
+    impl Drop for TempFixtureRoot {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ubuntu_fixture(label: &str) -> TempFixtureRoot {
+        let root = TempFixtureRoot::new(label);
+        root.write(
+            "etc/os-release",
+            "ID=ubuntu\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n",
+        );
+        root.write("proc/sys/kernel/osrelease", "6.8.0-generic\n");
+        root.write("run/systemd/system/.keep", "");
+        root
+    }
+
+    #[tokio::test]
+    async fn run_categories_scan_with_empty_slice_runs_full_readonly_scan() {
+        let root = ubuntu_fixture("empty-categories");
+        let service =
+            AppService::open_in_memory(root.0.clone(), "x86_64").expect("open in-memory service");
+
+        let full_dto = match service
+            .run_profile_scan(ScanProfile::FullReadOnly, 5_000, None)
+            .await
+        {
+            AsyncActionState::Success { data } => data,
+            other => panic!("expected FullReadOnly success, got {other:?}"),
+        };
+
+        let empty_dto = match service.run_categories_scan(&[], 5_000, None).await {
+            AsyncActionState::Success { data } => data,
+            other => panic!("expected empty-categories scan success, got {other:?}"),
+        };
+
+        assert_eq!(
+            empty_dto.summary.collectors_total,
+            full_dto.summary.collectors_total
+        );
+        assert!(empty_dto.summary.collectors_total > 2);
+    }
+
+    #[tokio::test]
+    async fn run_categories_scan_with_valid_categories_scopes_scan() {
+        let root = ubuntu_fixture("scoped-categories");
+        let service =
+            AppService::open_in_memory(root.0.clone(), "x86_64").expect("open in-memory service");
+
+        let full_dto = match service
+            .run_profile_scan(ScanProfile::FullReadOnly, 5_000, None)
+            .await
+        {
+            AsyncActionState::Success { data } => data,
+            other => panic!("expected FullReadOnly success, got {other:?}"),
+        };
+
+        let scoped_dto = match service
+            .run_categories_scan(
+                &["system".to_owned(), " cpu_memory ".to_owned()],
+                5_000,
+                None,
+            )
+            .await
+        {
+            AsyncActionState::Success { data } => data,
+            other => panic!("expected scoped scan success, got {other:?}"),
+        };
+
+        assert!(scoped_dto.summary.collectors_total > 0);
+        assert!(scoped_dto.summary.collectors_total < full_dto.summary.collectors_total);
+    }
+
+    #[tokio::test]
+    async fn run_categories_scan_with_invalid_category_returns_failure() {
+        let service = AppService::open_in_memory(PathBuf::from("/nonexistent"), "x86_64")
+            .expect("open in-memory service");
+
+        match service
+            .run_categories_scan(&["bogus".to_owned()], 5_000, None)
+            .await
+        {
+            AsyncActionState::Failure { error } => {
+                assert_eq!(error.code, ErrorCode::InvalidArgument);
+            }
+            other => panic!("expected Failure on bogus category, got {other:?}"),
+        }
+
+        match service
+            .run_categories_scan(&["system".to_owned(), "bogus".to_owned()], 5_000, None)
+            .await
+        {
+            AsyncActionState::Failure { error } => {
+                assert_eq!(error.code, ErrorCode::InvalidArgument);
+            }
+            other => panic!("expected Failure on mixed invalid category, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn load_finding_detail_handles_empty_missing_and_matching_finding() {
+        let service = AppService::open_in_memory(PathBuf::from("/nonexistent"), "x86_64")
+            .expect("open in-memory service");
+
+        let empty = service
+            .load_finding_detail("does-not-exist")
+            .await
+            .expect("query empty db");
+        assert!(empty.is_none());
+
+        let scan_id = ScanId::new();
+        let now = UnixMillis(1_760_000_000_000);
+        let summary = ScanSummary {
+            id: scan_id,
+            status: ScanStatus::Completed,
+            started_at: now,
+            completed_at: Some(now),
+            collectors_total: 1,
+            collectors_completed: 1,
+            findings_total: 1,
+            errors_total: 0,
+        };
+        service
+            .storage
+            .create_scan(&summary)
+            .await
+            .expect("create scan");
+        let ev = Evidence {
+            id: EvidenceId::new(),
+            scan_id,
+            collector_id: "system.cpu_memory".to_owned(),
+            key: "memory.available_kib".to_owned(),
+            value: json!(65_536),
+            unit: Some("KiB".to_owned()),
+            observed_at: now,
+            source: EvidenceSource::Procfs,
+            redaction: RedactionLevel::Public,
+        };
+        service
+            .storage
+            .save_evidence(std::slice::from_ref(&ev))
+            .await
+            .expect("save evidence");
+        let mut finding = sample_finding(
+            scan_id,
+            "system.memory.low_available",
+            "Low available memory",
+            Severity::High,
+            vec![ev.id],
+            "low_mem",
+            now,
+        );
+        finding.explanation = "Observed under /home/alice during test.".to_owned();
+        let finding_id = finding.id;
+        service
+            .storage
+            .save_findings(&[finding])
+            .await
+            .expect("save finding");
+        service
+            .storage
+            .finish_scan(&summary)
+            .await
+            .expect("finish scan");
+
+        let missing = service
+            .load_finding_detail("missing-id")
+            .await
+            .expect("query missing id");
+        assert!(missing.is_none());
+
+        let found = service
+            .load_finding_detail(&finding_id.to_string())
+            .await
+            .expect("query matching id")
+            .expect("expected finding detail");
+        assert_eq!(found.header.id, finding_id.to_string());
+        assert_eq!(found.evidence.len(), 1);
+        assert_eq!(found.evidence[0].id, ev.id.to_string());
+        assert!(!found.explanation.contains("/home/alice"));
     }
 }
