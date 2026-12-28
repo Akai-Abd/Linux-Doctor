@@ -1652,10 +1652,7 @@ mod tests {
         assert_eq!(empty_snapshot.recommendations.catalog_playbooks_total, 3);
 
         assert_eq!(
-            chained_snapshot
-                .recommendations
-                .chain_recommendations
-                .len(),
+            chained_snapshot.recommendations.chain_recommendations.len(),
             1
         );
         assert_eq!(

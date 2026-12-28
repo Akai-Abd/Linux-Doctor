@@ -13,8 +13,8 @@ use ld_agent_protocol::{
 use ld_app_service::{
     AppService, ApprovalGateResult, AsyncActionState, CancellationHandle, CorrelationReportVm,
     KnowledgeSourceKind, MetricDisplay, ProgressState, RecommendationCompatibility,
-    RecommendationsReportVm, RepairApprovalDto, SamplingMode, ScanProfile, ScreenId,
-    TrustedKeyDto, evaluate_repair_approval, is_running_as_root_from_status, repair_outcome_label,
+    RecommendationsReportVm, RepairApprovalDto, SamplingMode, ScanProfile, ScreenId, TrustedKeyDto,
+    evaluate_repair_approval, is_running_as_root_from_status, repair_outcome_label,
     required_confirmation_phrase, result_status_label, risk_display, severity_display,
     transaction_outcome_label,
 };
