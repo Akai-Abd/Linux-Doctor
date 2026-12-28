@@ -10,6 +10,7 @@ mod recommendations;
 pub mod screens;
 pub mod service;
 pub mod state;
+mod trust;
 
 pub use dto::{
     AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CorrelationChainVm, CorrelationReportVm,
@@ -36,3 +37,4 @@ pub use state::{
     ApprovalGateResult, AsyncActionState, CancellationHandle, ProgressState, SafeUiError,
     evaluate_repair_approval,
 };
+pub use trust::{RepairPathsConfig, TrustStoreConfig};
