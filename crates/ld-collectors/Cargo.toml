@@ -25,5 +25,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 name = "phase2_probes_vm_client"
 path = "../../tests/vm/phase2_probes_vm_client.rs"
 
+[[example]]
+name = "phase4_probes_vm_client"
+path = "../../tests/vm/phase4_probes_vm_client.rs"
+
 [lints]
 workspace = true

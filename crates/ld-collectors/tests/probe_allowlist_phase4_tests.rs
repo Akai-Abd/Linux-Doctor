@@ -19,6 +19,7 @@ fn make_request(program: &'static str, args: &[&str]) -> ProbeRequest {
 #[test]
 fn phase4_binaries_are_in_read_only_allowlist() {
     for binary in [
+        "/usr/sbin/dkms",
         "/usr/bin/dkms",
         "/usr/bin/bootctl",
         "/usr/bin/efibootmgr",
@@ -36,6 +37,7 @@ fn phase4_binaries_are_in_read_only_allowlist() {
 #[test]
 fn allows_expected_read_only_phase4_probe_invocations() {
     let valid_cases: &[(&'static str, &[&str])] = &[
+        ("/usr/sbin/dkms", &["status"]),
         ("/usr/bin/dkms", &["status"]),
         ("/usr/bin/bootctl", &["status", "--no-pager"]),
         ("/usr/bin/bootctl", &["list", "--no-pager"]),
@@ -67,6 +69,10 @@ fn allows_expected_read_only_phase4_probe_invocations() {
 #[test]
 fn rejects_mutating_and_disallowed_phase4_probe_arguments() {
     let invalid_cases: &[(&'static str, &[&str])] = &[
+        ("/usr/sbin/dkms", &["install", "nvidia/1.0"]),
+        ("/usr/sbin/dkms", &["remove", "x"]),
+        ("/usr/sbin/dkms", &[]),
+        ("/usr/sbin/dkms", &["status", "--all"]),
         ("/usr/bin/dkms", &["install", "nvidia/1.0"]),
         ("/usr/bin/dkms", &["remove", "x"]),
         ("/usr/bin/dkms", &[]),
@@ -104,6 +110,7 @@ fn rejects_mutating_and_disallowed_phase4_probe_arguments() {
 #[test]
 fn rejects_mutating_capture_version_args_for_phase4_binaries() {
     let cases: &[(&'static str, &[&str], &'static [&'static str])] = &[
+        ("/usr/sbin/dkms", &["status"], &["install", "nvidia/1.0"]),
         ("/usr/bin/dkms", &["status"], &["install", "nvidia/1.0"]),
         ("/usr/bin/bootctl", &["status", "--no-pager"], &["install"]),
         ("/usr/bin/efibootmgr", &[], &["-c"]),
