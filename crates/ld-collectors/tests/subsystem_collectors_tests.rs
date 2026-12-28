@@ -11,7 +11,9 @@ use ld_collectors::packages::{
     PackageManagerAdapter, PackagesCollector, STALE_APT_METADATA_SECONDS,
     UnsupportedPackageAdapter, build_unsupported_adapters, validate_package_name,
 };
-use ld_collectors::probe::{ProbeOutput, ProbeRequest, ProbeRunner, ProbeStatus};
+use ld_collectors::probe::{
+    ProbeOutput, ProbeRequest, ProbeRunner, ProbeStatus, validate_probe_request,
+};
 use ld_collectors::services_logs::{MAX_JOURNAL_LINES, ServicesCollector};
 use ld_collectors::{Collector, CollectorContext};
 use ld_domain::{
@@ -136,6 +138,12 @@ impl RecordingProbeRunner {
 #[async_trait]
 impl ProbeRunner for RecordingProbeRunner {
     async fn run(&self, request: ProbeRequest) -> ProbeOutput {
+        if let Err(reason) = validate_probe_request(&request) {
+            panic!(
+                "invalid probe request for {} {:?}: {reason}",
+                request.program, request.args
+            );
+        }
         self.calls.lock().unwrap().push(request.clone());
         (self.handler)(&request)
     }

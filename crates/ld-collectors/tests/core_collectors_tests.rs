@@ -4,7 +4,9 @@ use async_trait::async_trait;
 use ld_collectors::audio::AudioCollector;
 use ld_collectors::cpu_memory::CpuMemoryCollector;
 use ld_collectors::hardware::HardwareCollector;
-use ld_collectors::probe::{ProbeOutput, ProbeRequest, ProbeRunner, ProbeStatus};
+use ld_collectors::probe::{
+    ProbeOutput, ProbeRequest, ProbeRunner, ProbeStatus, validate_probe_request,
+};
 use ld_collectors::storage::{
     FilesystemRepairPrecondition, StorageCollector, check_filesystem_repair_preconditions,
 };
@@ -177,6 +179,12 @@ fn probe_status(
 #[async_trait]
 impl ProbeRunner for MockProbeRunner {
     async fn run(&self, request: ProbeRequest) -> ProbeOutput {
+        if let Err(reason) = validate_probe_request(&request) {
+            panic!(
+                "invalid probe request for {} {:?}: {reason}",
+                request.program, request.args
+            );
+        }
         self.recorded
             .lock()
             .unwrap()

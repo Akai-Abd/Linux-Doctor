@@ -561,7 +561,7 @@ impl AptDpkgAdapter {
                     dpkg_query,
                     vec![
                         "-W".to_owned(),
-                        "-f=${Package}\t${db:Status-Want}\t${db:Status-Status}\n".to_owned(),
+                        "-f=${Package}\\t${db:Status-Want}\\t${db:Status-Status}\\n".to_owned(),
                     ],
                     None,
                     started,
