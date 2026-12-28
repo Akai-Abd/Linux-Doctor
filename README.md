@@ -192,7 +192,8 @@ All canonical specifications and coverage-verified implementation plans live dir
 | [Linux-Doctor-SAD.md](Linux-Doctor-SAD.md) | Software Architecture Document (`LD-SAD-001` v1.0) — trust boundaries, crates, IPC, events, ADRs, deployment |
 | [Linux-Doctor-SRS.md](Linux-Doctor-SRS.md) | Software Requirements Specification (`LD-SRS-001` v1.0) — 314 normative IDs (`FR`, `NFR`, `ARCH`, `API`, `UI`, `EPIC`, `TASK`, `TC`) |
 | [Linux-Doctor-TDD.md](Linux-Doctor-TDD.md) | Technical Design Document (`LD-TDD-001` v1.0) — Rust contracts, migrations `0001`–`0003`, QML tree, fault injection |
-| [AGENTS.md](AGENTS.md) | Engineering rules, workflow standards, and mandatory documentation update policy |
+| [AGENTS.md](AGENTS.md) | Repo-specific AI agent rules, canonical checks, and mandatory documentation update policy |
+| [docs/ai-engineering-guide.md](docs/ai-engineering-guide.md) | General Superpowers-driven engineering guide and task request template |
 | [docs/adr/](docs/adr/) | Canonical ADRs (`ADR-001`–`ADR-012`) resolving all cross-spec conflicts |
 | [CHANGELOG.md](CHANGELOG.md) | Keep a Changelog history (`[Unreleased]`) |
 
