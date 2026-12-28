@@ -485,7 +485,7 @@ fn read_block_devices(root: &Path, max_bytes: usize) -> BlockDeviceInfo {
                     luks_detected = true;
                 }
             }
-        } else if !name.starts_with("zram") && is_safe_device_name(&name) {
+        } else if !is_non_smart_device(&name) && is_safe_device_name(&name) {
             physical_names.push(name.clone());
         }
 
@@ -581,9 +581,7 @@ fn merge_lsblk_devices(stdout: &str, physical_names: &mut Vec<String>) {
             continue;
         };
         if dev_type == Some("disk")
-            && !name.starts_with("loop")
-            && !name.starts_with("ram")
-            && !name.starts_with("zram")
+            && !is_non_smart_device(name)
             && is_safe_device_name(name)
             && !physical_names.iter().any(|existing| existing == name)
         {
@@ -920,6 +918,19 @@ fn read_bool_flag(path: &Path, max_bytes: usize) -> Option<bool> {
     }
 }
 
+fn is_indexed_device(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_non_smart_device(name: &str) -> bool {
+    name.starts_with("zram")
+        || name.starts_with("loop")
+        || name.starts_with("ram")
+        || is_indexed_device(name, "fd")
+        || is_indexed_device(name, "sr")
+}
+
 fn is_safe_device_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
@@ -1012,5 +1023,23 @@ mod tests {
             "a12345678-1234-1234-1234-123456789abc"
         );
         assert_eq!(redact_uuids("vg0-root"), "vg0-root");
+    }
+
+    #[test]
+    fn non_smart_device_filter_skips_virtual_floppy_and_optical_devices() {
+        for skipped in ["zram0", "loop0", "ram0", "fd0", "fd1", "fd12", "sr0", "sr1"] {
+            assert!(
+                is_non_smart_device(skipped),
+                "expected {skipped} to be filtered from SMART probing"
+            );
+        }
+        for physical in [
+            "sda", "vda", "vdb", "nvme0n1", "mmcblk0", "fd", "fda", "sr", "srx", "sra",
+        ] {
+            assert!(
+                !is_non_smart_device(physical),
+                "expected {physical} not to be treated as non-SMART"
+            );
+        }
     }
 }

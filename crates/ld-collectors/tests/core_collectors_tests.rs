@@ -1093,3 +1093,91 @@ async fn storage_collector_ranks_smart_blind_spots_over_available() {
         "hardware_failure"
     );
 }
+
+#[tokio::test]
+async fn storage_collector_skips_floppy_and_optical_devices_for_smart_probing() {
+    let root = TempRoot::new("storage-skip-fd-sr");
+    let _ = seed_storage_fixture(&root);
+    root.write("sys/block/vda/size", "10485760\n");
+    root.write("sys/block/vdb/size", "20971520\n");
+    root.write("sys/block/fd0/size", "8\n");
+    root.write("sys/block/fd0/removable", "1\n");
+    root.write("sys/block/sr0/size", "2097152\n");
+    root.write("sys/block/sr0/removable", "1\n");
+    root.write("sys/block/sr0/ro", "1\n");
+    root.write("sys/block/sr1/size", "2097152\n");
+    root.write("sys/block/zram0/size", "524288\n");
+    root.write("usr/bin/lsblk", "");
+    root.write("usr/sbin/smartctl", "");
+    root.write("usr/sbin/nvme", "");
+
+    let lsblk_json = json!({
+        "blockdevices": [
+            { "name": "loop0", "type": "loop", "size": 1024 },
+            { "name": "fd0", "type": "disk", "size": 4096 },
+            { "name": "fd1", "type": "disk", "size": 4096 },
+            { "name": "sr0", "type": "rom", "size": 1_073_741_312 },
+            { "name": "vda", "type": "disk", "size": 5_368_709_120_u64 },
+            { "name": "vdc", "type": "disk", "size": 5_368_709_120_u64 },
+            { "name": "zram0", "type": "disk", "size": 268_435_456 }
+        ]
+    })
+    .to_string();
+
+    let runner = Arc::new(MockProbeRunner::new(vec![
+        ("/usr/bin/lsblk -J -b".to_owned(), probe_ok(&lsblk_json)),
+        (
+            "/usr/sbin/smartctl".to_owned(),
+            probe_ok(r#"{"smart_status":{"passed":true}}"#),
+        ),
+        (
+            "/usr/sbin/nvme".to_owned(),
+            probe_ok(r#"{"critical_warning":0}"#),
+        ),
+    ]));
+
+    let evidence = StorageCollector::with_probe_runner(&root.0, 64 * 1024, runner.clone())
+        .collect(&req(DiagnosticCategory::Storage), &ctx())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        find_ev(&evidence, "storage.smart_status").value,
+        "available"
+    );
+
+    let devices = find_ev(&evidence, "storage.block_devices")
+        .value
+        .as_array()
+        .unwrap();
+    let device_names: Vec<&str> = devices
+        .iter()
+        .map(|d| d["name"].as_str().unwrap())
+        .collect();
+    for expected in ["sda", "nvme0n1", "vda", "vdb", "fd0", "sr0", "sr1", "zram0"] {
+        assert!(
+            device_names.contains(&expected),
+            "expected {expected} in storage.block_devices, got {device_names:?}"
+        );
+    }
+    assert!(!device_names.contains(&"loop0"));
+    assert!(!device_names.contains(&"ram0"));
+
+    let calls = runner.calls();
+    for skipped in ["fd0", "fd1", "sr0", "sr1", "loop0", "ram0", "zram0"] {
+        let dev_path = format!("/dev/{skipped}");
+        assert!(
+            !calls.iter().any(|(_, args)| args.contains(&dev_path)),
+            "unexpected SMART probe for non-SMART device {skipped}: {calls:?}"
+        );
+    }
+    for probed in ["sda", "vda", "vdb", "vdc"] {
+        assert!(
+            calls.iter().any(|(bin, args)| bin == "/usr/sbin/smartctl"
+                && args == &["-H", "-j", &format!("/dev/{probed}")]),
+            "expected smartctl call for {probed}, got {calls:?}"
+        );
+    }
+    assert!(calls.iter().any(|(bin, args)| bin == "/usr/sbin/nvme"
+        && args == &["smart-log", "/dev/nvme0n1", "-o", "json"]));
+}
