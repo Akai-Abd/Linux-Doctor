@@ -42,5 +42,9 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 name = "gui_vertical_slice_tests"
 path = "../../tests/integration/gui_vertical_slice_tests.rs"
 
+[[example]]
+name = "polkit_vm_client"
+path = "../../tests/vm/polkit_vm_client.rs"
+
 [lints]
 workspace = true
