@@ -11,13 +11,14 @@ Frame {
     property bool requiresTypedConfirmation: false
     property string requiredPhrase: ""
     property bool requiresSeparateStep: true
+    property bool canExecute: false
     property bool acknowledged: false
     property string typedPhrase: ""
     signal approvalSubmitted(bool acknowledged, string typedPhrase)
 
     readonly property bool needsPhrase: requiresTypedConfirmation || requiredPhrase !== ""
     readonly property bool phraseSatisfied: !needsPhrase || (requiredPhrase !== "" && typedPhrase.trim() === requiredPhrase)
-    readonly property bool canApprove: (!requiresSeparateStep || acknowledged) && phraseSatisfied
+    readonly property bool canApprove: canExecute && (!requiresSeparateStep || acknowledged) && phraseSatisfied
 
     function resetConfirmation() {
         acknowledged = false
@@ -40,6 +41,7 @@ Frame {
         CheckBox {
             text: qsTr("I have reviewed the exact steps, risk, and backup limitations.")
             checked: footer.acknowledged
+            enabled: footer.canExecute
             activeFocusOnTab: true
             onToggled: footer.acknowledged = checked
             Accessible.name: qsTr("Acknowledge repair plan review")
@@ -64,7 +66,7 @@ Frame {
         TextField {
             id: phraseField
             visible: footer.needsPhrase
-            enabled: footer.requiredPhrase !== ""
+            enabled: footer.canExecute && footer.requiredPhrase !== ""
             text: footer.typedPhrase
             placeholderText: footer.requiredPhrase
             activeFocusOnTab: true
