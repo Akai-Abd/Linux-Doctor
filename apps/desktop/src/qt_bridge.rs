@@ -9,8 +9,9 @@ use cxx_qt::casting::Upcast;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QQmlEngine, QString, QUrl};
 use ld_app_service::{
-    AppService, AsyncActionState, CancellationHandle, ProgressState, RepairApprovalDto,
-    RepairPathsConfig, RepairProgressScreenDto, SafeUiError, ScreenId, default_db_path,
+    AppService, AppSnapshotDto, AsyncActionState, CancellationHandle, ProgressState,
+    RepairApprovalDto, RepairPathsConfig, RepairProgressScreenDto, SafeUiError, ScreenId,
+    default_db_path,
 };
 use std::future::Future;
 use std::path::PathBuf;
@@ -22,6 +23,13 @@ use tokio::sync::mpsc;
 const DEFAULT_SCAN_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_SEARCH_LIMIT: usize = 10;
 const QML_MAIN_URL: &str = "qrc:/qt/qml/org/linuxdoctor/desktop/qml/Main.qml";
+const QT_RUNTIME_STATUS: &str = "Native Qt 6/QML desktop UI active via cxx-qt bridge.";
+
+pub(crate) fn shell_from_snapshot(snapshot: &AppSnapshotDto) -> DesktopShellViewModel {
+    let mut shell = DesktopShellViewModel::from_snapshot(snapshot);
+    QT_RUNTIME_STATUS.clone_into(&mut shell.settings.ui_runtime_status);
+    shell
+}
 
 #[cxx_qt::bridge]
 mod ffi {
@@ -628,7 +636,7 @@ async fn run_repair_background(
 
     let snapshot_result = match service.load_snapshot().await {
         Ok(snapshot) => {
-            let shell = DesktopShellViewModel::from_snapshot(&snapshot);
+            let shell = shell_from_snapshot(&snapshot);
             serde_json::to_string(&shell)
                 .map(|json| (shell, json))
                 .map_err(|_| "Failed to serialize updated desktop snapshot.".to_owned())
@@ -663,7 +671,7 @@ impl ffi::LinuxDoctorBridge {
             };
             match service.load_snapshot().await {
                 Ok(snapshot) => {
-                    let shell = DesktopShellViewModel::from_snapshot(&snapshot);
+                    let shell = shell_from_snapshot(&snapshot);
                     let Ok(json) = serde_json::to_string(&shell) else {
                         queue_error_if_latest(
                             &qt_thread,
@@ -855,7 +863,7 @@ impl ffi::LinuxDoctorBridge {
             {
                 AsyncActionState::Success { data } => match service.load_snapshot().await {
                     Ok(snapshot) => {
-                        let shell = DesktopShellViewModel::from_snapshot(&snapshot);
+                        let shell = shell_from_snapshot(&snapshot);
                         let Ok(json) = serde_json::to_string(&shell) else {
                             queue_scan_failure(
                                 &qt_thread,
@@ -1753,5 +1761,25 @@ mod tests {
         assert!(counters.is_latest_finding(finding));
         assert!(counters.is_latest_search(search));
         assert!(counters.is_latest_report(report));
+    }
+
+    #[tokio::test]
+    async fn shell_from_snapshot_reports_live_qt_runtime_status() {
+        let root = TempRoot::new();
+        root.write("etc/os-release", "ID=ubuntu\nNAME=\"Ubuntu\"\n");
+        root.write("proc/sys/kernel/osrelease", "6.8.0\n");
+
+        let service = AppService::open_in_memory(root.0.clone(), "x86_64").unwrap();
+        let snapshot = service.load_snapshot().await.unwrap();
+        assert!(
+            !snapshot
+                .settings
+                .ui_runtime_status
+                .contains("headers absent")
+        );
+        assert!(snapshot.settings.ui_runtime_status.contains("Headless"));
+
+        let shell = shell_from_snapshot(&snapshot);
+        assert_eq!(shell.settings.ui_runtime_status, QT_RUNTIME_STATUS);
     }
 }
