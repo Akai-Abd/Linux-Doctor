@@ -1240,6 +1240,7 @@ impl RepairOperation for FileBackupConfigOp {
             rollback_handle: Some(json!({
                 "backup_id": artifact.id,
                 "checksum_sha256": artifact.checksum_sha256,
+                "size_bytes": artifact.size_bytes,
             })),
         })
     }
@@ -1540,12 +1541,26 @@ mod tests {
             .execute(&json!({ "config_id": "resolved_conf" }), &ctx)
             .await
             .expect("create backup");
-        let backup_id = backup_res
+        let handle = backup_res
             .rollback_handle
             .as_ref()
-            .and_then(|v| v.get("backup_id"))
+            .expect("backup rollback_handle present");
+        let backup_id = handle
+            .get("backup_id")
             .cloned()
             .expect("backup_id in handle");
+        let parsed_backup_id: BackupId =
+            serde_json::from_value(backup_id.clone()).expect("valid BackupId");
+        let artifact = store
+            .find_backup(parsed_backup_id)
+            .expect("find backup artifact");
+        assert_eq!(handle["backup_id"], json!(artifact.id));
+        assert_eq!(handle["checksum_sha256"], json!(artifact.checksum_sha256));
+        assert_eq!(handle["size_bytes"], json!(artifact.size_bytes));
+        assert_eq!(
+            handle["size_bytes"],
+            json!(u64::try_from(b"original\n".len()).expect("len fits u64"))
+        );
 
         fs::write(&target, b"modified\n").expect("modify target");
         let restore_op = reg.get("file.restore_config_backup").expect("restore op");
