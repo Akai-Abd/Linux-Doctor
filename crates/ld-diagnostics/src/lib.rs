@@ -38,12 +38,17 @@ impl ScanCancellation {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    /// Waits until cancellation has been requested.
+    /// Waits until cancellation has been requested without losing concurrent wakeups.
     pub async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
         }
-        self.notify.notified().await;
     }
 }
 

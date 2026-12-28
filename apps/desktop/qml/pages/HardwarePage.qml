@@ -27,7 +27,7 @@ ScrollView {
             model: page.viewModel.devices || []
             Frame {
                 Layout.fillWidth: true
-                ColumnLayout {
+                contentItem: ColumnLayout {
                     Label { text: modelData.class_label || qsTr("Device"); font.bold: true }
                     MetricCard { metricTitle: qsTr("Vendor"); metric: modelData.vendor || ({}) }
                     MetricCard { metricTitle: qsTr("Model"); metric: modelData.model || ({}) }

@@ -23,7 +23,7 @@ Frame {
     Accessible.name: qsTr("Risk level: %1").arg(badge.labelText)
     Accessible.description: qsTr("Displayed using both icon marker and text label")
 
-    RowLayout {
+    contentItem: RowLayout {
         spacing: 6
         Label {
             text: badge.glyphForIcon(badge.iconToken)

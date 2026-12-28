@@ -20,7 +20,7 @@ ColumnLayout {
         model: activity.items || []
         Frame {
             Layout.fillWidth: true
-            ColumnLayout {
+            contentItem: ColumnLayout {
                 Label { text: modelData.title || ""; font.bold: true }
                 Label { text: modelData.body || ""; wrapMode: Text.WordWrap; Layout.fillWidth: true }
             }

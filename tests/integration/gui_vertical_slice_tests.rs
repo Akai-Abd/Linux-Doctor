@@ -599,29 +599,33 @@ fn qml_approval_gating_frame_layouts_and_signals_are_honest() {
     );
     assert!(review_page.contains("page.proceedToProgress(acknowledged, typedPhrase)"));
 
-    // Finding #5: Frame components use contentItem instead of anchors.fill or top-level Layout.fillWidth.
-    for rel in [
-        "components/MetricCard.qml",
-        "components/FindingList.qml",
-        "components/EvidenceTable.qml",
-        "components/RepairStepList.qml",
-        "components/ApprovalFooter.qml",
-        "components/AsyncStateBanner.qml",
-        "components/ExplanationPanel.qml",
-        "components/PlanSummary.qml",
-        "components/RiskDisclosure.qml",
-        "components/VerificationSummary.qml",
-    ] {
-        let content = fs::read_to_string(qml_root.join(rel)).unwrap();
-        assert!(
-            content.contains("contentItem:"),
-            "QML Frame component {rel} must assign child layout via contentItem:"
-        );
-        assert!(
-            !content.contains("anchors.fill: parent"),
-            "QML Frame component {rel} must not use anchors.fill: parent"
-        );
+    // Finding #5: Scan ALL .qml files under apps/desktop/qml/ so every Frame block uses contentItem:.
+    let mut checked_frames = 0usize;
+    let mut qml_files = Vec::new();
+    collect_qml_files(&qml_root, &mut qml_files);
+    assert!(
+        !qml_files.is_empty(),
+        "expected QML files under apps/desktop/qml/"
+    );
+    for path in qml_files {
+        let content = fs::read_to_string(&path).unwrap();
+        let rel = path.strip_prefix(&qml_root).unwrap_or(&path).display();
+        for (idx, block) in extract_frame_blocks(&content).into_iter().enumerate() {
+            checked_frames += 1;
+            assert!(
+                has_top_level_content_item(&block),
+                "Frame #{idx} in {rel} must assign its child via top-level contentItem:"
+            );
+            assert!(
+                !block.contains("anchors.fill: parent"),
+                "Frame #{idx} in {rel} must not use anchors.fill: parent"
+            );
+        }
     }
+    assert!(
+        checked_frames >= 19,
+        "expected at least 19 Frame blocks across apps/desktop/qml/, found {checked_frames}"
+    );
 
     // Finding #6: Signals propagated and AsyncStateBanner status bound dynamically.
     let app_shell = fs::read_to_string(qml_root.join("AppShell.qml")).unwrap();
@@ -648,4 +652,88 @@ fn qml_approval_gating_frame_layouts_and_signals_are_honest() {
     assert!(!progress_page.contains("status: \"idle\""));
     assert!(progress_page.contains("status: page.derivedBannerStatus()"));
     assert!(progress_page.contains("tx.outcome_label === \"Repaired and verified\""));
+}
+
+fn collect_qml_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut entries: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|res| res.unwrap().path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_qml_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("qml") {
+            out.push(path);
+        }
+    }
+}
+
+fn extract_frame_blocks(source: &str) -> Vec<String> {
+    let mut blocks = Vec::new();
+    let mut offset = 0;
+    while let Some(rel_idx) = source[offset..].find("Frame {") {
+        let start = offset + rel_idx;
+        let is_word_start = source[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_');
+        offset = start + "Frame {".len();
+        if !is_word_start {
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut end = offset;
+        for (i, ch) in source[offset..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = offset + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(depth, 0, "unterminated Frame block in QML file");
+        blocks.push(source[start..end].to_owned());
+    }
+    blocks
+}
+
+fn has_top_level_content_item(frame_block: &str) -> bool {
+    let inner_start = frame_block.find('{').unwrap() + 1;
+    let inner_end = frame_block.rfind('}').unwrap();
+    let inner = &frame_block[inner_start..inner_end];
+    let mut depth = 0usize;
+    let mut found_content_item = false;
+    for raw_line in inner.lines() {
+        let line = raw_line.trim();
+        if depth == 0 {
+            if line.starts_with("contentItem:") {
+                found_content_item = true;
+            }
+            assert!(
+                !line.starts_with("ColumnLayout {")
+                    && !line.starts_with("RowLayout {")
+                    && !line.starts_with("GridLayout {")
+                    && !line.starts_with("Label {"),
+                "bare layout/label child found directly inside Frame (expected contentItem:): {line}"
+            );
+            assert!(
+                !line.starts_with("anchors.fill:"),
+                "anchors.fill found directly inside Frame: {line}"
+            );
+        }
+        for ch in line.chars() {
+            match ch {
+                '{' => depth += 1,
+                '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    found_content_item
 }
