@@ -1,0 +1,588 @@
+//! Pure presentation DTOs for all 16 `TDD §6.2` screens (no `SQLite` or D-Bus types).
+
+use crate::labels::{MetricDisplay, RiskDisplay, SeverityDisplay};
+use crate::state::ProgressState;
+use ld_domain::{
+    DiagnosticCategory, RepairPlan, RepairTransactionState, ScanCoverage, ScanId, ScanStatus,
+    UnixMillis,
+};
+use serde::{Deserialize, Serialize};
+
+/// Canonical identifiers for all 16 `TDD §6.2` screens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenId {
+    /// Overview dashboard.
+    Overview,
+    /// Scoped diagnostics and scan history.
+    Diagnostics,
+    /// Detailed finding explanation and evidence.
+    FindingDetail,
+    /// Discovered hardware inventory.
+    Hardware,
+    /// CPU and memory metrics.
+    CpuMemory,
+    /// GPU and display topology.
+    GpuDisplay,
+    /// Audio stack status.
+    Audio,
+    /// Filesystems, mounts, and SMART status.
+    Storage,
+    /// Network interfaces and routes.
+    Network,
+    /// Package manager status.
+    Packages,
+    /// Boot and kernel metadata.
+    BootKernel,
+    /// Repair plan review and approval gating.
+    RepairReview,
+    /// Live/latest repair transaction progress.
+    RepairProgress,
+    /// Read-only repair transaction history.
+    RepairHistory,
+    /// Redacted report preview and export.
+    Reports,
+    /// Privacy, retention, and update settings.
+    Settings,
+}
+
+impl ScreenId {
+    /// All 16 canonical screens in navigation order.
+    pub const ALL: [Self; 16] = [
+        Self::Overview,
+        Self::Diagnostics,
+        Self::FindingDetail,
+        Self::Hardware,
+        Self::CpuMemory,
+        Self::GpuDisplay,
+        Self::Audio,
+        Self::Storage,
+        Self::Network,
+        Self::Packages,
+        Self::BootKernel,
+        Self::RepairReview,
+        Self::RepairProgress,
+        Self::RepairHistory,
+        Self::Reports,
+        Self::Settings,
+    ];
+
+    /// Human-readable navigation title.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Diagnostics => "Diagnostics",
+            Self::FindingDetail => "Finding detail",
+            Self::Hardware => "Hardware",
+            Self::CpuMemory => "CPU & Memory",
+            Self::GpuDisplay => "GPU & Display",
+            Self::Audio => "Audio",
+            Self::Storage => "Storage",
+            Self::Network => "Network",
+            Self::Packages => "Packages",
+            Self::BootKernel => "Boot & Kernel",
+            Self::RepairReview => "Repair review",
+            Self::RepairProgress => "Repair progress",
+            Self::RepairHistory => "Repair history",
+            Self::Reports => "Reports",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+/// Summary DTO for a finding row in overview/list views.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingListItemDto {
+    /// Opaque finding ID string.
+    pub id: String,
+    /// Owning rule ID.
+    pub rule_id: String,
+    /// Concise title.
+    pub title: String,
+    /// Text severity label.
+    pub severity_label: String,
+    /// Icon identifier (never color alone).
+    pub severity_icon: String,
+    /// Text confidence label.
+    pub confidence_label: String,
+    /// Honesty status label (`Detected`, `Suspected`, `Not detected`, `Unknown`, `Skipped`).
+    pub status_label: String,
+    /// Lifecycle status label.
+    pub lifecycle_label: String,
+    /// Short summary.
+    pub summary: String,
+    /// Detection timestamp (UTC Unix milliseconds).
+    pub detected_at: UnixMillis,
+}
+
+/// Redacted evidence record displayed inside Finding detail.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceItemDto {
+    /// Opaque evidence ID string.
+    pub id: String,
+    /// Collector identifier.
+    pub collector_id: String,
+    /// Normalized evidence key.
+    pub key: String,
+    /// Safe display string (redacted if non-public).
+    pub value_display: String,
+    /// Optional unit.
+    pub unit: Option<String>,
+    /// Observation timestamp (UTC Unix milliseconds).
+    pub observed_at: UnixMillis,
+    /// Source category label.
+    pub source_label: String,
+    /// Redaction policy label.
+    pub redaction_label: String,
+}
+
+/// Full presentation DTO for the `Finding detail` screen (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindingDetailDto {
+    /// List item header fields.
+    pub header: FindingListItemDto,
+    /// Detailed explanation distinguishing facts from uncertainty.
+    pub explanation: String,
+    /// Explicit limitations when confidence is below High or checks were incomplete.
+    pub limitations: Vec<String>,
+    /// Cited evidence records supporting this finding.
+    pub evidence: Vec<EvidenceItemDto>,
+    /// Compatible remediation playbook IDs (require plan review before running).
+    pub remediation_ids: Vec<String>,
+    /// Notice explaining repair engine readiness.
+    pub repair_availability_note: String,
+}
+
+/// Notification banner DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotificationDto {
+    /// Opaque notification ID.
+    pub id: String,
+    /// Notification kind.
+    pub kind: String,
+    /// Severity label.
+    pub severity_label: String,
+    /// Short title.
+    pub title: String,
+    /// Body text.
+    pub body: String,
+    /// Creation timestamp (UTC Unix milliseconds).
+    pub created_at: UnixMillis,
+    /// Whether read.
+    pub is_read: bool,
+}
+
+/// Scan history row DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanHistoryItemDto {
+    /// Opaque scan ID string.
+    pub id: String,
+    /// Scan status.
+    pub status: ScanStatus,
+    /// Human-readable status label.
+    pub status_label: String,
+    /// Start timestamp (UTC Unix milliseconds).
+    pub started_at: UnixMillis,
+    /// Completion timestamp, when finished.
+    pub completed_at: Option<UnixMillis>,
+    /// Total collectors requested.
+    pub collectors_total: u32,
+    /// Collectors completed cleanly.
+    pub collectors_completed: u32,
+    /// Findings recorded.
+    pub findings_total: u32,
+    /// Errors recorded.
+    pub errors_total: u32,
+}
+
+/// Output DTO of a completed read-only scan run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanRunDto {
+    /// Scan ID string.
+    pub scan_id: ScanId,
+    /// Persisted summary item.
+    pub summary: ScanHistoryItemDto,
+    /// Separate coverage counters (never conflates unknown with healthy).
+    pub coverage: ScanCoverage,
+    /// Findings formatted for UI lists.
+    pub findings: Vec<FindingListItemDto>,
+    /// Full finding detail DTOs for immediate inspection.
+    pub finding_details: Vec<FindingDetailDto>,
+    /// Whether process was running as unprivileged user.
+    pub running_as_root: bool,
+}
+
+/// Discovered device summary DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSummaryDto {
+    /// Opaque device ID string.
+    pub id: String,
+    /// Device class label.
+    pub class_label: String,
+    /// Reported vendor or `"Unavailable"`.
+    pub vendor: MetricDisplay,
+    /// Reported model or `"Unavailable"`.
+    pub model: MetricDisplay,
+    /// Bound driver or `"Unavailable"`.
+    pub driver: MetricDisplay,
+    /// Source freshness note.
+    pub source_freshness: String,
+}
+
+/// Overview screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverviewDto {
+    /// Display OS/system name.
+    pub system_name: String,
+    /// Last scan age/status label.
+    pub last_scan_label: String,
+    /// Total findings in latest scan.
+    pub findings_total: u32,
+    /// Count of High/Critical findings.
+    pub high_or_critical_total: u32,
+    /// Count of Unknown checks/findings.
+    pub unknown_checks_total: u32,
+    /// Count of discovered hardware devices.
+    pub devices_total: u32,
+    /// Whether a scan is currently running.
+    pub scan_running: bool,
+    /// Whether incomplete checks exist in the latest scan.
+    pub has_incomplete_checks: bool,
+    /// Recent findings.
+    pub recent_findings: Vec<FindingListItemDto>,
+    /// Recent notifications / activity.
+    pub recent_activity: Vec<NotificationDto>,
+}
+
+/// Diagnostics screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagnosticsScreenDto {
+    /// Available diagnostic categories.
+    pub available_categories: Vec<DiagnosticCategory>,
+    /// Current progress state (indeterminate when total unknown).
+    pub progress: ProgressState,
+    /// Whether cancellation is available.
+    pub can_cancel: bool,
+    /// Scan history items.
+    pub scan_history: Vec<ScanHistoryItemDto>,
+}
+
+/// Hardware screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HardwareScreenDto {
+    /// Discovered hardware devices.
+    pub devices: Vec<DeviceSummaryDto>,
+    /// Overall freshness note.
+    pub freshness_note: String,
+}
+
+/// CPU & Memory screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CpuMemoryScreenDto {
+    /// CPU model metric.
+    pub cpu_model: MetricDisplay,
+    /// Logical core count metric.
+    pub logical_cores: MetricDisplay,
+    /// Total memory metric.
+    pub memory_total: MetricDisplay,
+    /// Available memory metric.
+    pub memory_available: MetricDisplay,
+    /// Swap total metric.
+    pub swap_total: MetricDisplay,
+    /// Swap free metric.
+    pub swap_free: MetricDisplay,
+    /// Pressure indicator metric (unavailable if PSI not collected).
+    pub pressure_indicator: MetricDisplay,
+    /// Usage history series note (never fabricated).
+    pub usage_history_status: MetricDisplay,
+}
+
+/// GPU & Display screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpuDisplayScreenDto {
+    /// Detected GPU count metric.
+    pub device_count: MetricDisplay,
+    /// Unbound GPU card count metric.
+    pub unbound_card_count: MetricDisplay,
+    /// Bound drivers list.
+    pub bound_drivers: Vec<String>,
+    /// Display topology availability note.
+    pub display_topology: MetricDisplay,
+    /// Explicit note on unavailable proprietary telemetry.
+    pub proprietary_telemetry: MetricDisplay,
+}
+
+/// Audio screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioScreenDto {
+    /// Audio server status metric.
+    pub audio_server_status: MetricDisplay,
+    /// ALSA card count metric.
+    pub alsa_cards_count: MetricDisplay,
+    /// Honest test guidance (never claims audible output verified automatically).
+    pub test_guidance: String,
+}
+
+/// Storage screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageScreenDto {
+    /// Mount count metric.
+    pub mount_count: MetricDisplay,
+    /// Non-virtual read-only mounts detected.
+    pub readonly_mounts: Vec<String>,
+    /// Capacity chart metric.
+    pub capacity_status: MetricDisplay,
+    /// SMART health metric.
+    pub smart_status: MetricDisplay,
+    /// Explicit safety notice for read-only default.
+    pub safety_notice: String,
+}
+
+/// Network screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkScreenDto {
+    /// Non-loopback interface count metric.
+    pub interface_count: MetricDisplay,
+    /// Interface names.
+    pub interfaces: Vec<String>,
+    /// Route table metric.
+    pub route_table: MetricDisplay,
+    /// DNS status metric.
+    pub dns_status: MetricDisplay,
+    /// Privacy note reminding addresses are redacted in shareable reports.
+    pub redaction_notice: String,
+}
+
+/// Packages screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackagesScreenDto {
+    /// Detected package manager labels.
+    pub detected_managers: Vec<String>,
+    /// Broken dependency finding metric.
+    pub broken_dependency_status: MetricDisplay,
+    /// Safety note about previewing package transactions before applying.
+    pub preview_notice: String,
+}
+
+/// Boot & Kernel screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootKernelScreenDto {
+    /// Kernel release metric.
+    pub kernel_release: MetricDisplay,
+    /// Architecture metric.
+    pub architecture: MetricDisplay,
+    /// Init system metric.
+    pub init_system: MetricDisplay,
+    /// Boot entry inventory metric.
+    pub boot_entries: MetricDisplay,
+    /// Module status metric.
+    pub module_status: MetricDisplay,
+    /// Explicit notice that bootloader writes require backup and typed confirmation.
+    pub safety_notice: String,
+}
+
+/// Display DTO for a single repair step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairStepDisplayDto {
+    /// Step ID string.
+    pub step_id: String,
+    /// Operation ID.
+    pub operation_id: String,
+    /// Step title/description.
+    pub title: String,
+    /// Risk label + icon (never color alone).
+    pub risk: RiskDisplay,
+    /// Whether rollback is supported.
+    pub reversible: bool,
+    /// Step state label.
+    pub state_label: String,
+    /// Redacted output summary if available.
+    pub output_summary: Option<String>,
+    /// Verification outcome (`None` if unverified).
+    pub verification_passed: Option<bool>,
+}
+
+/// Repair review screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairReviewDto {
+    /// Reviewed plan ID.
+    pub plan_id: String,
+    /// Playbook ID.
+    pub playbook_id: String,
+    /// Playbook version.
+    pub playbook_version: String,
+    /// Title.
+    pub title: String,
+    /// Description.
+    pub description: String,
+    /// Risk text + icon metadata.
+    pub risk: RiskDisplay,
+    /// Ordered step previews.
+    pub steps: Vec<RepairStepDisplayDto>,
+    /// Whether reboot is required.
+    pub requires_reboot: bool,
+    /// Required exact typed confirmation phrase for `High`/`Critical`.
+    pub required_confirmation_phrase: Option<String>,
+    /// Whether bulk "fix all" is allowed (`false` for `High`/`Critical`).
+    pub bulk_fix_all_allowed: bool,
+    /// Backup and rollback limitation notice.
+    pub backup_notice: String,
+    /// Current backend availability notice.
+    pub execution_availability: String,
+}
+
+/// Repair transaction display DTO shared by progress and history screens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairTransactionDto {
+    /// Transaction ID string.
+    pub id: String,
+    /// Plan ID string.
+    pub plan_id: String,
+    /// Underlying lifecycle state.
+    pub state: RepairTransactionState,
+    /// Canonical `TDD §1.1` honesty label.
+    pub outcome_label: String,
+    /// Creation timestamp (UTC Unix milliseconds).
+    pub created_at: UnixMillis,
+    /// Last updated timestamp (UTC Unix milliseconds).
+    pub updated_at: UnixMillis,
+    /// Step details.
+    pub steps: Vec<RepairStepDisplayDto>,
+    /// Audit correlation ID.
+    pub audit_correlation_id: String,
+    /// Rollback status summary.
+    pub rollback_status: String,
+}
+
+/// Repair progress screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairProgressScreenDto {
+    /// Active or most recent transaction, if any.
+    pub active_transaction: Option<RepairTransactionDto>,
+    /// Progress indicator (indeterminate when step count/percent unknown).
+    pub progress: ProgressState,
+    /// Whether safe cancellation is currently allowed.
+    pub can_cancel: bool,
+    /// Explicit availability note.
+    pub backend_status: String,
+}
+
+/// Repair history screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairHistoryScreenDto {
+    /// Immutable historical transactions read-only from storage.
+    pub transactions: Vec<RepairTransactionDto>,
+    /// Explicit availability note.
+    pub notice: String,
+}
+
+/// Redacted report preview DTO (`TDD §6.2`, `TDD-017`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportPreviewDto {
+    /// Schema version.
+    pub schema_version: u32,
+    /// Scan ID string.
+    pub scan_id: String,
+    /// Redacted findings JSON.
+    pub findings_json: Vec<serde_json::Value>,
+    /// Redacted evidence JSON (`LocalOnly`/`Sensitive` excluded).
+    pub evidence_json: Vec<serde_json::Value>,
+    /// Home paths masked.
+    pub redacted_home_paths: usize,
+    /// IP addresses masked.
+    pub redacted_ip_addresses: usize,
+    /// MAC addresses masked.
+    pub redacted_mac_addresses: usize,
+    /// Secrets/tokens masked.
+    pub redacted_secrets: usize,
+    /// Non-public evidence records excluded by policy.
+    pub excluded_evidence_count: usize,
+    /// Generation timestamp (UTC Unix milliseconds).
+    pub generated_at: UnixMillis,
+}
+
+/// Reports screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportsScreenDto {
+    /// Preview of what would leave the machine if exported/uploaded.
+    pub preview: Option<ReportPreviewDto>,
+    /// Plain-language redaction summary.
+    pub redaction_summary: String,
+    /// Whether automatic upload is enabled (always `false` by default).
+    pub auto_upload_enabled: bool,
+}
+
+/// Settings screen DTO (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct SettingsScreenDto {
+    /// Remote knowledge opt-in flag (default `false`).
+    pub remote_knowledge_enabled: bool,
+    /// Remote AI opt-in flag (default `false`).
+    pub remote_ai_enabled: bool,
+    /// Telemetry opt-in flag (default `false`).
+    pub telemetry_enabled: bool,
+    /// Strict redaction flag (default `true`).
+    pub strict_redaction: bool,
+    /// Raw evidence retention in days.
+    pub raw_evidence_retention_days: u32,
+    /// Audit retention in days (`>= 180`).
+    pub audit_retention_days: u32,
+    /// Update channel name.
+    pub update_channel: String,
+    /// Whether the process is currently running as root (must be `false`).
+    pub running_as_root: bool,
+    /// Qt 6 / QML frontend runtime status disclosure.
+    pub ui_runtime_status: String,
+}
+
+/// Complete snapshot holding all 16 `TDD §6.2` screen DTOs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSnapshotDto {
+    /// Overview screen DTO.
+    pub overview: OverviewDto,
+    /// Diagnostics screen DTO.
+    pub diagnostics: DiagnosticsScreenDto,
+    /// Finding detail screen DTO for the most notable finding (if any).
+    pub selected_finding_detail: Option<FindingDetailDto>,
+    /// All finding detail DTOs from the latest scan.
+    pub finding_details: Vec<FindingDetailDto>,
+    /// Hardware screen DTO.
+    pub hardware: HardwareScreenDto,
+    /// CPU & Memory screen DTO.
+    pub cpu_memory: CpuMemoryScreenDto,
+    /// GPU & Display screen DTO.
+    pub gpu_display: GpuDisplayScreenDto,
+    /// Audio screen DTO.
+    pub audio: AudioScreenDto,
+    /// Storage screen DTO.
+    pub storage: StorageScreenDto,
+    /// Network screen DTO.
+    pub network: NetworkScreenDto,
+    /// Packages screen DTO.
+    pub packages: PackagesScreenDto,
+    /// Boot & Kernel screen DTO.
+    pub boot_kernel: BootKernelScreenDto,
+    /// Repair review sample/placeholder DTO.
+    pub repair_review: Option<RepairReviewDto>,
+    /// Repair progress screen DTO.
+    pub repair_progress: RepairProgressScreenDto,
+    /// Repair history screen DTO.
+    pub repair_history: RepairHistoryScreenDto,
+    /// Reports screen DTO.
+    pub reports: ReportsScreenDto,
+    /// Settings screen DTO.
+    pub settings: SettingsScreenDto,
+}
+
+impl AppSnapshotDto {
+    /// Helper returning a repair review DTO stub for a plan (`ld-app-service`).
+    pub fn severity_meta(severity: ld_domain::Severity) -> SeverityDisplay {
+        crate::labels::severity_display(severity)
+    }
+
+    /// Unused marker keeping `RepairPlan` referenced in public API docs.
+    pub fn plan_id_str(plan: &RepairPlan) -> String {
+        plan.id.to_string()
+    }
+}

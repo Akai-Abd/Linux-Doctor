@@ -703,7 +703,7 @@ states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
 
 ### Phase 1 --- Foundation
 
-> **Implementation progress (2026-12-28):** Canonical ADRs (`docs/adr/`), CI, and all 10 read-only backend crates (`ld-domain`, `ld-contracts`, `ld-config`, `ld-platform`, `ld-capabilities`, `ld-collectors`, `ld-diagnostics`, `ld-rules` with 10 rules, `ld-storage` with migrations `0001`–`0003`, `ld-reporting`) are implemented and tested (`49/49` passing). Qt 6/QML GUI shell and privileged agent remain pending.
+> **Implementation progress (2026-12-28):** Canonical ADRs (`docs/adr/`), CI, all 10 read-only backend crates (`ld-domain`, `ld-contracts`, `ld-config`, `ld-platform`, `ld-capabilities`, `ld-collectors`, `ld-diagnostics`, `ld-rules` with 10 rules, `ld-storage` with migrations `0001`–`0003` plus additive `AppReadRepository`, `ld-reporting`), `ld-app-service` (pure presentation facade with honesty labels, async lifecycle/cancellation, `"Unavailable"` metrics, indeterminate progress, and `High`/`Critical` typed confirmation gating), and `apps/desktop` (`OverviewViewModel`/`FindingListItemVm`, all 16 `TDD §6.2` screen view models, non-root `linux-doctor-desktop` vertical-slice CLI, and declarative Qt 6/QML component tree under `apps/desktop/qml/`) are implemented and tested (`82/82` passing across `33` targets on `feat/tdd-task-8-gui`). Native Qt 6/QML linking, `cxx-qt` bridge pinning, and live Wayland/X11/high-DPI/AT-SPI runtime rendering are **not yet compiled or visually verified** on this host because `qt6-base-dev` and `qt6-declarative-dev` are absent. Live privileged repair execution remains `Unavailable` pending Task 7 and Polkit VM gates.
 
 -   Architecture and threat model
 -   GUI shell

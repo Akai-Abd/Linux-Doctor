@@ -22,6 +22,9 @@ pub const MIGRATION_0002_SQL: &str = include_str!("../../../migrations/0002_know
 /// Canonical repair integrity & retention migration SQL (`migrations/0003_repair_integrity.sql`).
 pub const MIGRATION_0003_SQL: &str = include_str!("../../../migrations/0003_repair_integrity.sql");
 
+pub mod queries;
+pub use queries::{AppReadRepository, NotificationRecord, SettingRecord};
+
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, MIGRATION_0001_SQL),
     (2, MIGRATION_0002_SQL),
@@ -329,7 +332,7 @@ impl SqliteStorage {
         })
     }
 
-    fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, AppError> {
+    pub(crate) fn lock_conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, AppError> {
         self.conn.lock().map_err(|_| {
             storage_error(
                 ErrorCode::DatabaseUnavailable,
@@ -763,7 +766,7 @@ fn serialize_enum<T: serde::Serialize>(value: &T) -> Result<String, AppError> {
         })
 }
 
-fn deserialize_enum<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, AppError> {
+pub(crate) fn deserialize_enum<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, AppError> {
     serde_json::from_value(serde_json::Value::String(raw.to_owned())).map_err(|_| {
         storage_error(
             ErrorCode::DatabaseUnavailable,
@@ -773,7 +776,7 @@ fn deserialize_enum<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T, AppE
     })
 }
 
-fn parse_uuid(raw: &str) -> Result<Uuid, AppError> {
+pub(crate) fn parse_uuid(raw: &str) -> Result<Uuid, AppError> {
     Uuid::parse_str(raw).map_err(|_| {
         storage_error(
             ErrorCode::DatabaseUnavailable,
@@ -783,7 +786,7 @@ fn parse_uuid(raw: &str) -> Result<Uuid, AppError> {
     })
 }
 
-fn to_u32(val: i64) -> Result<u32, AppError> {
+pub(crate) fn to_u32(val: i64) -> Result<u32, AppError> {
     u32::try_from(val).map_err(|_| {
         storage_error(
             ErrorCode::DatabaseUnavailable,
@@ -801,7 +804,7 @@ fn now_unix_millis() -> i64 {
         .unwrap_or(0)
 }
 
-fn map_db_error(_err: rusqlite::Error) -> AppError {
+pub(crate) fn map_db_error(_err: rusqlite::Error) -> AppError {
     storage_error(
         ErrorCode::DatabaseUnavailable,
         "Local SQLite database operation failed.",
@@ -809,7 +812,7 @@ fn map_db_error(_err: rusqlite::Error) -> AppError {
     )
 }
 
-fn storage_error(code: ErrorCode, message: &str, retryable: bool) -> AppError {
+pub(crate) fn storage_error(code: ErrorCode, message: &str, retryable: bool) -> AppError {
     AppError {
         code,
         message: message.to_owned(),
