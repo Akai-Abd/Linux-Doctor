@@ -1909,6 +1909,8 @@ malformed data, and unsupported platforms.
 Exit criteria: collectors do not mutate state; all collector errors are
 typed; tests run without requiring real hardware.
 
+> **Verification note (2026-12-28):** Read-only `ProbeRunner` collectors (`dpkg --audit`, `dpkg-query`, `apt-cache policy`, `apt-get -s --no-download check`, `systemctl`, `journalctl`, and `smartctl`) are also smoke-tested live in a disposable Ubuntu 24.04 LTS QEMU/KVM VM via `tests/vm/run_phase2_vm_tests.sh` and `tests/vm/phase2_probes_vm_client.rs` (`P1`–`P4` PASS in `58s` across `C.UTF-8` and `de_DE.UTF-8`, verifying `dpkg-query` `284/284` 3-column tab rows after escaping `\\t`/`\\n`, exact EN/DE parity, `local_only` redaction on journal/repo warnings, honest `smart_status: "failed"` on virtio disks without false `hardware_failure`, and unchanged `/var/lib/dpkg/status` SHA-256). Remaining observed limitations: `apt-get -s --no-download upgrade` exited `100` after `apt-get update` (`non_zero_exit` limitation) and `StorageCollector` also probes virtual `fd0`/`sr0`.
+
 ### Phase 3 --- Diagnostic engine
 
 **Modules:** `ld-diagnostics`, `ld-rules`.
