@@ -11,6 +11,7 @@ members = [
     "crates/ld-rules",
     "crates/ld-storage",
     "crates/ld-reporting",
+    "crates/ld-knowledge",
     "crates/ld-agent-protocol",
     "crates/ld-agent-client",
     "crates/ld-agent",
@@ -35,7 +36,9 @@ libc = "0.2"
 ld-config = { path = "crates/ld-config" }
 ld-contracts = { path = "crates/ld-contracts" }
 ld-domain = { path = "crates/ld-domain" }
+ld-knowledge = { path = "crates/ld-knowledge" }
 ld-platform = { path = "crates/ld-platform" }
+ld-reporting = { path = "crates/ld-reporting" }
 ld-rules = { path = "crates/ld-rules" }
 ld-storage = { path = "crates/ld-storage" }
 regex = "1"

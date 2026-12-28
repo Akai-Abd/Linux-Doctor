@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  build-artifacts:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.95.0
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Compute reproducible SOURCE_DATE_EPOCH
+        id: epoch
+        run: |
+          EPOCH="$(git log -1 --format=%ct)"
+          echo "value=${EPOCH}" >> "${GITHUB_OUTPUT}"
+          echo "SOURCE_DATE_EPOCH=${EPOCH}" >> "${GITHUB_ENV}"
+
+      - name: Build privileged-agent (locked, reproducible flags)
+        env:
+          RUSTFLAGS: "-D warnings --remap-path-prefix=${{ github.workspace }}=/build"
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" --package privileged-agent
+
+      - name: Stage verified release bundle (desktop binary pending Task 8 merge)
+        run: |
+          VERSION="${GITHUB_REF_NAME:-0.1.0-manual}"
+          STAGE="dist/linux-doctor-agent-${VERSION}-${{ matrix.target }}"
+          mkdir -p "${STAGE}/libexec/linux-doctor" \
+                   "${STAGE}/lib/systemd/system" \
+                   "${STAGE}/share/dbus-1/system.d" \
+                   "${STAGE}/share/dbus-1/system-services" \
+                   "${STAGE}/share/polkit-1/actions" \
+                   "${STAGE}/share/linux-doctor/rules"
+          install -m0755 "target/${{ matrix.target }}/release/privileged-agent" \
+            "${STAGE}/libexec/linux-doctor/privileged-agent"
+          install -m0644 packaging/systemd/linux-doctor-agent.service "${STAGE}/lib/systemd/system/"
+          install -m0644 packaging/dbus/org.linuxdoctor.Agent1.conf "${STAGE}/share/dbus-1/system.d/"
+          install -m0644 packaging/dbus/org.linuxdoctor.Agent1.service "${STAGE}/share/dbus-1/system-services/"
+          install -m0644 packaging/polkit/org.linuxdoctor.agent.policy "${STAGE}/share/polkit-1/actions/"
+          cp -r rules/catalog rules/schemas "${STAGE}/share/linux-doctor/rules/"
+          install -m0644 LICENSE README.md "${STAGE}/"
+          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
+            -C dist -cf - "linux-doctor-agent-${VERSION}-${{ matrix.target }}" \
+            | gzip -n > "dist/linux-doctor-agent-${VERSION}-${{ matrix.target }}.tar.gz"
+          rm -rf "${STAGE}"
+
+      - name: Generate CycloneDX/Cargo metadata SBOM
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python3 - <<'EOF'
+          import datetime, json, os, subprocess
+          meta = json.loads(subprocess.check_output(
+              ["cargo", "metadata", "--format-version", "1", "--locked"]
+          ))
+          epoch = int(os.environ["SOURCE_DATE_EPOCH"])
+          ts = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          components = [
+              {
+                  "type": "library",
+                  "name": pkg["name"],
+                  "version": pkg["version"],
+                  "purl": f"pkg:cargo/{pkg['name']}@{pkg['version']}",
+                  "licenses": [{"license": {"id": pkg["license"]}}] if pkg.get("license") else [],
+              }
+              for pkg in sorted(meta["packages"], key=lambda p: (p["name"], p["version"]))
+          ]
+          sbom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "version": 1,
+              "metadata": {
+                  "timestamp": ts,
+                  "component": {"type": "application", "name": "linux-doctor-agent"},
+              },
+              "components": components,
+          }
+          out_path = os.path.join("dist", f"linux-doctor-agent-{os.environ['TARGET']}.cdx.json")
+          with open(out_path, "w", encoding="utf-8") as fh:
+              json.dump(sbom, fh, indent=2, sort_keys=True)
+              fh.write("\n")
+          EOF
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum *.tar.gz *.cdx.json > "SHA256SUMS-${{ matrix.target }}.txt"
+          sha256sum -c "SHA256SUMS-${{ matrix.target }}.txt"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.cdx.json
+
+      - name: Optional GPG detached signing (requires GPG_PRIVATE_KEY secret)
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [ -z "${GPG_PRIVATE_KEY}" ]; then
+            echo "GPG_PRIVATE_KEY secret not configured; skipping detached GPG signing."
+            exit 0
+          fi
+          printf '%s' "${GPG_PRIVATE_KEY}" | gpg --batch --import
+          for artifact in dist/*.tar.gz dist/SHA256SUMS-*.txt; do
+            gpg --batch --yes --armor --detach-sign \
+              --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE}" \
+              --output "${artifact}.asc" "${artifact}"
+          done
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-draft-release:
+    name: Publish Draft Release
+    needs: [build-artifacts]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all target artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-dist
+          merge-multiple: true
+
+      - name: Consolidate and verify SHA256SUMS
+        run: |
+          cd release-dist
+          cat SHA256SUMS-*.txt | sort -k2 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --draft \
+            --generate-notes \
+            --notes "Linux Doctor privileged-agent release bundle (${GITHUB_REF_NAME}). Unprivileged desktop GUI package is pending Task 8 merge. Verify artifacts with SHA256SUMS and GitHub build provenance attestation." \
+            release-dist/*

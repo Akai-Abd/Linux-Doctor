@@ -1,0 +1,18 @@
+Source: linux-doctor
+Section: admin
+Priority: optional
+Maintainer: Abdurrahman <maintainers@linuxdoctor.invalid>
+Build-Depends: debhelper-compat (= 13), cargo, rustc, pkg-config, libdbus-1-dev
+Standards-Version: 4.7.0
+Homepage: https://github.com/Akai-Abd/Linux-Doctor
+Rules-Requires-Root: no
+
+Package: linux-doctor-agent
+Architecture: amd64 arm64
+Depends: ${shlibs:Depends}, ${misc:Depends}, dbus, polkitd | policykit-1
+Description: Linux Doctor privileged agent and system policies
+ On-demand D-Bus privileged agent (org.linuxdoctor.Agent1) with hardened
+ systemd unit, Polkit policies, and declarative diagnostic rules.
+ .
+ Note: Unprivileged Qt 6/QML desktop GUI package (linux-doctor-desktop) is
+ pending merge of Task 8 and is not yet included in this package.

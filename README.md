@@ -33,7 +33,7 @@
 ---
 
 > [!NOTE]
-> **Project Status:** TDD Plan Tasks 1–6 are implemented and merged on `main` — 14 workspace members (`69/69` tests passing on this branch, including `ld-agent-client` unit tests and live private `dbus-daemon` wire/signal/timeout tests), migrations `0001`–`0003`, 10 diagnostic rules, redacted report previews, and the **zero-mutation** `org.linuxdoctor.Agent1` D-Bus/Polkit foundation (`zbus 6.9.0`, resolving `RUSTSEC-2026-0724`; `ld-agent-protocol`, `ld-agent-client`, `ld-agent`, `apps/privileged-agent`, hardened systemd/D-Bus/Polkit configs). Next up: `ld-operation-registry` / playbooks / repair engine (`Task 7`) and Qt 6/QML desktop Finding UI (`Task 8`, requires Qt 6 dev packages).
+> **Project Status:** TDD Plan Tasks 1–6 plus Task 9 (`ld-knowledge`, `packaging/distro/`, `.github/workflows/release.yml`) are implemented on this branch — 15 workspace members, migrations `0001`–`0003`, 10 diagnostic rules, redacted report previews, the **zero-mutation** `org.linuxdoctor.Agent1` D-Bus/Polkit foundation (`zbus 6.9.0`), and the offline-first `/api/v1` knowledge client contract (fail-closed `OfflineTransport` and `DenyAllSignatureVerifier` defaults). Still pending: live TLS HTTP client & Ed25519 crate integration, SQLite-backed `KnowledgeCacheStore` wiring, `ld-operation-registry` / playbooks / repair engine (`Task 7`), Qt 6/QML desktop GUI (`Task 8`, not yet packaged), and disposable VM install/upgrade/uninstall/rollback tests.
 
 > [!IMPORTANT]
 > **Operating Principle:** *Detect with evidence. Explain uncertainty. Repair only within verified boundaries. Preserve user data. Verify every result. Recover safely when a repair fails.*
@@ -223,7 +223,7 @@ All canonical specifications and coverage-verified implementation plans live dir
 | **4** | Advanced Recovery | System files, kernel/boot workflows, driver recovery, package downgrades, offline recovery guides | ⏳ Planned |
 | **5** | Intelligence | Root-cause correlation, local knowledge search, optional isolated AI assistant | ⏳ Planned |
 | **6** | Community Platform | Optional HTTPS REST API + PostgreSQL, sandbox testing, maintainer review &amp; deprecation workflow | ⏳ Planned |
-| **7** | Production Maturity | Broad VM/hardware matrix, external security audit, accessibility review, signed packages (`.deb`, `.rpm`, Arch, Flatpak) | ⏳ Planned |
+| **7** | Production Maturity | `packaging/distro/` (`.deb`, `.rpm`, Arch, Flatpak boundary notes) & `.github/workflows/release.yml` (CycloneDX SBOM, `SHA256SUMS`, provenance attestation, secret-gated GPG) added for `privileged-agent`; live TLS/Ed25519 adapters, desktop binary (Task 8), external audit & disposable VM matrix pending | 🚧 In Progress |
 
 ---
 
@@ -235,7 +235,8 @@ Once Phase 1 workspace scaffolding is complete, development uses:
 - **Desktop UI:** Qt 6 / QML development libraries (`ADR-006`)
 - **System deps:** SQLite 3, D-Bus (`zbus` `6.9+`, resolving `RUSTSEC-2026-0724`), Polkit, `systemd` (initial target)
 - **Runtime state dir:** `$XDG_STATE_HOME/linux-doctor/` (defaults to `~/.local/state/linux-doctor/`)
-- **Current verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`
+- **Current verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`, `cargo test --test knowledge_and_packaging_tests`, `sh -n packaging/distro/deb/{postinst,prerm,postrm} packaging/distro/arch/linux-doctor.install`
+- **Packaging & release artifacts:** `packaging/distro/{deb,rpm,arch,flatpak}/` and `.github/workflows/release.yml` currently package only verified `privileged-agent`, `packaging/{systemd,dbus,polkit}/`, `rules/`, `LICENSE`, and `README.md` (`apps/desktop` pending Task 8 merge). Disposable VM install/upgrade/uninstall/rollback runs are not yet executed.
 
 > Cross-spec conflicts (workspace layout, enums, timestamps, SQLite schema, D-Bus/REST contracts, and ADR numbering) are resolved in [docs/adr/](docs/adr/) (`ADR-001`–`ADR-012`).
 
