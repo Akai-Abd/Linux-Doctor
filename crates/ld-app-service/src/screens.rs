@@ -34,10 +34,8 @@ use ld_storage::{NotificationRecord, RepairTransactionSummaryRecord};
 use std::collections::HashMap;
 
 /// UI runtime disclosure explaining current Qt 6/QML build status (`ADR-006`).
-pub const UI_RUNTIME_STATUS: &str = "Qt 6/QML component tree and view models are implemented, \
-    but native Qt 6/QML linking, cxx-qt bridge pinning, and live Wayland/X11/high-DPI/AT-SPI \
-    rendering are not yet compiled or visually verified on this host (qt6-base-dev and \
-    qt6-declarative-dev headers absent).";
+pub const UI_RUNTIME_STATUS: &str = "Headless diagnostic snapshot (built without native Qt 6/QML \
+    runtime linking). Launch a build compiled with --features qt for the live Qt 6/QML desktop UI.";
 
 /// Guidance shown on finding details before a repair plan review is opened.
 pub const FINDING_REPAIR_GUIDANCE: &str = "Review a repair plan to check signature trust, platform compatibility, and Polkit authorization requirements.";
