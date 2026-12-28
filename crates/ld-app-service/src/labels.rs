@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 /// Display text required whenever a measurement or source is absent (`TDD §6.5`).
 pub const UNAVAILABLE_LABEL: &str = "Unavailable";
 
+pub use ld_repair::REQUIRED_HIGH_RISK_PHRASE;
+
 /// Non-color-only risk presentation metadata (`TDD §6.5`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RiskDisplay {
@@ -231,11 +233,38 @@ pub fn finding_status_label(status: FindingStatus) -> &'static str {
 }
 
 /// Returns the required typed confirmation phrase for `High` or `Critical` repair plans.
-pub fn required_confirmation_phrase(risk: RepairRisk, playbook_id: &str) -> Option<String> {
-    let trimmed = playbook_id.trim();
+pub fn required_confirmation_phrase(risk: RepairRisk, _playbook_id: &str) -> Option<String> {
     match risk {
-        RepairRisk::High => Some(format!("CONFIRM HIGH {trimmed}")),
-        RepairRisk::Critical => Some(format!("CONFIRM CRITICAL {trimmed}")),
+        RepairRisk::High | RepairRisk::Critical => Some(REQUIRED_HIGH_RISK_PHRASE.to_owned()),
         RepairRisk::Informational | RepairRisk::Low | RepairRisk::Medium => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_confirmation_phrase_matches_ld_repair_constant() {
+        assert_eq!(
+            required_confirmation_phrase(RepairRisk::High, "storage.offline_check"),
+            Some(ld_repair::REQUIRED_HIGH_RISK_PHRASE.to_owned())
+        );
+        assert_eq!(
+            required_confirmation_phrase(RepairRisk::Critical, "boot.rebuild_grub"),
+            Some(ld_repair::REQUIRED_HIGH_RISK_PHRASE.to_owned())
+        );
+        assert_eq!(
+            required_confirmation_phrase(RepairRisk::Low, "audio.restart_pipewire_user_service"),
+            None
+        );
+        assert_eq!(
+            required_confirmation_phrase(RepairRisk::Medium, "service.restart"),
+            None
+        );
+        assert_eq!(
+            required_confirmation_phrase(RepairRisk::Informational, "info.check"),
+            None
+        );
     }
 }

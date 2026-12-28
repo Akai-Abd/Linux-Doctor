@@ -43,6 +43,7 @@ ApplicationWindow {
         shellViewModel: root.shellViewModel
         currentPage: root.currentPage
         isScanning: bridge.is_scanning
+        isRepairing: bridge.is_repairing
         statusMessage: bridge.status_message
         searchResults: root.parseJsonObject(bridge.search_results_json)
         reportPreview: root.parseJsonObject(bridge.report_preview_json)
@@ -59,6 +60,10 @@ ApplicationWindow {
         onFindingSelected: function(findingId) {
             bridge.select_finding(findingId)
         }
+        onReviewRepairRequested: function(pbId) {
+            bridge.select_repair_playbook(pbId)
+        }
+        onCancelRepairRequested: bridge.cancel_repair()
         onRepairApprovalSubmitted: function(acknowledged, typedPhrase) {
             bridge.submit_repair_approval(acknowledged, typedPhrase)
         }

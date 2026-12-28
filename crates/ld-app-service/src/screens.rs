@@ -27,6 +27,8 @@ use ld_domain::{
     PackageManagerKind, RedactionLevel, RepairPlan, ResultStatus, ScanStatus, ScanSummary,
     Severity,
 };
+use ld_playbooks::Playbook;
+use ld_repair::RepairProgressEvent;
 use ld_reporting::ReportPreview;
 use ld_storage::{NotificationRecord, RepairTransactionSummaryRecord};
 use std::collections::HashMap;
@@ -37,10 +39,10 @@ pub const UI_RUNTIME_STATUS: &str = "Qt 6/QML component tree and view models are
     rendering are not yet compiled or visually verified on this host (qt6-base-dev and \
     qt6-declarative-dev headers absent).";
 
-/// Repair backend disclosure explaining Task 7 / Polkit VM gate status.
-pub const REPAIR_BACKEND_STATUS: &str = "Unavailable: privileged repair execution is not \
-    connected in this build (requires Task 7 repair engine and Polkit VM gate verification).";
+/// Guidance shown on finding details before a repair plan review is opened.
+pub const FINDING_REPAIR_GUIDANCE: &str = "Review a repair plan to check signature trust, platform compatibility, and Polkit authorization requirements.";
 
+const BACKUP_NOTICE: &str = "Backups reduce risk before supported mutations but are not a universal rollback guarantee.";
 const NOT_COLLECTED_REASON: &str = "No fresh observation was collected in the latest scan.";
 
 /// Input bundle used to build an [`AppSnapshotDto`] without leaking storage types.
@@ -96,7 +98,7 @@ pub(crate) fn finding_to_detail(
             .collect(),
         evidence,
         remediation_ids: finding.remediation_ids.clone(),
-        repair_availability_note: REPAIR_BACKEND_STATUS.to_owned(),
+        repair_availability_note: FINDING_REPAIR_GUIDANCE.to_owned(),
     }
 }
 
@@ -144,9 +146,145 @@ pub(crate) fn plan_to_review_dto(plan: &RepairPlan) -> RepairReviewDto {
         requires_reboot: plan.requires_reboot,
         required_confirmation_phrase: required_confirmation_phrase(plan.risk, &plan.playbook_id),
         bulk_fix_all_allowed: !risk.requires_typed_confirmation,
-        backup_notice: "Backups reduce risk before supported mutations but are not a universal rollback guarantee.".to_owned(),
-        execution_availability: REPAIR_BACKEND_STATUS.to_owned(),
+        backup_notice: BACKUP_NOTICE.to_owned(),
+        execution_availability:
+            "Legacy repair plan preview only; select a signed playbook to review and execute."
+                .to_owned(),
+        can_execute: false,
+        execution_mode_label: "Blocked".to_owned(),
     }
+}
+
+/// Converts a declarative [`Playbook`] into a review screen DTO.
+pub(crate) fn playbook_to_review_dto(
+    playbook: &Playbook,
+    can_execute: bool,
+    execution_mode_label: &str,
+    availability: &str,
+) -> RepairReviewDto {
+    let risk = risk_display(playbook.risk);
+    let steps = playbook
+        .operations
+        .iter()
+        .map(|step| RepairStepDisplayDto {
+            step_id: step.id.clone(),
+            operation_id: step.operation_id.clone(),
+            title: step.operation_id.clone(),
+            risk: risk.clone(),
+            reversible: step.rollback.is_some(),
+            state_label: "Pending review".to_owned(),
+            output_summary: None,
+            verification_passed: None,
+        })
+        .collect();
+
+    RepairReviewDto {
+        plan_id: format!("preview-{}", playbook.id),
+        playbook_id: playbook.id.clone(),
+        playbook_version: playbook.version.clone(),
+        title: playbook.title.clone(),
+        description: playbook.description.clone(),
+        risk: risk.clone(),
+        steps,
+        requires_reboot: playbook.requires_reboot,
+        required_confirmation_phrase: required_confirmation_phrase(playbook.risk, &playbook.id),
+        bulk_fix_all_allowed: !risk.requires_typed_confirmation,
+        backup_notice: BACKUP_NOTICE.to_owned(),
+        execution_availability: availability.to_owned(),
+        can_execute,
+        execution_mode_label: execution_mode_label.to_owned(),
+    }
+}
+
+/// Maps a durable [`RepairProgressEvent`] into a [`RepairProgressScreenDto`] without exposing `ld-repair` types.
+pub(crate) fn progress_event_to_screen_dto(
+    event: &RepairProgressEvent,
+) -> RepairProgressScreenDto {
+    let all_required_verified = !event.steps.is_empty()
+        && event
+            .steps
+            .iter()
+            .all(|step| step.verification_passed == Some(true));
+    let outcome_label = repair_outcome_label(event.state, all_required_verified).to_owned();
+    let risk = risk_display(event.risk_level);
+    let rollback_status = if event.steps.iter().any(|s| s.backup_id.is_some()) {
+        "Backup recorded (not a rollback guarantee)".to_owned()
+    } else {
+        "No backup recorded".to_owned()
+    };
+    let steps = event
+        .steps
+        .iter()
+        .map(|s| {
+            let op_id = if s.operation_id.trim().is_empty() {
+                UNAVAILABLE_LABEL.to_owned()
+            } else {
+                s.operation_id.clone()
+            };
+            RepairStepDisplayDto {
+                step_id: s.step_id.to_string(),
+                operation_id: op_id.clone(),
+                title: op_id,
+                risk: risk.clone(),
+                reversible: s.rollback_supported,
+                state_label: step_state_label(s.state).to_owned(),
+                output_summary: s.output_summary.as_deref().map(|msg| redact_text(msg).0),
+                verification_passed: s.verification_passed,
+            }
+        })
+        .collect();
+
+    let completed = u32::try_from(
+        event
+            .steps
+            .iter()
+            .filter(|s| is_terminal_step_state(s.state))
+            .count(),
+    )
+    .unwrap_or(u32::MAX);
+    let total = u32::try_from(event.steps.len()).unwrap_or(u32::MAX);
+    let progress = ProgressState::from_counts(
+        completed,
+        (!event.steps.is_empty()).then_some(total),
+        outcome_label.clone(),
+    );
+    let banner_status = repair_banner_status(event.state, &outcome_label).to_owned();
+    let active_transaction = RepairTransactionDto {
+        id: event.transaction_id.to_string(),
+        plan_id: event.plan_id.to_string(),
+        playbook_id: if event.playbook_id.trim().is_empty() {
+            UNAVAILABLE_LABEL.to_owned()
+        } else {
+            event.playbook_id.clone()
+        },
+        risk,
+        state: event.state,
+        outcome_label: outcome_label.clone(),
+        created_at: event.created_at,
+        updated_at: event.updated_at,
+        steps,
+        audit_correlation_id: event.audit_correlation_id.clone(),
+        rollback_status,
+    };
+
+    RepairProgressScreenDto {
+        active_transaction: Some(active_transaction),
+        banner_status,
+        progress,
+        can_cancel: event.can_cancel,
+        backend_status: outcome_label,
+    }
+}
+
+fn is_terminal_step_state(state: ld_domain::RepairStepState) -> bool {
+    matches!(
+        state,
+        ld_domain::RepairStepState::Succeeded
+            | ld_domain::RepairStepState::Failed
+            | ld_domain::RepairStepState::Skipped
+            | ld_domain::RepairStepState::RolledBack
+            | ld_domain::RepairStepState::RollbackFailed
+    )
 }
 
 /// Converts a [`ReportPreview`] into a serializable [`ReportPreviewDto`].
@@ -849,17 +987,21 @@ fn build_repair_screens(
             |tx| tx.outcome_label.clone(),
         ),
     };
+    let backend_status = active_tx.as_ref().map_or_else(
+        || "No repair transaction active. Select a finding and review a signed playbook to begin.".to_owned(),
+        |tx| tx.outcome_label.clone(),
+    );
     (
         RepairProgressScreenDto {
             active_transaction: active_tx,
             banner_status: banner_status.to_owned(),
             progress,
             can_cancel: false,
-            backend_status: REPAIR_BACKEND_STATUS.to_owned(),
+            backend_status,
         },
         RepairHistoryScreenDto {
             transactions: tx_dtos,
-            notice: "Read-only audit history. Live privileged repairs are unavailable until Task 7 and Polkit VM gates complete.".to_owned(),
+            notice: "Read-only audit history of persisted repair transactions and verification outcomes.".to_owned(),
         },
     )
 }
@@ -1666,5 +1808,222 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn repair_availability_copy_does_not_mention_task_7() {
+        use ld_domain::{FindingId, RepairStepPreview};
+
+        let plan = RepairPlan {
+            id: RepairPlanId::new(),
+            playbook_id: "audio.restart_pipewire_user_service".to_owned(),
+            playbook_version: "1.0.0".to_owned(),
+            title: "Restart PipeWire".to_owned(),
+            description: "Restarts the user audio service.".to_owned(),
+            finding_ids: vec![FindingId::new()],
+            risk: RepairRisk::Low,
+            steps: vec![RepairStepPreview {
+                id: RepairStepId::new(),
+                operation_id: "systemd.user_service.restart".to_owned(),
+                title: "Restart PipeWire".to_owned(),
+                description: "Restarts the PipeWire user unit.".to_owned(),
+                risk: RepairRisk::Low,
+                reversible: true,
+            }],
+            requires_reboot: false,
+            estimated_duration_seconds: Some(15),
+        };
+
+        assert!(!FINDING_REPAIR_GUIDANCE.contains("Task 7"));
+        let review = plan_to_review_dto(&plan);
+        assert!(!review.execution_availability.contains("Task 7"));
+        assert!(!review.can_execute);
+        assert_eq!(review.execution_mode_label, "Blocked");
+
+        let (progress, history) = build_repair_screens(&[]);
+        assert!(!progress.backend_status.contains("Task 7"));
+        assert!(!history.notice.contains("Task 7"));
+    }
+
+    #[test]
+    fn progress_event_to_screen_dto_computes_determinate_progress_and_honest_outcome() {
+        use ld_repair::{RepairProgressEvent, RepairProgressStepSnapshot};
+
+        let now = UnixMillis(1_760_000_000_000);
+        let step_one_id = RepairStepId::new();
+        let step_two_id = RepairStepId::new();
+        let running_event = RepairProgressEvent {
+            transaction_id: RepairTransactionId::new(),
+            plan_id: RepairPlanId::new(),
+            playbook_id: "audio.restart_pipewire_user_service".to_owned(),
+            playbook_version: "1.0.0".to_owned(),
+            risk_level: RepairRisk::Low,
+            state: RepairTransactionState::Executing,
+            created_at: now,
+            updated_at: now,
+            audit_correlation_id: "corr-run".to_owned(),
+            steps: vec![
+                RepairProgressStepSnapshot {
+                    step_id: step_one_id,
+                    ordinal: 0,
+                    operation_id: "systemd.user_service.restart".to_owned(),
+                    state: RepairStepState::Succeeded,
+                    output_summary: Some("restarted".to_owned()),
+                    verification_passed: Some(true),
+                    rollback_supported: true,
+                    backup_id: None,
+                },
+                RepairProgressStepSnapshot {
+                    step_id: step_two_id,
+                    ordinal: 1,
+                    operation_id: "systemd.user_service.verify".to_owned(),
+                    state: RepairStepState::Executing,
+                    output_summary: None,
+                    verification_passed: None,
+                    rollback_supported: false,
+                    backup_id: None,
+                },
+            ],
+            can_cancel: true,
+        };
+
+        let screen = progress_event_to_screen_dto(&running_event);
+        assert_eq!(screen.banner_status, "loading");
+        assert!(screen.can_cancel);
+        assert!(matches!(
+            screen.progress,
+            ProgressState::Determinate {
+                completed: 1,
+                total: 2,
+                percent: 50,
+                ..
+            }
+        ));
+        let tx = screen
+            .active_transaction
+            .expect("active transaction should be present");
+        assert_eq!(tx.steps.len(), 2);
+        assert_eq!(tx.steps[0].state_label, "Completed");
+        assert_eq!(tx.steps[1].state_label, "Executing");
+
+        let unverified_event = RepairProgressEvent {
+            state: RepairTransactionState::Succeeded,
+            can_cancel: false,
+            steps: vec![
+                RepairProgressStepSnapshot {
+                    state: RepairStepState::Succeeded,
+                    verification_passed: Some(true),
+                    ..running_event.steps[0].clone()
+                },
+                RepairProgressStepSnapshot {
+                    state: RepairStepState::Succeeded,
+                    verification_passed: Some(false),
+                    ..running_event.steps[1].clone()
+                },
+            ],
+            ..running_event
+        };
+        let unverified_screen = progress_event_to_screen_dto(&unverified_event);
+        assert_eq!(unverified_screen.banner_status, "failure");
+        assert!(!unverified_screen.can_cancel);
+        assert!(matches!(
+            unverified_screen.progress,
+            ProgressState::Determinate {
+                completed: 2,
+                total: 2,
+                percent: 100,
+                ..
+            }
+        ));
+        let unverified_tx = unverified_screen
+            .active_transaction
+            .expect("terminal transaction should be present");
+        assert_ne!(unverified_tx.outcome_label, "Repaired and verified");
+        assert_eq!(
+            unverified_tx.outcome_label,
+            "Repair attempted, not verified"
+        );
+    }
+
+    #[test]
+    fn playbook_to_review_dto_maps_metadata_steps_and_confirmation_phrase() {
+        use ld_domain::ReviewStatus;
+        use ld_playbooks::{BackupRequirement, PlaybookPlatforms, PlaybookStep};
+
+        let playbook = Playbook {
+            id: "storage.offline_check".to_owned(),
+            version: "1.2.0".to_owned(),
+            title: "Offline storage check".to_owned(),
+            description: "Checks filesystem metadata.".to_owned(),
+            platforms: PlaybookPlatforms {
+                distro_ids: vec!["ubuntu".to_owned()],
+                architectures: vec!["x86_64".to_owned()],
+                init_systems: vec![InitSystem::Systemd],
+                min_kernel: None,
+                max_kernel: None,
+            },
+            risk: RepairRisk::High,
+            requires_reboot: true,
+            review_status: ReviewStatus::Verified,
+            deprecation: None,
+            evidence_requirements: Vec::new(),
+            operations: vec![PlaybookStep {
+                id: "step-1".to_owned(),
+                operation_id: "storage.fsck.preview".to_owned(),
+                arguments: serde_json::json!({}),
+                timeout_seconds: 30,
+                preconditions: Vec::new(),
+                backup: BackupRequirement::None,
+                verify: None,
+                rollback: None,
+            }],
+            signature: None,
+        };
+
+        let dto = playbook_to_review_dto(&playbook, false, "Blocked", "High risk blocked");
+        assert_eq!(dto.plan_id, "preview-storage.offline_check");
+        assert_eq!(dto.playbook_id, "storage.offline_check");
+        assert_eq!(dto.playbook_version, "1.2.0");
+        assert!(!dto.can_execute);
+        assert_eq!(dto.execution_mode_label, "Blocked");
+        assert_eq!(dto.execution_availability, "High risk blocked");
+        assert!(dto.requires_reboot);
+        assert!(!dto.bulk_fix_all_allowed);
+        assert_eq!(
+            dto.required_confirmation_phrase.as_deref(),
+            Some(ld_repair::REQUIRED_HIGH_RISK_PHRASE)
+        );
+        assert_eq!(dto.steps.len(), 1);
+        assert_eq!(dto.steps[0].step_id, "step-1");
+        assert_eq!(dto.steps[0].operation_id, "storage.fsck.preview");
+        assert!(!dto.steps[0].reversible);
+        assert_eq!(dto.steps[0].state_label, "Pending review");
+    }
+
+    #[test]
+    fn repair_review_dto_defaults_can_execute_false_on_legacy_json() {
+        let legacy = serde_json::json!({
+            "plan_id": "plan-1",
+            "playbook_id": "pb-1",
+            "playbook_version": "1.0.0",
+            "title": "Sample repair",
+            "description": "Legacy DTO without execution fields.",
+            "risk": {
+                "label": "Low",
+                "icon": "shield-check",
+                "requires_separate_step": true,
+                "requires_typed_confirmation": false
+            },
+            "steps": [],
+            "requires_reboot": false,
+            "required_confirmation_phrase": null,
+            "bulk_fix_all_allowed": true,
+            "backup_notice": "Backup notice",
+            "execution_availability": "Unavailable"
+        });
+        let dto: RepairReviewDto =
+            serde_json::from_value(legacy).expect("legacy JSON should deserialize");
+        assert!(!dto.can_execute);
+        assert!(dto.execution_mode_label.is_empty());
     }
 }

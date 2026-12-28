@@ -6,6 +6,8 @@ import "../components"
 ScrollView {
     id: page
     property var viewModel: ({})
+    property bool isRepairing: false
+    signal cancelRepairClicked()
 
     function derivedBannerStatus() {
         if (page.viewModel && page.viewModel.banner_status) {
@@ -53,6 +55,14 @@ ScrollView {
             status: page.derivedBannerStatus()
             progress: page.viewModel.progress || ({ mode: "indeterminate", label: "" })
             message: page.viewModel.backend_status || ""
+        }
+
+        Button {
+            visible: page.isRepairing || Boolean(page.viewModel && page.viewModel.can_cancel)
+            text: qsTr("Cancel repair")
+            activeFocusOnTab: true
+            onClicked: page.cancelRepairClicked()
+            Accessible.name: qsTr("Cancel active repair")
         }
 
         TransactionTimeline {

@@ -2,18 +2,19 @@
 
 use crate::dto::{
     AppSnapshotDto, CorrelationReportVm, FindingDetailDto, KnowledgeSearchResponseVm,
-    RecommendationsReportVm, RepairApprovalDto, RepairReviewDto, RepairTransactionDto,
-    ReportPreviewDto, ScanRunDto, TrustedKeyDto,
+    RecommendationsReportVm, RepairApprovalDto, RepairProgressScreenDto, RepairReviewDto,
+    RepairTransactionDto, ReportPreviewDto, ScanRunDto, TrustedKeyDto,
 };
 use crate::recommendations::build_recommendations;
 use crate::screens::{
-    REPAIR_BACKEND_STATUS, SnapshotInput, build_snapshot, correlation_report_to_dto,
-    finding_to_detail, finding_to_list_item, plan_to_review_dto, report_to_dto,
-    scan_to_history_item, transaction_to_dto,
+    SnapshotInput, build_snapshot, correlation_report_to_dto, finding_to_detail,
+    finding_to_list_item, plan_to_review_dto, playbook_to_review_dto,
+    progress_event_to_screen_dto, report_to_dto, scan_to_history_item, transaction_to_dto,
 };
 use crate::state::{
     ApprovalGateResult, AsyncActionState, CancellationHandle, SafeUiError, evaluate_repair_approval,
 };
+use crate::trust::{RepairPathsConfig, load_playbook_by_id, load_trusted_keys};
 use async_trait::async_trait;
 use ld_agent_client::{AgentClient, DbusAgentClient};
 use ld_collectors::network::{DisabledNetworkProbe, detect_proxy_env};
@@ -27,18 +28,21 @@ use ld_collectors::{
 use ld_config::{AppConfig, MIN_AUDIT_RETENTION_DAYS};
 use ld_diagnostics::{correlate_findings, run_scan_cancellable};
 use ld_domain::{
-    AppError, DiagnosticCategory, ErrorCode, InitSystem, RepairPlan, RepairTransactionState,
-    ScanId, ScanRequest, ScanScope, UnixMillis,
+    AppError, DiagnosticCategory, ErrorCode, InitSystem, RepairPlan, RepairRisk,
+    RepairTransactionState, ScanId, ScanRequest, ScanScope, UnixMillis,
 };
 use ld_knowledge::KnowledgeCacheStore;
 use ld_knowledge::protocol::MAX_SEARCH_LIMIT;
 use ld_operation_registry::{DirectHostExecutor, OperationRegistry};
 use ld_platform::{LinuxPlatformProvider, PlatformProvider, read_bounded_file};
 use ld_playbooks::{
-    BackupRequirement, Ed25519SignatureVerifier, PlatformTarget, Playbook, SignatureVerifier,
-    TrustStore, TrustedKey, canonical_playbook_payload,
+    BackupRequirement, Ed25519SignatureVerifier, PlatformTarget, Playbook, PlaybookPlatforms,
+    SignatureVerifier, TrustStore, TrustedKey, canonical_playbook_payload,
 };
-use ld_repair::{NoopFaultInjector, RepairApprovalInput, RepairEngine, RepairOutcome, RiskPolicy};
+use ld_repair::{
+    NoopFaultInjector, RepairApprovalInput, RepairEngine, RepairOutcome, RepairProgressSink,
+    RiskPolicy,
+};
 use ld_reporting::build_redacted_report;
 use ld_rules::yaml::YamlRule;
 use ld_rules::{
@@ -100,6 +104,7 @@ pub struct AppService {
     architecture: String,
     default_config: AppConfig,
     agent_client: Option<Arc<dyn AgentClient>>,
+    repair_paths: RepairPathsConfig,
 }
 
 impl fmt::Debug for AppService {
@@ -111,6 +116,7 @@ impl fmt::Debug for AppService {
             .field("architecture", &self.architecture)
             .field("default_config", &self.default_config)
             .field("has_custom_agent_client", &self.agent_client.is_some())
+            .field("repair_paths", &self.repair_paths)
             .finish()
     }
 }
@@ -145,6 +151,7 @@ impl AppService {
             architecture: arch,
             default_config: AppConfig::default(),
             agent_client: None,
+            repair_paths: RepairPathsConfig::default(),
         })
     }
 
@@ -176,7 +183,15 @@ impl AppService {
             architecture: arch,
             default_config: AppConfig::default(),
             agent_client: None,
+            repair_paths: RepairPathsConfig::default(),
         })
+    }
+
+    /// Overrides the local trusted-key and playbook catalog paths used for repair review and execution.
+    #[must_use]
+    pub fn with_repair_paths(mut self, config: RepairPathsConfig) -> Self {
+        self.repair_paths = config;
+        self
     }
 
     /// Overrides the privileged agent client (used by integration tests).
@@ -703,14 +718,149 @@ impl AppService {
         AsyncActionState::Failure {
             error: SafeUiError::new(
                 ErrorCode::CapabilityUnavailable,
-                REPAIR_BACKEND_STATUS,
+                "Legacy repair plan execution is unavailable; review and execute a signed playbook instead.",
                 false,
-                Some(
-                    "Review findings and wait for Task 7 repair engine and Polkit VM verification.",
-                ),
+                Some("Select a finding and review a signed repair playbook to check trust and authorization requirements."),
                 "ld-app-service",
             ),
         }
+    }
+
+    /// Loads a playbook from the configured local catalog and returns a review DTO with honest
+    /// fail-closed availability status.
+    ///
+    /// Missing/invalid signatures, empty trust stores, deferred operations, unsupported platforms,
+    /// and `High`/`Critical` risk playbooks still return `Ok(RepairReviewDto)` with
+    /// `can_execute: false` and the blocking reason in `execution_availability`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a safe [`SafeUiError`] only if `playbook_id` is invalid, missing from the catalog,
+    /// or cannot be parsed safely.
+    pub async fn prepare_repair_review(
+        &self,
+        playbook_id: &str,
+    ) -> Result<RepairReviewDto, SafeUiError> {
+        let loaded = load_playbook_by_id(&self.repair_paths.playbooks_dir, playbook_id)?;
+        let trust_keys_result = load_trusted_keys(&self.repair_paths.trust);
+        let platform = self.load_platform_target().await;
+        let now = now_unix_millis();
+
+        match evaluate_playbook_availability(&loaded.playbook, &trust_keys_result, &platform, now) {
+            PlaybookAvailability::Ready {
+                mode_label,
+                message,
+                ..
+            } => Ok(playbook_to_review_dto(
+                &loaded.playbook,
+                true,
+                mode_label,
+                message,
+            )),
+            PlaybookAvailability::Blocked { message, .. } => Ok(playbook_to_review_dto(
+                &loaded.playbook,
+                false,
+                "Blocked",
+                &message,
+            )),
+        }
+    }
+
+    /// Loads a playbook from the configured catalog, enforces all fail-closed availability and
+    /// signature checks, and executes it while streaming live [`RepairProgressScreenDto`] updates.
+    pub async fn execute_playbook_repair_with_progress(
+        &self,
+        playbook_id: &str,
+        approval: RepairApprovalDto,
+        cancel: Option<&CancellationHandle>,
+        progress_tx: tokio::sync::mpsc::UnboundedSender<RepairProgressScreenDto>,
+    ) -> AsyncActionState<RepairTransactionDto> {
+        let loaded = match load_playbook_by_id(&self.repair_paths.playbooks_dir, playbook_id) {
+            Ok(loaded) => loaded,
+            Err(error) => return AsyncActionState::Failure { error },
+        };
+        let trust_keys_result = load_trusted_keys(&self.repair_paths.trust);
+        let platform = self.load_platform_target().await;
+        let now = now_unix_millis();
+
+        let (trust_store, needs_root_agent) = match evaluate_playbook_availability(
+            &loaded.playbook,
+            &trust_keys_result,
+            &platform,
+            now,
+        ) {
+            PlaybookAvailability::Ready {
+                trust_store,
+                needs_root_agent,
+                ..
+            } => (trust_store, needs_root_agent),
+            PlaybookAvailability::Blocked {
+                code,
+                message,
+                user_action,
+            } => {
+                return AsyncActionState::Failure {
+                    error: SafeUiError::new(code, message, false, user_action, "ld-app-service"),
+                };
+            }
+        };
+
+        if cancel.is_some_and(CancellationHandle::is_cancelled) {
+            return AsyncActionState::Cancelled {
+                message: "Repair cancelled before execution started.".to_owned(),
+            };
+        }
+
+        let agent = match self.resolve_agent_client(needs_root_agent).await {
+            Ok(client) => client,
+            Err(error) => return AsyncActionState::Failure { error },
+        };
+
+        let progress_sink: RepairProgressSink = Arc::new(move |event| {
+            let dto = progress_event_to_screen_dto(&event);
+            let _ = progress_tx.send(dto);
+        });
+
+        let registry = Arc::new(build_app_operation_registry());
+        let repository: Arc<dyn ld_storage::RepairRepository> = self.storage.clone();
+        let engine = RepairEngine::new_local_user_session(
+            registry,
+            repository,
+            agent,
+            Arc::new(Ed25519SignatureVerifier),
+            trust_store,
+            Arc::new(NoopFaultInjector),
+            RiskPolicy::default(),
+        );
+        let approval_input = RepairApprovalInput {
+            approved_step_ids: approval.approved_step_ids,
+            typed_confirmation: trim_confirmation(approval.typed_confirmation),
+            impact_disclosed: approval.impact_disclosed,
+            recovery_guidance: approval.recovery_guidance,
+            is_fix_all: approval.is_fix_all,
+            actor: approval.actor,
+        };
+
+        let outcome = match engine
+            .execute_playbook_with_progress(
+                &loaded.playbook,
+                &platform,
+                &approval_input,
+                now,
+                cancel.map(CancellationHandle::raw_flag),
+                Some(progress_sink),
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                return AsyncActionState::Failure {
+                    error: SafeUiError::from_app_error(err),
+                };
+            }
+        };
+
+        self.outcome_to_action_state(&outcome).await
     }
 
     /// Validates an Ed25519-signed declarative playbook and executes it across the
@@ -761,7 +911,7 @@ impl AppService {
         );
         let approval_input = RepairApprovalInput {
             approved_step_ids: approval.approved_step_ids,
-            typed_confirmation: approval.typed_confirmation,
+            typed_confirmation: trim_confirmation(approval.typed_confirmation),
             impact_disclosed: approval.impact_disclosed,
             recovery_guidance: approval.recovery_guidance,
             is_fix_all: approval.is_fix_all,
@@ -1098,6 +1248,209 @@ fn now_unix_millis() -> UnixMillis {
     UnixMillis(millis)
 }
 
+enum PlaybookAvailability {
+    Ready {
+        trust_store: TrustStore,
+        mode_label: &'static str,
+        message: &'static str,
+        needs_root_agent: bool,
+    },
+    Blocked {
+        code: ErrorCode,
+        message: String,
+        user_action: Option<&'static str>,
+    },
+}
+
+fn trim_confirmation(raw: Option<String>) -> Option<String> {
+    raw.map(|phrase| phrase.trim().to_owned())
+}
+
+fn build_trust_store(keys: &[TrustedKeyDto]) -> TrustStore {
+    TrustStore::new(keys.iter().map(|key| TrustedKey {
+        key_id: key.key_id.clone(),
+        algorithm: key.algorithm.clone(),
+        public_key_hex: key.public_key_hex.clone(),
+        revoked: key.revoked,
+        expires_at: key.expires_at,
+    }))
+}
+
+fn compare_kernel(a: &str, b: &str) -> std::cmp::Ordering {
+    let parse = |s: &str| -> Vec<u64> {
+        s.split(['-', '+'])
+            .next()
+            .unwrap_or(s)
+            .split('.')
+            .map(|p| p.parse::<u64>().unwrap_or(0))
+            .collect()
+    };
+    let pa = parse(a);
+    let pb = parse(b);
+    for i in 0..pa.len().max(pb.len()) {
+        let va = pa.get(i).copied().unwrap_or(0);
+        let vb = pb.get(i).copied().unwrap_or(0);
+        match va.cmp(&vb) {
+            std::cmp::Ordering::Equal => {}
+            ord => return ord,
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+fn is_platform_compatible(req: &PlaybookPlatforms, host: &PlatformTarget) -> bool {
+    if !req
+        .distro_ids
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(&host.distro_id))
+    {
+        return false;
+    }
+    if !req
+        .architectures
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(&host.architecture))
+    {
+        return false;
+    }
+    if !req.init_systems.contains(&host.init_system) {
+        return false;
+    }
+    if let (Some(min_k), Some(actual_k)) = (&req.min_kernel, &host.kernel_version)
+        && compare_kernel(actual_k, min_k) == std::cmp::Ordering::Less
+    {
+        return false;
+    }
+    if let (Some(max_k), Some(actual_k)) = (&req.max_kernel, &host.kernel_version)
+        && compare_kernel(actual_k, max_k) == std::cmp::Ordering::Greater
+    {
+        return false;
+    }
+    true
+}
+
+/// Evaluates playbook execution availability in the exact Spec §5.3 fail-closed priority order:
+/// 1. Deferred package operations
+/// 2. `Critical` risk
+/// 3. `High` risk
+/// 4. Platform compatibility
+/// 5. Trust store load error or empty store
+/// 6. Missing, invalid, expired, or revoked Ed25519 signature
+/// 7. Ready (unprivileged user session vs privileged root agent)
+fn evaluate_playbook_availability(
+    playbook: &Playbook,
+    trust_keys_result: &Result<Vec<TrustedKeyDto>, SafeUiError>,
+    platform: &PlatformTarget,
+    now: UnixMillis,
+) -> PlaybookAvailability {
+    if let Err(err) = check_deferred_package_ops(playbook) {
+        return PlaybookAvailability::Blocked {
+            code: err.code,
+            message: err.message,
+            user_action: Some("Package metadata refresh operations are not enabled in this build."),
+        };
+    }
+
+    if playbook.risk == RepairRisk::Critical {
+        return PlaybookAvailability::Blocked {
+            code: ErrorCode::UnsafeOperation,
+            message: "Blocked: critical-risk repairs are disabled in this build.".to_owned(),
+            user_action: Some("Critical-risk repairs are excluded from desktop automation."),
+        };
+    }
+
+    if playbook.risk == RepairRisk::High {
+        return PlaybookAvailability::Blocked {
+            code: ErrorCode::PreconditionFailed,
+            message: "Blocked: high-risk repairs require operator recovery guidance review, which is not yet exposed in the desktop UI.".to_owned(),
+            user_action: Some("Perform this high-risk repair using reviewed recovery documentation."),
+        };
+    }
+
+    if !is_platform_compatible(&playbook.platforms, platform) {
+        return PlaybookAvailability::Blocked {
+            code: ErrorCode::PlatformUnsupported,
+            message: "Blocked: this playbook does not support the detected OS, architecture, or init system.".to_owned(),
+            user_action: Some("Use a playbook targeting this distribution, architecture, and init system."),
+        };
+    }
+
+    let trust_keys = match trust_keys_result {
+        Ok(keys) if keys.is_empty() => {
+            return PlaybookAvailability::Blocked {
+                code: ErrorCode::PlaybookInvalid,
+                message: "Blocked: no trusted playbook signing keys are configured (fail-closed)."
+                    .to_owned(),
+                user_action: Some(
+                    "Provision valid Ed25519 trusted signing keys before executing playbooks.",
+                ),
+            };
+        }
+        Ok(keys) => keys,
+        Err(err) => {
+            return PlaybookAvailability::Blocked {
+                code: err.code,
+                message: format!("Blocked: {} (fail-closed).", err.message),
+                user_action: Some(
+                    "Fix or remove invalid trusted key or revocation files before executing playbooks.",
+                ),
+            };
+        }
+    };
+
+    let Some(signature) = playbook.signature.as_ref() else {
+        return PlaybookAvailability::Blocked {
+            code: ErrorCode::PlaybookInvalid,
+            message: "Blocked: playbook signature is missing or invalid (fail-closed).".to_owned(),
+            user_action: Some("Use a reviewed, Ed25519-signed playbook."),
+        };
+    };
+
+    let trust_store = build_trust_store(trust_keys);
+    let payload = match canonical_playbook_payload(playbook) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return PlaybookAvailability::Blocked {
+                code: err.code,
+                message: format!(
+                    "Blocked: playbook signature is missing or invalid (fail-closed). {}",
+                    err.message
+                ),
+                user_action: Some("Use a reviewed, Ed25519-signed playbook."),
+            };
+        }
+    };
+
+    if let Err(err) =
+        Ed25519SignatureVerifier.verify_signature(&payload, signature, &trust_store, now)
+    {
+        return PlaybookAvailability::Blocked {
+            code: err.code,
+            message: format!(
+                "Blocked: playbook signature is missing or invalid (fail-closed). {}",
+                err.message
+            ),
+            user_action: Some("Use a reviewed playbook signed by a trusted, unexpired key."),
+        };
+    }
+
+    if playbook_needs_root_agent(playbook) {
+        PlaybookAvailability::Ready {
+            trust_store,
+            mode_label: "Privileged root agent (Polkit required)",
+            message: "Ready: requires Polkit authorization via the privileged root agent.",
+            needs_root_agent: true,
+        }
+    } else {
+        PlaybookAvailability::Ready {
+            trust_store,
+            mode_label: "Unprivileged user session",
+            message: "Ready: runs unprivileged in your user session after approval.",
+            needs_root_agent: false,
+        }
+    }
+}
+
 fn parse_and_verify_playbook(
     playbook_yaml: &str,
     trust_store_keys: &[TrustedKeyDto],
@@ -1124,13 +1477,7 @@ fn parse_and_verify_playbook(
         )
     })?;
 
-    let trust_store = TrustStore::new(trust_store_keys.iter().map(|key| TrustedKey {
-        key_id: key.key_id.clone(),
-        algorithm: key.algorithm.clone(),
-        public_key_hex: key.public_key_hex.clone(),
-        revoked: key.revoked,
-        expires_at: key.expires_at,
-    }));
+    let trust_store = build_trust_store(trust_store_keys);
     let payload = canonical_playbook_payload(&playbook).map_err(SafeUiError::from_app_error)?;
     Ed25519SignatureVerifier
         .verify_signature(&payload, signature, &trust_store, now)
@@ -1150,9 +1497,7 @@ fn check_deferred_package_ops(playbook: &Playbook) -> Result<(), SafeUiError> {
             if DEFERRED_PACKAGE_OPS.contains(&op_id) {
                 return Err(SafeUiError::new(
                     ErrorCode::CapabilityUnavailable,
-                    format!(
-                        "Operation '{op_id}' is deferred from the offline privileged root agent."
-                    ),
+                    "Blocked: package metadata refresh operations are deferred in this build.",
                     false,
                     Some("Package metadata refresh operations are not enabled in this build."),
                     "ld-app-service",
@@ -1724,5 +2069,559 @@ mod tests {
         assert_eq!(found.evidence.len(), 1);
         assert_eq!(found.evidence[0].id, ev.id.to_string());
         assert!(!found.explanation.contains("/home/alice"));
+    }
+
+    fn lower_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write;
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
+
+    fn test_ed25519_keypair(seed_byte: u8) -> (ed25519_dalek::SigningKey, TrustedKeyDto) {
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[seed_byte; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let dto = TrustedKeyDto {
+            key_id: format!("test-ed25519-{seed_byte}"),
+            algorithm: "ed25519".to_owned(),
+            public_key_hex: lower_hex(verifying_key.as_bytes()),
+            revoked: false,
+            expires_at: UnixMillis(4_102_444_800_000),
+        };
+        (signing_key, dto)
+    }
+
+    fn write_keys_file(root: &TempFixtureRoot, rel: &str, keys: &[TrustedKeyDto]) -> PathBuf {
+        let json = serde_json::to_string(keys).expect("serialize keys");
+        root.write(rel, &json);
+        root.0.join(rel)
+    }
+
+    fn build_test_playbook(
+        id: &str,
+        risk: ld_domain::RepairRisk,
+        distros: Vec<&str>,
+        steps: Vec<ld_playbooks::PlaybookStep>,
+        signing: Option<(&ed25519_dalek::SigningKey, &str)>,
+    ) -> String {
+        let mut pb = Playbook {
+            id: id.to_owned(),
+            version: "1.0.0".to_owned(),
+            title: format!("Test playbook {id}"),
+            description: "Unit test playbook description.".to_owned(),
+            platforms: ld_playbooks::PlaybookPlatforms {
+                distro_ids: distros.into_iter().map(str::to_owned).collect(),
+                architectures: vec!["x86_64".to_owned()],
+                init_systems: vec![InitSystem::Systemd],
+                min_kernel: None,
+                max_kernel: None,
+            },
+            risk,
+            requires_reboot: false,
+            review_status: ld_domain::ReviewStatus::Verified,
+            deprecation: None,
+            evidence_requirements: Vec::new(),
+            operations: steps,
+            signature: None,
+        };
+        if let Some((signing_key, key_id)) = signing {
+            use ed25519_dalek::Signer;
+            let payload = canonical_playbook_payload(&pb).expect("canonical payload");
+            let sig = signing_key.sign(&payload);
+            pb.signature = Some(ld_playbooks::PlaybookSignature {
+                key_id: key_id.to_owned(),
+                algorithm: "ed25519".to_owned(),
+                signature_hex: lower_hex(&sig.to_bytes()),
+                signed_at: UnixMillis(1_760_000_000_000),
+            });
+        }
+        serde_yaml_ng::to_string(&pb).expect("serialize playbook yaml")
+    }
+
+    fn user_inspect_step() -> ld_playbooks::PlaybookStep {
+        ld_playbooks::PlaybookStep {
+            id: "inspect_pipewire".to_owned(),
+            operation_id: "systemd.user_service.inspect".to_owned(),
+            arguments: json!({ "service_name": "pipewire" }),
+            timeout_seconds: 15,
+            preconditions: Vec::new(),
+            backup: BackupRequirement::None,
+            verify: None,
+            rollback: None,
+        }
+    }
+
+    fn system_restart_step() -> ld_playbooks::PlaybookStep {
+        ld_playbooks::PlaybookStep {
+            id: "restart_resolved".to_owned(),
+            operation_id: "systemd.system_service.restart".to_owned(),
+            arguments: json!({ "service_name": "systemd-resolved" }),
+            timeout_seconds: 30,
+            preconditions: Vec::new(),
+            backup: BackupRequirement::Required {
+                config_id: "resolved_conf".to_owned(),
+            },
+            verify: None,
+            rollback: None,
+        }
+    }
+
+    use crate::trust::TrustStoreConfig;
+
+    struct StubAgentClient;
+
+    #[async_trait]
+    impl AgentClient for StubAgentClient {
+        async fn get_agent_info(&self) -> Result<ld_agent_protocol::AgentInfoResponse, AppError> {
+            Ok(ld_agent_protocol::AgentInfoResponse {
+                protocol_version: 1,
+                agent_version: "0.1.0-stub".to_owned(),
+                capabilities: vec![
+                    "file.backup_config".to_owned(),
+                    "systemd.system_service.restart".to_owned(),
+                ],
+            })
+        }
+
+        async fn get_system_snapshot(
+            &self,
+            _categories: Vec<String>,
+        ) -> Result<serde_json::Value, AppError> {
+            Ok(json!({}))
+        }
+
+        async fn check_operation(
+            &self,
+            _req: ld_agent_protocol::CheckOperationRequest,
+        ) -> Result<ld_agent_protocol::CheckOperationResponse, AppError> {
+            Ok(ld_agent_protocol::CheckOperationResponse {
+                allowed: true,
+                risk: ld_domain::RepairRisk::High,
+                reasons: Vec::new(),
+                requires_backup: true,
+            })
+        }
+
+        async fn authorize_plan(
+            &self,
+            _req: ld_agent_protocol::AuthorizePlanRequest,
+        ) -> Result<ld_agent_protocol::AuthorizePlanResponse, AppError> {
+            Ok(ld_agent_protocol::AuthorizePlanResponse {
+                authorization_token: "fake-ephemeral-token-do-not-persist".to_owned(),
+                expires_at_ms: 4_102_444_800_000,
+            })
+        }
+
+        async fn execute_operation(
+            &self,
+            req: ld_agent_protocol::ExecuteOperationRequest,
+        ) -> Result<ld_agent_protocol::ExecuteOperationResponse, AppError> {
+            let rollback_handle = if req.operation_id == "file.backup_config" {
+                Some(json!({
+                    "backup_id": "11111111-1111-4111-8111-111111111111",
+                    "checksum_sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                    "size_bytes": 128u64,
+                }))
+            } else {
+                Some(json!({
+                    "service_name": "systemd-resolved",
+                    "previous_state": "active",
+                }))
+            };
+            Ok(ld_agent_protocol::ExecuteOperationResponse {
+                summary: format!("Executed {}", req.operation_id),
+                changed_resources: vec![req.operation_id],
+                rollback_handle,
+            })
+        }
+
+        async fn verify_operation(
+            &self,
+            _transaction_id: String,
+            _operation_id: String,
+            _arguments: serde_json::Value,
+        ) -> Result<bool, AppError> {
+            Ok(true)
+        }
+
+        async fn rollback_operation(
+            &self,
+            _req: ld_agent_protocol::RollbackOperationRequest,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        async fn get_operation_status(
+            &self,
+            _transaction_id: String,
+        ) -> Result<serde_json::Value, AppError> {
+            Ok(json!({}))
+        }
+
+        async fn cancel_transaction(&self, _transaction_id: String) -> Result<bool, AppError> {
+            Ok(false)
+        }
+
+        async fn get_audit_events(
+            &self,
+            _cursor: u64,
+            _limit: u32,
+        ) -> Result<ld_agent_protocol::AuditPage, AppError> {
+            Ok(ld_agent_protocol::AuditPage {
+                items: Vec::new(),
+                next_cursor: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_repair_review_returns_readonly_blocked_review_for_unsigned_playbook_or_empty_keys()
+     {
+        let root = ubuntu_fixture("review-unsigned-empty");
+        let pb_yaml = build_test_playbook(
+            "audio.inspect_unsigned",
+            ld_domain::RepairRisk::Low,
+            vec!["ubuntu"],
+            vec![user_inspect_step()],
+            None,
+        );
+        root.write("playbooks/audio.inspect_unsigned.yaml", &pb_yaml);
+        let playbooks_dir = root.0.join("playbooks");
+
+        // Case 1: Empty trust store.
+        let empty_cfg = RepairPathsConfig {
+            trust: TrustStoreConfig {
+                system_paths_enabled: false,
+                override_keys_path: None,
+                override_revocations_path: None,
+            },
+            playbooks_dir: playbooks_dir.clone(),
+        };
+        let empty_service = AppService::open_in_memory(root.0.clone(), "x86_64")
+            .expect("open service")
+            .with_repair_paths(empty_cfg);
+        let empty_review = empty_service
+            .prepare_repair_review("audio.inspect_unsigned")
+            .await
+            .expect("unsigned playbook review should return Ok");
+        assert!(!empty_review.can_execute);
+        assert_eq!(empty_review.execution_mode_label, "Blocked");
+        assert_eq!(empty_review.steps.len(), 1);
+        assert!(
+            empty_review
+                .execution_availability
+                .contains("no trusted playbook signing keys"),
+            "unexpected availability: {}",
+            empty_review.execution_availability
+        );
+
+        // Case 2: Valid trust store, unsigned playbook.
+        let (_sk, trusted_key) = test_ed25519_keypair(11);
+        let keys_path = write_keys_file(&root, "trusted-keys.json", &[trusted_key]);
+        let valid_cfg = RepairPathsConfig {
+            trust: TrustStoreConfig::from_cli_overrides(Some(keys_path), None),
+            playbooks_dir,
+        };
+        let service = AppService::open_in_memory(root.0.clone(), "x86_64")
+            .expect("open service")
+            .with_repair_paths(valid_cfg);
+        let review = service
+            .prepare_repair_review("audio.inspect_unsigned")
+            .await
+            .expect("unsigned playbook review should return Ok");
+        assert!(!review.can_execute);
+        assert_eq!(review.execution_mode_label, "Blocked");
+        assert_eq!(review.steps.len(), 1);
+        assert!(
+            review
+                .execution_availability
+                .contains("signature is missing"),
+            "unexpected availability: {}",
+            review.execution_availability
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_repair_review_blocks_high_risk_critical_deferred_and_platform_mismatch() {
+        let root = ubuntu_fixture("review-gates");
+        let (sk, trusted_key) = test_ed25519_keypair(12);
+        let keys_path = write_keys_file(&root, "trusted-keys.json", std::slice::from_ref(&trusted_key));
+        let key_id = trusted_key.key_id.as_str();
+
+        let deferred_step = ld_playbooks::PlaybookStep {
+            id: "refresh".to_owned(),
+            operation_id: "package.apt.refresh_metadata".to_owned(),
+            arguments: json!({}),
+            timeout_seconds: 60,
+            preconditions: Vec::new(),
+            backup: BackupRequirement::None,
+            verify: None,
+            rollback: None,
+        };
+        let fixtures = [
+            (
+                "01-deferred.yaml",
+                build_test_playbook(
+                    "pkg.deferred_refresh",
+                    ld_domain::RepairRisk::Low,
+                    vec!["ubuntu"],
+                    vec![deferred_step],
+                    Some((&sk, key_id)),
+                ),
+            ),
+            (
+                "02-critical.yaml",
+                build_test_playbook(
+                    "sys.critical_test",
+                    ld_domain::RepairRisk::Critical,
+                    vec!["fedora"],
+                    vec![user_inspect_step()],
+                    Some((&sk, key_id)),
+                ),
+            ),
+            (
+                "03-high.yaml",
+                build_test_playbook(
+                    "sys.high_test",
+                    ld_domain::RepairRisk::High,
+                    vec!["ubuntu"],
+                    vec![system_restart_step()],
+                    Some((&sk, key_id)),
+                ),
+            ),
+            (
+                "04-mismatch.yaml",
+                build_test_playbook(
+                    "sys.platform_mismatch",
+                    ld_domain::RepairRisk::Low,
+                    vec!["fedora"],
+                    vec![user_inspect_step()],
+                    Some((&sk, key_id)),
+                ),
+            ),
+        ];
+        for (name, yaml) in fixtures {
+            root.write(&format!("playbooks/{name}"), &yaml);
+        }
+
+        let service = AppService::open_in_memory(root.0.clone(), "x86_64")
+            .expect("open service")
+            .with_repair_paths(RepairPathsConfig {
+                trust: TrustStoreConfig::from_cli_overrides(Some(keys_path), None),
+                playbooks_dir: root.0.join("playbooks"),
+            });
+
+        let expected = [
+            ("pkg.deferred_refresh", "Blocked: package metadata"),
+            ("sys.critical_test", "Blocked: critical-risk"),
+            ("sys.high_test", "Blocked: high-risk"),
+            (
+                "sys.platform_mismatch",
+                "Blocked: this playbook does not support",
+            ),
+        ];
+        for (id, prefix) in expected {
+            let review = service
+                .prepare_repair_review(id)
+                .await
+                .expect("review should return Ok");
+            assert!(!review.can_execute, "expected {id} blocked");
+            assert!(
+                review.execution_availability.starts_with(prefix),
+                "unexpected availability for {id}: {}",
+                review.execution_availability
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_repair_review_marks_valid_signed_user_session_playbook_ready() {
+        let root = ubuntu_fixture("review-ready-user");
+        let (sk, trusted_key) = test_ed25519_keypair(13);
+        let keys_path = write_keys_file(&root, "trusted-keys.json", std::slice::from_ref(&trusted_key));
+        let yaml = build_test_playbook(
+            "audio.inspect_signed",
+            ld_domain::RepairRisk::Low,
+            vec!["ubuntu"],
+            vec![user_inspect_step()],
+            Some((&sk, &trusted_key.key_id)),
+        );
+        root.write("playbooks/audio.inspect_signed.yaml", &yaml);
+
+        let service = AppService::open_in_memory(root.0.clone(), "x86_64")
+            .expect("open service")
+            .with_repair_paths(RepairPathsConfig {
+                trust: TrustStoreConfig::from_cli_overrides(Some(keys_path), None),
+                playbooks_dir: root.0.join("playbooks"),
+            });
+
+        let review = service
+            .prepare_repair_review("audio.inspect_signed")
+            .await
+            .expect("ready user-session review");
+        assert!(review.can_execute);
+        assert_eq!(review.execution_mode_label, "Unprivileged user session");
+        assert!(
+            review.execution_availability.starts_with("Ready:"),
+            "unexpected availability: {}",
+            review.execution_availability
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_playbook_repair_with_progress_streams_events_and_rejects_high_risk() {
+        let root = ubuntu_fixture("exec-progress");
+        let (sk, trusted_key) = test_ed25519_keypair(14);
+        let keys_path = write_keys_file(&root, "trusted-keys.json", std::slice::from_ref(&trusted_key));
+        let user_yaml = build_test_playbook(
+            "audio.inspect_progress",
+            ld_domain::RepairRisk::Low,
+            vec!["ubuntu"],
+            vec![user_inspect_step()],
+            Some((&sk, &trusted_key.key_id)),
+        );
+        let high_yaml = build_test_playbook(
+            "sys.high_blocked",
+            ld_domain::RepairRisk::High,
+            vec!["ubuntu"],
+            vec![ld_playbooks::PlaybookStep {
+                id: "restart_resolved".to_owned(),
+                operation_id: "systemd.system_service.restart".to_owned(),
+                arguments: json!({ "service_name": "systemd-resolved" }),
+                timeout_seconds: 30,
+                preconditions: Vec::new(),
+                backup: BackupRequirement::Required {
+                    config_id: "resolved_conf".to_owned(),
+                },
+                verify: None,
+                rollback: None,
+            }],
+            Some((&sk, &trusted_key.key_id)),
+        );
+        root.write("playbooks/user.yaml", &user_yaml);
+        root.write("playbooks/high.yaml", &high_yaml);
+
+        let service = AppService::open_in_memory(root.0.clone(), "x86_64")
+            .expect("open service")
+            .with_repair_paths(RepairPathsConfig {
+                trust: TrustStoreConfig::from_cli_overrides(Some(keys_path), None),
+                playbooks_dir: root.0.join("playbooks"),
+            });
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let approval = RepairApprovalDto {
+            approved_step_ids: vec!["inspect_pipewire".to_owned()],
+            typed_confirmation: None,
+            impact_disclosed: true,
+            recovery_guidance: None,
+            is_fix_all: false,
+            actor: "test-user".to_owned(),
+        };
+        let cancel = CancellationHandle::new();
+        let _outcome = service
+            .execute_playbook_repair_with_progress(
+                "audio.inspect_progress",
+                approval,
+                Some(&cancel),
+                tx,
+            )
+            .await;
+
+        let mut events = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            events.push(evt);
+        }
+        assert!(
+            events.len() >= 3,
+            "expected at least 3 progress events, got {}",
+            events.len()
+        );
+        let last_state = events
+            .last()
+            .and_then(|evt| evt.active_transaction.as_ref())
+            .map(|t| t.state)
+            .expect("last event must contain active_transaction");
+        assert!(
+            matches!(
+                last_state,
+                RepairTransactionState::Succeeded
+                    | RepairTransactionState::PartiallySucceeded
+                    | RepairTransactionState::Failed
+                    | RepairTransactionState::RolledBack
+                    | RepairTransactionState::RollbackFailed
+                    | RepairTransactionState::NeedsRecovery
+                    | RepairTransactionState::Cancelled
+            ),
+            "expected terminal last state, got {last_state:?}"
+        );
+
+        let (high_tx, _high_rx) = tokio::sync::mpsc::unbounded_channel();
+        let high_approval = RepairApprovalDto {
+            approved_step_ids: vec!["restart_resolved".to_owned()],
+            typed_confirmation: Some(crate::labels::REQUIRED_HIGH_RISK_PHRASE.to_owned()),
+            impact_disclosed: true,
+            recovery_guidance: Some("Restore from backup.".to_owned()),
+            is_fix_all: false,
+            actor: "test-user".to_owned(),
+        };
+        match service
+            .execute_playbook_repair_with_progress("sys.high_blocked", high_approval, None, high_tx)
+            .await
+        {
+            AsyncActionState::Failure { error } => {
+                assert_eq!(error.code, ErrorCode::PreconditionFailed);
+            }
+            other => panic!("expected PreconditionFailed for high-risk playbook, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_playbook_repair_trims_typed_confirmation() {
+        let root = ubuntu_fixture("trim-confirmation");
+        let (sk, trusted_key) = test_ed25519_keypair(15);
+        let service = AppService::open_in_memory(root.0.clone(), "x86_64")
+            .expect("open service")
+            .with_agent_client(Arc::new(StubAgentClient));
+        let yaml = build_test_playbook(
+            "sys.high_trim_test",
+            ld_domain::RepairRisk::High,
+            vec!["ubuntu"],
+            vec![ld_playbooks::PlaybookStep {
+                id: "restart_resolved".to_owned(),
+                operation_id: "systemd.system_service.restart".to_owned(),
+                arguments: json!({ "service_name": "systemd-resolved" }),
+                timeout_seconds: 30,
+                preconditions: Vec::new(),
+                backup: BackupRequirement::Required {
+                    config_id: "resolved_conf".to_owned(),
+                },
+                verify: None,
+                rollback: None,
+            }],
+            Some((&sk, &trusted_key.key_id)),
+        );
+        let approval = RepairApprovalDto {
+            approved_step_ids: vec!["restart_resolved".to_owned()],
+            typed_confirmation: Some(format!(
+                "  {}  ",
+                crate::labels::REQUIRED_HIGH_RISK_PHRASE
+            )),
+            impact_disclosed: true,
+            recovery_guidance: Some("Boot live media and restore backup.".to_owned()),
+            is_fix_all: false,
+            actor: "test-user".to_owned(),
+        };
+
+        match service
+            .execute_playbook_repair(&yaml, &[trusted_key], approval)
+            .await
+        {
+            AsyncActionState::Success { data } => {
+                assert_eq!(data.state, RepairTransactionState::Succeeded);
+            }
+            other => panic!("expected trimmed typed confirmation to succeed, got {other:?}"),
+        }
     }
 }

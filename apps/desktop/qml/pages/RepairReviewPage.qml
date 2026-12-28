@@ -20,6 +20,15 @@ ScrollView {
         Label { text: qsTr("Repair review"); font.pixelSize: 24; font.bold: true; Accessible.role: Accessible.Heading; Accessible.name: qsTr("Repair review") }
 
         PlanSummary { Layout.fillWidth: true; plan: page.viewModel || ({}) }
+        Label {
+            visible: Boolean(page.viewModel && page.viewModel.execution_mode_label)
+            text: qsTr("Execution mode: %1").arg((page.viewModel && page.viewModel.execution_mode_label) ? page.viewModel.execution_mode_label : "")
+            font.bold: true
+            wrapMode: Text.WordWrap
+            Layout.fillWidth: true
+            Accessible.role: Accessible.StaticText
+            Accessible.name: text
+        }
         RiskDisclosure {
             Layout.fillWidth: true
             risk: page.viewModel.risk || ({ label: "Unavailable", icon: "info-circle" })
@@ -33,6 +42,7 @@ ScrollView {
             requiresTypedConfirmation: Boolean(page.viewModel.risk && page.viewModel.risk.requires_typed_confirmation)
             requiredPhrase: page.viewModel.required_confirmation_phrase || ""
             requiresSeparateStep: true
+            canExecute: Boolean(page.viewModel && page.viewModel.can_execute)
             onApprovalSubmitted: function(acknowledged, typedPhrase) {
                 page.proceedToProgress(acknowledged, typedPhrase)
             }

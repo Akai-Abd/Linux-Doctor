@@ -614,6 +614,12 @@ pub struct RepairReviewDto {
     pub backup_notice: String,
     /// Current backend availability notice.
     pub execution_availability: String,
+    /// Whether this repair plan is currently eligible to execute.
+    #[serde(default)]
+    pub can_execute: bool,
+    /// Human-readable execution mode label (for example, `"Unprivileged user session"`, `"Privileged root agent (Polkit required)"`, or `"Blocked"`).
+    #[serde(default)]
+    pub execution_mode_label: String,
 }
 
 /// Repair transaction display DTO shared by progress and history screens.

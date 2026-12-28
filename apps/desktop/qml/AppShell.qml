@@ -10,6 +10,7 @@ FocusScope {
     property string currentPage: "overview"
     property string searchQuery: ""
     property bool isScanning: false
+    property bool isRepairing: false
     property string statusMessage: qsTr("Ready")
     property var searchResults: ({})
     property var reportPreview: ({})
@@ -18,6 +19,8 @@ FocusScope {
 
     signal navigateRequested(string pageId)
     signal findingSelected(string findingId)
+    signal reviewRepairRequested(string playbookId)
+    signal cancelRepairRequested()
     signal repairApprovalSubmitted(bool acknowledged, string typedPhrase)
     signal runScanRequested(var categories)
     signal cancelScanRequested()
@@ -295,7 +298,7 @@ FocusScope {
 
     OverviewPage { id: overviewPage; visible: false; viewModel: shell.shellViewModel.overview || ({}); isScanning: shell.isScanning; onRunScanClicked: shell.runScanRequested([]); onFindingSelected: function(findingId) { shell.findingSelected(findingId) } }
     DiagnosticsPage { id: diagnosticsPage; visible: false; viewModel: shell.shellViewModel.diagnostics || ({}); isScanning: shell.isScanning; onStartScanClicked: function(cats) { shell.runScanRequested(cats) }; onCancelScanClicked: shell.cancelScanRequested() }
-    FindingDetailPage { id: findingDetailPage; visible: false; viewModel: shell.shellViewModel.finding_detail || ({}); onReviewRepairClicked: shell.navigateRequested("repair_review") }
+    FindingDetailPage { id: findingDetailPage; visible: false; viewModel: shell.shellViewModel.finding_detail || ({}); onReviewRepairClicked: function(playbookId) { shell.reviewRepairRequested(playbookId) } }
     HardwarePage { id: hardwarePage; visible: false; viewModel: shell.shellViewModel.hardware || ({}) }
     CpuMemoryPage { id: cpuMemoryPage; visible: false; viewModel: shell.shellViewModel.cpu_memory || ({}) }
     GpuDisplayPage { id: gpuDisplayPage; visible: false; viewModel: shell.shellViewModel.gpu_display || ({}) }
@@ -305,7 +308,7 @@ FocusScope {
     PackagesPage { id: packagesPage; visible: false; viewModel: shell.shellViewModel.packages || ({}) }
     BootKernelPage { id: bootKernelPage; visible: false; viewModel: shell.shellViewModel.boot_kernel || ({}) }
     RepairReviewPage { id: repairReviewPage; visible: false; viewModel: shell.shellViewModel.repair_review || ({}); approvalMessage: shell.approvalMessage; onProceedToProgress: function(acknowledged, typedPhrase) { shell.repairApprovalSubmitted(acknowledged, typedPhrase) } }
-    RepairProgressPage { id: repairProgressPage; visible: false; viewModel: shell.shellViewModel.repair_progress || ({}) }
+    RepairProgressPage { id: repairProgressPage; visible: false; viewModel: shell.shellViewModel.repair_progress || ({}); isRepairing: shell.isRepairing; onCancelRepairClicked: shell.cancelRepairRequested() }
     RepairHistoryPage { id: repairHistoryPage; visible: false; viewModel: shell.shellViewModel.repair_history || ({}) }
     ReportsPage { id: reportsPage; visible: false; viewModel: shell.shellViewModel.reports || ({}); reportPreview: shell.reportPreview; onExportClicked: shell.exportReportRequested() }
     SettingsPage { id: settingsPage; visible: false; viewModel: shell.shellViewModel.settings || ({}) }

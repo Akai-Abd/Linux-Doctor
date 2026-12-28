@@ -325,6 +325,7 @@ install -m0755 packaging/distro/deb/postrm "${AGENT_STAGE}/DEBIAN/postrm"
 DESKTOP_STAGE="${STAGE_ROOT}/linux-doctor-desktop"
 mkdir -p "${DESKTOP_STAGE}/usr/bin" \
          "${DESKTOP_STAGE}/usr/share/linux-doctor/qml" \
+         "${DESKTOP_STAGE}/usr/share/linux-doctor/playbooks" \
          "${DESKTOP_STAGE}/usr/share/applications" \
          "${DESKTOP_STAGE}/usr/share/icons/hicolor/scalable/apps" \
          "${DESKTOP_STAGE}/usr/share/doc/linux-doctor-desktop"
@@ -332,6 +333,8 @@ install -m0755 "${BIN_DIR}/linux-doctor-desktop" \
   "${DESKTOP_STAGE}/usr/bin/linux-doctor-desktop"
 cp -r apps/desktop/qml/. "${DESKTOP_STAGE}/usr/share/linux-doctor/qml/"
 normalize_tree_modes "${DESKTOP_STAGE}/usr/share/linux-doctor/qml"
+cp -r playbooks/catalog playbooks/schemas "${DESKTOP_STAGE}/usr/share/linux-doctor/playbooks/"
+normalize_tree_modes "${DESKTOP_STAGE}/usr/share/linux-doctor/playbooks"
 install -m0644 packaging/desktop/org.linuxdoctor.Desktop.desktop \
   "${DESKTOP_STAGE}/usr/share/applications/org.linuxdoctor.Desktop.desktop"
 install -m0644 packaging/icons/org.linuxdoctor.Desktop.svg \

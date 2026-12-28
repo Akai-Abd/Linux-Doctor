@@ -4,7 +4,8 @@
 //! rendering require `qt6-base-dev` and `qt6-declarative-dev` (`ADR-006`).
 
 use ld_app_service::{
-    AppService, AsyncActionState, ScanProfile, default_db_path, is_running_as_root,
+    AppService, AsyncActionState, RepairPathsConfig, ScanProfile, TrustStoreConfig,
+    default_db_path, is_running_as_root,
 };
 use ld_desktop::view_models::DesktopShellViewModel;
 use std::env;
@@ -16,6 +17,9 @@ enum Command {
     Gui {
         db_path: Option<PathBuf>,
         root: Option<PathBuf>,
+        trusted_keys: Option<PathBuf>,
+        revoked_keys: Option<PathBuf>,
+        playbooks_dir: Option<PathBuf>,
     },
     ScanOnce {
         db_path: Option<PathBuf>,
@@ -48,6 +52,14 @@ fn parse_args() -> Result<Command, String> {
     parse_args_from(env::args().skip(1))
 }
 
+fn next_flag_value<I>(args: &mut I, flag: &str, label: &str) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    args.next()
+        .ok_or_else(|| format!("Missing {label} after {flag}."))
+}
+
 fn parse_args_from<I>(iter: I) -> Result<Command, String>
 where
     I: IntoIterator<Item = String>,
@@ -56,6 +68,9 @@ where
     let mut mode: Option<&'static str> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut root: Option<PathBuf> = None;
+    let mut trusted_keys: Option<PathBuf> = None;
+    let mut revoked_keys: Option<PathBuf> = None;
+    let mut playbooks_dir: Option<PathBuf> = None;
     let mut profile = ScanProfile::VerticalSlice;
     let mut search_query: Option<String> = None;
     let mut search_limit = DEFAULT_SEARCH_LIMIT;
@@ -70,31 +85,36 @@ where
             "--recommend" => mode = Some("recommend"),
             "--search" => {
                 mode = Some("search");
-                let val = args
-                    .next()
-                    .ok_or_else(|| "Missing query after --search.".to_owned())?;
-                search_query = Some(val);
+                search_query = Some(next_flag_value(&mut args, "--search", "query")?);
             }
             "--limit" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "Missing value after --limit.".to_owned())?;
-                let parsed = val.parse::<usize>().map_err(|_| {
+                let val = next_flag_value(&mut args, "--limit", "value")?;
+                search_limit = val.parse::<usize>().map_err(|_| {
                     format!("Invalid --limit value '{val}' (expected a non-negative integer).")
                 })?;
-                search_limit = parsed;
             }
-            "--db" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "Missing path after --db.".to_owned())?;
-                db_path = Some(PathBuf::from(val));
+            "--db" => db_path = Some(PathBuf::from(next_flag_value(&mut args, "--db", "path")?)),
+            "--root" => root = Some(PathBuf::from(next_flag_value(&mut args, "--root", "path")?)),
+            "--trusted-keys" => {
+                trusted_keys = Some(PathBuf::from(next_flag_value(
+                    &mut args,
+                    "--trusted-keys",
+                    "path",
+                )?));
             }
-            "--root" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "Missing path after --root.".to_owned())?;
-                root = Some(PathBuf::from(val));
+            "--revoked-keys" => {
+                revoked_keys = Some(PathBuf::from(next_flag_value(
+                    &mut args,
+                    "--revoked-keys",
+                    "path",
+                )?));
+            }
+            "--playbooks-dir" => {
+                playbooks_dir = Some(PathBuf::from(next_flag_value(
+                    &mut args,
+                    "--playbooks-dir",
+                    "path",
+                )?));
             }
             "--scope" => {
                 let val = args.next().ok_or_else(|| {
@@ -110,33 +130,80 @@ where
                     }
                 };
             }
-            "--json" => {
-                // JSON is the default output format for headless vertical-slice mode.
-            }
+            "--json" => {}
             other => return Err(format!("Unrecognized argument: {other}")),
         }
     }
 
-    match mode {
-        Some("gui") => Ok(Command::Gui { db_path, root }),
-        Some("scan") => Ok(Command::ScanOnce {
-            db_path,
-            root,
-            profile,
+    build_command(ParsedArgs {
+        mode,
+        db_path,
+        root,
+        trusted_keys,
+        revoked_keys,
+        playbooks_dir,
+        profile,
+        search_query,
+        search_limit,
+    })
+}
+
+struct ParsedArgs {
+    mode: Option<&'static str>,
+    db_path: Option<PathBuf>,
+    root: Option<PathBuf>,
+    trusted_keys: Option<PathBuf>,
+    revoked_keys: Option<PathBuf>,
+    playbooks_dir: Option<PathBuf>,
+    profile: ScanProfile,
+    search_query: Option<String>,
+    search_limit: usize,
+}
+
+fn build_command(parsed: ParsedArgs) -> Result<Command, String> {
+    match parsed.mode {
+        Some("gui") => Ok(Command::Gui {
+            db_path: parsed.db_path,
+            root: parsed.root,
+            trusted_keys: parsed.trusted_keys,
+            revoked_keys: parsed.revoked_keys,
+            playbooks_dir: parsed.playbooks_dir,
         }),
-        Some("dump") => Ok(Command::DumpSnapshot { db_path, root }),
-        Some("correlate") => Ok(Command::Correlate { db_path, root }),
-        Some("recommend") => Ok(Command::Recommend { db_path, root }),
+        Some("scan") => Ok(Command::ScanOnce {
+            db_path: parsed.db_path,
+            root: parsed.root,
+            profile: parsed.profile,
+        }),
+        Some("dump") => Ok(Command::DumpSnapshot {
+            db_path: parsed.db_path,
+            root: parsed.root,
+        }),
+        Some("correlate") => Ok(Command::Correlate {
+            db_path: parsed.db_path,
+            root: parsed.root,
+        }),
+        Some("recommend") => Ok(Command::Recommend {
+            db_path: parsed.db_path,
+            root: parsed.root,
+        }),
         Some("search") => Ok(Command::Search {
-            query: search_query.ok_or_else(|| "Missing query after --search.".to_owned())?,
-            limit: search_limit,
-            db_path,
-            root,
+            query: parsed
+                .search_query
+                .ok_or_else(|| "Missing query after --search.".to_owned())?,
+            limit: parsed.search_limit,
+            db_path: parsed.db_path,
+            root: parsed.root,
         }),
         _ => {
             #[cfg(feature = "qt")]
             {
-                Ok(Command::Gui { db_path, root })
+                Ok(Command::Gui {
+                    db_path: parsed.db_path,
+                    root: parsed.root,
+                    trusted_keys: parsed.trusted_keys,
+                    revoked_keys: parsed.revoked_keys,
+                    playbooks_dir: parsed.playbooks_dir,
+                })
             }
             #[cfg(not(feature = "qt"))]
             {
@@ -144,6 +211,21 @@ where
             }
         }
     }
+}
+
+fn build_repair_paths_config(
+    trusted_keys: Option<PathBuf>,
+    revoked_keys: Option<PathBuf>,
+    playbooks_dir: Option<PathBuf>,
+) -> RepairPathsConfig {
+    let mut config = RepairPathsConfig {
+        trust: TrustStoreConfig::from_cli_overrides(trusted_keys, revoked_keys),
+        ..RepairPathsConfig::default()
+    };
+    if let Some(dir) = playbooks_dir {
+        config.playbooks_dir = dir;
+    }
+    config
 }
 
 fn open_service(db_path: Option<PathBuf>, root: Option<PathBuf>) -> Result<AppService, String> {
@@ -162,7 +244,9 @@ fn print_usage() {
     println!("linux-doctor-desktop — unprivileged Linux Doctor desktop vertical slice");
     println!();
     println!("Usage:");
-    println!("  linux-doctor-desktop [--gui] [--db <path>] [--root <path>]");
+    println!(
+        "  linux-doctor-desktop [--gui] [--db <path>] [--root <path>] [--trusted-keys <path>] [--revoked-keys <path>] [--playbooks-dir <path>]"
+    );
     println!(
         "  linux-doctor-desktop --scan-once [--db <path>] [--root <path>] [--scope vertical-slice|all] [--json]"
     );
@@ -209,14 +293,22 @@ fn main() -> ExitCode {
         );
     }
 
-    if let Command::Gui { db_path, root } = cmd {
+    if let Command::Gui {
+        db_path,
+        root,
+        trusted_keys,
+        revoked_keys,
+        playbooks_dir,
+    } = cmd
+    {
+        let repair_paths = build_repair_paths_config(trusted_keys, revoked_keys, playbooks_dir);
         #[cfg(feature = "qt")]
         {
-            return ld_desktop::qt_bridge::run_qt_gui(db_path, root);
+            return ld_desktop::qt_bridge::run_qt_gui(db_path, root, repair_paths);
         }
         #[cfg(not(feature = "qt"))]
         {
-            let _ = (db_path, root);
+            let _ = (db_path, root, repair_paths);
             eprintln!(
                 "GUI mode requires building ld-desktop with --features qt (with qt6-base-dev and qt6-declarative-dev)."
             );
@@ -451,6 +543,61 @@ mod tests {
                 assert_eq!(root, Some(PathBuf::from("/tmp/fixture")));
             }
             _ => panic!("expected Command::Recommend"),
+        }
+    }
+
+    #[test]
+    fn parse_gui_accepts_repair_path_overrides() {
+        let cmd = parse_args_from(args(&[
+            "--gui",
+            "--trusted-keys",
+            "/tmp/k.json",
+            "--revoked-keys",
+            "/tmp/r.json",
+            "--playbooks-dir",
+            "/tmp/pb",
+        ]))
+        .expect("valid --gui with repair path overrides");
+        match cmd {
+            Command::Gui {
+                trusted_keys,
+                revoked_keys,
+                playbooks_dir,
+                ..
+            } => {
+                let cfg = build_repair_paths_config(trusted_keys, revoked_keys, playbooks_dir);
+                assert!(!cfg.trust.system_paths_enabled);
+                assert_eq!(cfg.trust.override_keys_path, Some(PathBuf::from("/tmp/k.json")));
+                assert_eq!(
+                    cfg.trust.override_revocations_path,
+                    Some(PathBuf::from("/tmp/r.json"))
+                );
+                assert_eq!(cfg.playbooks_dir, PathBuf::from("/tmp/pb"));
+            }
+            _ => panic!("expected Command::Gui"),
+        }
+    }
+
+    #[test]
+    fn parse_gui_with_only_revoked_keys_keeps_system_paths_enabled() {
+        let cmd = parse_args_from(args(&["--gui", "--revoked-keys", "/tmp/r.json"]))
+            .expect("valid --gui with --revoked-keys");
+        match cmd {
+            Command::Gui {
+                trusted_keys,
+                revoked_keys,
+                playbooks_dir,
+                ..
+            } => {
+                let cfg = build_repair_paths_config(trusted_keys, revoked_keys, playbooks_dir);
+                assert!(cfg.trust.system_paths_enabled);
+                assert_eq!(cfg.trust.override_keys_path, None);
+                assert_eq!(
+                    cfg.trust.override_revocations_path,
+                    Some(PathBuf::from("/tmp/r.json"))
+                );
+            }
+            _ => panic!("expected Command::Gui"),
         }
     }
 }
