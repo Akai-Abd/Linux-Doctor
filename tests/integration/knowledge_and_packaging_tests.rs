@@ -1042,6 +1042,8 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "packaging/distro/deb/prerm",
         "packaging/distro/deb/postrm",
         "packaging/distro/deb/changelog",
+        "packaging/desktop/org.linuxdoctor.Desktop.desktop",
+        "packaging/icons/org.linuxdoctor.Desktop.svg",
         "packaging/distro/rpm/linux-doctor.spec",
         "packaging/distro/arch/PKGBUILD",
         "packaging/distro/arch/linux-doctor.install",
@@ -1068,7 +1070,16 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
     assert!(deb_control.contains("Package: linux-doctor-agent"));
     assert!(deb_control.contains("Package: linux-doctor-desktop"));
     assert!(deb_control.contains("Recommends: linux-doctor-agent"));
+    assert!(deb_control.contains("qt6-base-dev"));
+    assert!(deb_control.contains("qt6-declarative-dev"));
+    assert!(deb_control.contains("qml6-module-qtquick"));
+    assert!(deb_control.contains("qml6-module-qtquick-controls"));
+    assert!(deb_control.contains("qml6-module-qtquick-layouts"));
+    assert!(!deb_control.contains("pending Qt 6 development headers"));
     assert!(deb_rules.contains("--package privileged-agent --package ld-desktop"));
+    assert!(deb_rules.contains("--features ld-desktop/qt"));
+    assert!(deb_rules.contains("org.linuxdoctor.Desktop.desktop"));
+    assert!(deb_rules.contains("org.linuxdoctor.Desktop.svg"));
     assert!(deb_rules.contains("debian/linux-doctor-desktop/usr/bin/linux-doctor-desktop"));
     assert!(deb_rules.contains("debian/linux-doctor-desktop/usr/share/linux-doctor/qml"));
 
@@ -1227,6 +1238,12 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "(NEEDED)",
         "dpkg-shlibdeps",
         "Unexpected NEEDED shared library",
+        "libQt6Core.so.6",
+        "libQt6Gui.so.6",
+        "libQt6Qml.so.6",
+        "libstdc++.so.6",
+        "org.linuxdoctor.Desktop.desktop",
+        "org.linuxdoctor.Desktop.svg",
     ] {
         assert!(
             deb_script.contains(needle),

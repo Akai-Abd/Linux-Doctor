@@ -81,7 +81,7 @@ cd "${REPO_ROOT}"
 for bin in privileged-agent linux-doctor-desktop; do
   if [[ ! -f "${BIN_DIR}/${bin}" || ! -x "${BIN_DIR}/${bin}" ]]; then
     echo "ERROR: Expected executable binary not found: ${BIN_DIR}/${bin}" >&2
-    echo "Hint: run cargo build --release --locked --package privileged-agent --package ld-desktop or set BIN_DIR." >&2
+    echo "Hint: run cargo build --release --locked --package privileged-agent --package ld-desktop --features ld-desktop/qt or set BIN_DIR." >&2
     exit 1
   fi
 done
@@ -104,6 +104,7 @@ resolve_shlibs_depends() {
   local -a needed_libs=()
   local -a unique_pkgs=()
   local lib pkg
+  local has_qt=0
 
   if ! command -v readelf >/dev/null 2>&1; then
     echo "ERROR: readelf not found; required to inspect ELF NEEDED dependencies." >&2
@@ -127,6 +128,21 @@ resolve_shlibs_depends() {
         ;;
       libgcc_s.so.1)
         pkg="libgcc-s1"
+        ;;
+      libQt6Core.so.6)
+        pkg="libqt6core6t64"
+        has_qt=1
+        ;;
+      libQt6Gui.so.6)
+        pkg="libqt6gui6"
+        has_qt=1
+        ;;
+      libQt6Qml.so.6)
+        pkg="libqt6qml6"
+        has_qt=1
+        ;;
+      libstdc++.so.6)
+        pkg="libstdc++6"
         ;;
       *)
         echo "ERROR: Unexpected NEEDED shared library '${lib}' in ${binary_path}." >&2
@@ -156,6 +172,11 @@ resolve_shlibs_depends() {
   fi
 
   # Cross-arch / non-dpkg-shlibdeps fallback: derive minimum versions from ELF symbol versions.
+  if [[ "${has_qt}" -eq 1 ]]; then
+    echo "ERROR: Refusing non-dpkg-shlibdeps fallback for Qt-linked binary ${binary_path}." >&2
+    echo "Build natively on the target Ubuntu/Debian release with dpkg-shlibdeps installed so qt6-*-private-abi pins are emitted." >&2
+    exit 1
+  fi
   local readelf_ver max_glibc max_gcc
   local -a resolved=()
   readelf_ver="$(readelf -V "${binary_path}")"
@@ -304,11 +325,17 @@ install -m0755 packaging/distro/deb/postrm "${AGENT_STAGE}/DEBIAN/postrm"
 DESKTOP_STAGE="${STAGE_ROOT}/linux-doctor-desktop"
 mkdir -p "${DESKTOP_STAGE}/usr/bin" \
          "${DESKTOP_STAGE}/usr/share/linux-doctor/qml" \
+         "${DESKTOP_STAGE}/usr/share/applications" \
+         "${DESKTOP_STAGE}/usr/share/icons/hicolor/scalable/apps" \
          "${DESKTOP_STAGE}/usr/share/doc/linux-doctor-desktop"
 install -m0755 "${BIN_DIR}/linux-doctor-desktop" \
   "${DESKTOP_STAGE}/usr/bin/linux-doctor-desktop"
 cp -r apps/desktop/qml/. "${DESKTOP_STAGE}/usr/share/linux-doctor/qml/"
 normalize_tree_modes "${DESKTOP_STAGE}/usr/share/linux-doctor/qml"
+install -m0644 packaging/desktop/org.linuxdoctor.Desktop.desktop \
+  "${DESKTOP_STAGE}/usr/share/applications/org.linuxdoctor.Desktop.desktop"
+install -m0644 packaging/icons/org.linuxdoctor.Desktop.svg \
+  "${DESKTOP_STAGE}/usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg"
 install -m0644 LICENSE "${DESKTOP_STAGE}/usr/share/doc/linux-doctor-desktop/copyright"
 install -m0644 README.md "${DESKTOP_STAGE}/usr/share/doc/linux-doctor-desktop/README.md"
 

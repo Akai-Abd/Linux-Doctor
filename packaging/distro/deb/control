@@ -2,7 +2,7 @@ Source: linux-doctor
 Section: admin
 Priority: optional
 Maintainer: Abdurrahman <maintainers@linuxdoctor.invalid>
-Build-Depends: debhelper-compat (= 13), cargo, rustc, pkg-config, libdbus-1-dev
+Build-Depends: debhelper-compat (= 13), cargo, rustc, pkg-config, libdbus-1-dev, qt6-base-dev, qt6-declarative-dev
 Standards-Version: 4.7.0
 Homepage: https://github.com/Akai-Abd/Linux-Doctor
 Rules-Requires-Root: no
@@ -18,14 +18,12 @@ Description: Linux Doctor privileged agent and system policies
 
 Package: linux-doctor-desktop
 Architecture: amd64 arm64
-Depends: ${shlibs:Depends}, ${misc:Depends}
-Recommends: linux-doctor-agent
+Depends: ${shlibs:Depends}, ${misc:Depends}, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-layouts
+Recommends: linux-doctor-agent, qt6-qpa-plugins, qt6-wayland
 Description: Linux Doctor unprivileged desktop client and QML UI tree
- Unprivileged desktop client (linux-doctor-desktop) and declarative
- Qt 6/QML component tree (/usr/share/linux-doctor/qml/). Talks optionally
- to linux-doctor-agent over D-Bus (org.linuxdoctor.Agent1) for privileged
- inspections and approved repairs.
- .
- Note: Native Qt 6/QML linking and cxx-qt bridge pinning are pending
- Qt 6 development headers; the shipped binary currently runs in headless
- mode (--scan-once / --dump-snapshot).
+ Unprivileged native Qt 6/QML desktop client (linux-doctor-desktop) with
+ freedesktop desktop entry and scalable icon. Launches the GUI by default
+ (--gui when built with --features qt), talks optionally to
+ linux-doctor-agent over D-Bus (org.linuxdoctor.Agent1) for privileged
+ inspections and approved repairs, and supports headless CLI modes
+ (--scan-once, --dump-snapshot, --correlate, --recommend, --search).

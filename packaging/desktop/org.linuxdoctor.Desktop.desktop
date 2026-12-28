@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Linux Doctor
+GenericName=System Diagnostics
+Comment=Evidence-led Linux diagnostics and guided repair
+Exec=/usr/bin/linux-doctor-desktop --gui
+Icon=org.linuxdoctor.Desktop
+Terminal=false
+Categories=System;Utility;
+StartupNotify=true
+StartupWMClass=linux-doctor-desktop
+Keywords=linux;diagnostics;troubleshooting;repair;system;
