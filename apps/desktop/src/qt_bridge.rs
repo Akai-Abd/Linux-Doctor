@@ -394,6 +394,9 @@ impl ffi::LinuxDoctorBridge {
                         if !qobject.rust().requests.is_latest_snapshot(req_id) {
                             return;
                         }
+                        // Prevent any in-flight finding lookup from an earlier snapshot from
+                        // splicing stale detail into this replacement snapshot.
+                        qobject.rust().requests.invalidate_finding();
                         qobject.as_mut().rust_mut().cached_shell = Some(shell);
                         qobject
                             .as_mut()
@@ -572,9 +575,10 @@ impl ffi::LinuxDoctorBridge {
                         };
                         let findings_count = data.findings.len();
                         let _ = qt_thread.queue(move |mut qobject| {
-                            // Advance snapshot sequence so any in-flight refresh_snapshot started
-                            // before this scan completed cannot overwrite the fresh post-scan state.
+                            // Advance snapshot sequence and invalidate finding lookups so older
+                            // refresh_snapshot or select_finding work cannot corrupt post-scan state.
                             let _ = qobject.rust().requests.begin_snapshot();
+                            qobject.rust().requests.invalidate_finding();
                             qobject.as_mut().rust_mut().active_cancel = None;
                             qobject.as_mut().rust_mut().cached_shell = Some(shell);
                             qobject.as_mut().set_is_scanning(false);
@@ -1076,10 +1080,16 @@ mod tests {
         let in_flight_refresh = counters.begin_snapshot();
         assert!(counters.is_latest_snapshot(in_flight_refresh));
 
-        // Simulates run_scan completion advancing the snapshot counter before applying fresh state.
+        // Simulates run_scan completion advancing the snapshot counter and invalidating any
+        // in-flight finding lookup before applying fresh post-scan state.
+        let in_flight_finding = counters.begin_finding();
+        let in_flight_search = counters.begin_search();
         let post_scan = counters.begin_snapshot();
+        counters.invalidate_finding();
         assert!(post_scan > in_flight_refresh);
         assert!(!counters.is_latest_snapshot(in_flight_refresh));
         assert!(counters.is_latest_snapshot(post_scan));
+        assert!(!counters.is_latest_finding(in_flight_finding));
+        assert!(counters.is_latest_search(in_flight_search));
     }
 }
