@@ -11,7 +11,9 @@ use ld_collectors::packages::{
     PackageManagerAdapter, PackagesCollector, STALE_APT_METADATA_SECONDS,
     UnsupportedPackageAdapter, build_unsupported_adapters, validate_package_name,
 };
-use ld_collectors::probe::{ProbeOutput, ProbeRequest, ProbeRunner, ProbeStatus};
+use ld_collectors::probe::{
+    ProbeOutput, ProbeRequest, ProbeRunner, ProbeStatus, validate_probe_request,
+};
 use ld_collectors::services_logs::{MAX_JOURNAL_LINES, ServicesCollector};
 use ld_collectors::{Collector, CollectorContext};
 use ld_domain::{
@@ -136,6 +138,12 @@ impl RecordingProbeRunner {
 #[async_trait]
 impl ProbeRunner for RecordingProbeRunner {
     async fn run(&self, request: ProbeRequest) -> ProbeOutput {
+        if let Err(reason) = validate_probe_request(&request) {
+            panic!(
+                "invalid probe request for {} {:?}: {reason}",
+                request.program, request.args
+            );
+        }
         self.calls.lock().unwrap().push(request.clone());
         (self.handler)(&request)
     }
@@ -707,6 +715,67 @@ async fn apt_install_simulation_distinguishes_fresh_install_with_arch_from_upgra
     assert_eq!(preview.would_install, vec!["jq".to_owned()]);
     assert_eq!(preview.would_upgrade, vec!["curl".to_owned()]);
     assert!(preview.would_remove.is_empty());
+}
+
+#[tokio::test]
+async fn apt_simulation_omits_no_download_while_check_keeps_it() {
+    let root = TempRoot::new("apt-sim-args");
+    root.write("usr/bin/apt-get", "");
+    root.write("var/lib/dpkg/status", "");
+    let runner = Arc::new(RecordingProbeRunner::new(|_| ok_output("")));
+    let adapter = AptDpkgAdapter::with_root(&root.0, runner.clone());
+    let ubuntu = os_info("ubuntu", vec![PackageManagerKind::Apt]);
+
+    let requests = [
+        PackageChangeRequest::CheckUpgrade,
+        PackageChangeRequest::RepairBroken,
+        PackageChangeRequest::Install {
+            packages: vec!["jq".to_owned()],
+        },
+        PackageChangeRequest::Remove {
+            packages: vec!["jq".to_owned()],
+        },
+    ];
+    for request in &requests {
+        let preview = adapter.preview_transaction(&ubuntu, request).await.unwrap();
+        assert!(preview.supported);
+    }
+
+    let sim_calls: Vec<_> = runner
+        .calls()
+        .into_iter()
+        .filter(|call| call.program == "/usr/bin/apt-get")
+        .collect();
+    assert_eq!(sim_calls.len(), requests.len());
+    for call in &sim_calls {
+        assert!(
+            call.args.iter().any(|a| a == "-s" || a == "--simulate"),
+            "apt-get simulation called without -s/--simulate: {:?}",
+            call.args
+        );
+        assert!(
+            !call.args.iter().any(|a| a == "--no-download"),
+            "apt-get simulation unexpectedly passed --no-download: {:?}",
+            call.args
+        );
+    }
+
+    let _health = adapter.inspect_health(&ubuntu).await.unwrap();
+    let check_calls: Vec<_> = runner
+        .calls()
+        .into_iter()
+        .filter(|call| call.program == "/usr/bin/apt-get" && call.args.iter().any(|a| a == "check"))
+        .collect();
+    assert_eq!(check_calls.len(), 1);
+    let check_args = &check_calls[0].args;
+    assert!(
+        check_args.iter().any(|a| a == "-s"),
+        "apt-get check missing -s: {check_args:?}"
+    );
+    assert!(
+        check_args.iter().any(|a| a == "--no-download"),
+        "apt-get check missing --no-download: {check_args:?}"
+    );
 }
 
 #[tokio::test]

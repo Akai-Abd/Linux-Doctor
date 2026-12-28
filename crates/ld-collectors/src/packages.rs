@@ -125,7 +125,7 @@ pub struct PackageHealth {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "action")]
 pub enum PackageChangeRequest {
-    /// Simulate pending upgrades (`apt-get -s --no-download upgrade`).
+    /// Simulate pending upgrades (`apt-get -s upgrade`).
     CheckUpgrade,
     /// Simulate installing validated Debian package names.
     Install {
@@ -137,7 +137,7 @@ pub enum PackageChangeRequest {
         /// Package names validated against [`validate_package_name`].
         packages: Vec<String>,
     },
-    /// Simulate repairing broken dependencies (`apt-get -s --no-download -f install`).
+    /// Simulate repairing broken dependencies (`apt-get -s -f install`).
     RepairBroken,
 }
 
@@ -561,7 +561,7 @@ impl AptDpkgAdapter {
                     dpkg_query,
                     vec![
                         "-W".to_owned(),
-                        "-f=${Package}\t${db:Status-Want}\t${db:Status-Status}\n".to_owned(),
+                        "-f=${Package}\\t${db:Status-Want}\\t${db:Status-Status}\\n".to_owned(),
                     ],
                     None,
                     started,
@@ -1086,7 +1086,9 @@ fn push_package_health_evidence(
 }
 
 fn build_apt_simulation_args(request: &PackageChangeRequest) -> Result<Vec<String>, AppError> {
-    let mut args = vec!["-s".to_owned(), "--no-download".to_owned()];
+    // Omit `--no-download`: on uncached upgradable archives it fails with exit 100,
+    // whereas `-s` simulates only and never performs network downloads.
+    let mut args = vec!["-s".to_owned()];
     match request {
         PackageChangeRequest::CheckUpgrade => {
             args.push("upgrade".to_owned());
