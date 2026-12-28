@@ -77,6 +77,9 @@ fi
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
+if command -v busctl >/dev/null 2>&1 && [ -S /run/dbus/system_bus_socket ]; then
+    busctl call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus ReloadConfig >/dev/null 2>&1 || true
+fi
 
 %files
 %license LICENSE

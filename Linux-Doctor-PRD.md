@@ -757,7 +757,7 @@ states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
 -   Sandbox testing
 -   Reviewed playbook publishing
 -   Compatibility and outcome tracking
--   *Status:* Offline-first `ld-knowledge` client contracts (`ADR-011` `/api/v1` endpoints, `ConsentReceipt`-gated strict redaction payload builder, `SignatureVerifier`/`ContentTrustStore`, `KnowledgeCacheStore` mirroring `0002_knowledge_cache.sql`) implemented with fail-closed `OfflineTransport` and `DenyAllSignatureVerifier` defaults; live TLS HTTP adapter, real Ed25519 crate, and SQLite cache wiring remain pending.
+-   *Status:* Offline-first `ld-knowledge` client contracts (`ADR-011` `/api/v1` endpoints, `ConsentReceipt`-gated strict redaction payload builder, `SignatureVerifier`/`ContentTrustStore`, `KnowledgeCacheStore` mirroring `0002_knowledge_cache.sql` implemented by `SqliteStorage`) are implemented with fail-closed `OfflineTransport` and `DenyAllSignatureVerifier` defaults; live TLS HTTP adapter and real Ed25519 crate remain pending.
 
 ### Phase 7 --- Production maturity
 

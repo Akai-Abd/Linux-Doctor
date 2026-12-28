@@ -143,8 +143,8 @@ where
         req: &KnowledgeSearchRequest,
         now: UnixMillis,
     ) -> Result<KnowledgeSearchResponse, AppError> {
-        self.ensure_enabled()?;
         validate_search_request(req)?;
+        self.ensure_enabled()?;
 
         let mut query = vec![
             ("q".to_owned(), req.query.clone()),
@@ -176,6 +176,9 @@ where
             .retain(|item| item.review_status == ReviewStatus::Verified);
 
         for item in &response.items {
+            if !is_valid_sha256_hex(&item.content_hash) {
+                continue;
+            }
             let entry = KnowledgeCacheEntry {
                 id: item.id.clone(),
                 content_type: "search_item".to_owned(),
@@ -189,7 +192,7 @@ where
                 fetched_at: now,
                 expires_at: Some(UnixMillis(now.0.saturating_add(DEFAULT_CACHE_TTL_MS))),
             };
-            let _ = self.cache.put_knowledge(entry).await;
+            self.cache.put_knowledge(entry).await?;
         }
         Ok(response)
     }
@@ -314,8 +317,8 @@ where
         report_id: &str,
         feedback: &FeedbackRequest,
     ) -> Result<FeedbackResponse, AppError> {
-        self.ensure_enabled()?;
         validate_api_id(report_id)?;
+        self.ensure_enabled()?;
         let sanitized_comment = match &feedback.comment {
             Some(comment) if comment.len() > MAX_FEEDBACK_COMMENT_LEN => {
                 return Err(invalid_arg(
@@ -478,6 +481,17 @@ where
                 details: None,
             })?;
 
+        if envelope.meta.request_id != request_id {
+            return Err(AppError {
+                code: ErrorCode::RemoteServiceUnavailable,
+                message: "Remote service returned a mismatched request_id.".to_owned(),
+                retryable: false,
+                user_action: None,
+                correlation_id: request_id,
+                details: None,
+            });
+        }
+
         if envelope.meta.api_version != API_VERSION
             || envelope.meta.protocol_version != PROTOCOL_VERSION
         {
@@ -522,6 +536,10 @@ where
             details: None,
         })
     }
+}
+
+fn is_valid_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn validate_search_request(req: &KnowledgeSearchRequest) -> Result<(), AppError> {

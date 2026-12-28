@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::RwLock;
 
+use crate::protocol::invalid_arg;
+
 /// Cached knowledge record mirroring `knowledge_cache` in `migrations/0002_knowledge_cache.sql`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeCacheEntry {
@@ -162,6 +164,20 @@ impl KnowledgeCacheStore for InMemoryKnowledgeCache {
     }
 
     async fn put_playbook(&self, mut entry: PlaybookCacheEntry) -> Result<(), AppError> {
+        validate_non_empty(&entry.id, "Playbook entry id must not be empty.")?;
+        validate_non_empty(&entry.version, "Playbook entry version must not be empty.")?;
+        validate_non_empty(
+            &entry.signature,
+            "Playbook entry signature must not be empty.",
+        )?;
+        validate_non_empty(
+            &entry.signer_id,
+            "Playbook entry signer_id must not be empty.",
+        )?;
+        validate_non_empty(
+            &entry.content_hash,
+            "Playbook entry content_hash must not be empty.",
+        )?;
         // Playbooks fetched from remote APIs are always cached disabled by default.
         entry.enabled = false;
         self.playbooks
@@ -183,6 +199,13 @@ impl KnowledgeCacheStore for InMemoryKnowledgeCache {
             .filter(|entry| !is_expired(entry.expires_at, now))
             .cloned()
     }
+}
+
+fn validate_non_empty(value: &str, message: &str) -> Result<(), AppError> {
+    if value.trim().is_empty() {
+        return Err(invalid_arg(message));
+    }
+    Ok(())
 }
 
 fn is_expired(expires_at: Option<UnixMillis>, now: UnixMillis) -> bool {

@@ -231,12 +231,13 @@ pub type PlaybookDeprecation = DeprecationNotice;
 pub fn validate_base_url(base_url: &str) -> Result<(), AppError> {
     if base_url.is_empty()
         || base_url.len() > 256
+        || base_url.ends_with('/')
         || base_url
             .chars()
             .any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(invalid_arg(
-            "Remote base URL is empty, too long, or contains invalid characters.",
+            "Remote base URL is empty, too long, ends with '/', or contains invalid characters.",
         ));
     }
     let Some(rest) = base_url.strip_prefix("https://") else {
@@ -269,7 +270,7 @@ pub fn validate_api_id(id: &str) -> Result<(), AppError> {
             "API identifier must be between 1 and 128 characters.",
         ));
     }
-    if id.contains("..") {
+    if id == "." || id.contains("..") {
         return Err(invalid_arg(
             "API identifier must not contain path traversal sequences.",
         ));

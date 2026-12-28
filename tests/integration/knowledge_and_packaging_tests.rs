@@ -67,37 +67,40 @@ impl SignatureVerifier for TestOnlySignatureVerifier {
     }
 }
 
+enum MockBody {
+    JsonTemplate(u16, serde_json::Value),
+    Raw(Result<TransportResponse, AppError>),
+}
+
 #[derive(Clone, Default)]
 struct MockTransport {
-    routes: Arc<Mutex<HashMap<String, Result<TransportResponse, AppError>>>>,
+    routes: Arc<Mutex<HashMap<String, MockBody>>>,
     calls: Arc<AtomicUsize>,
     last_request: Arc<Mutex<Option<TransportRequest>>>,
 }
 
 impl MockTransport {
     async fn set_json<T: serde::Serialize>(&self, key: &str, status: u16, data: &T) {
-        let envelope = ApiResponse {
-            data: Some(data),
-            meta: ApiMeta {
-                request_id: "req-test-1".to_owned(),
-                api_version: API_VERSION.to_owned(),
-                protocol_version: PROTOCOL_VERSION,
+        let envelope = json!({
+            "data": data,
+            "meta": {
+                "request_id": "",
+                "api_version": API_VERSION,
+                "protocol_version": PROTOCOL_VERSION,
             },
-            error: None,
-        };
-        let body = serde_json::to_vec(&envelope).expect("serialize envelope");
-        self.routes.lock().await.insert(
-            key.to_owned(),
-            Ok(TransportResponse {
-                status,
-                body,
-                headers: HashMap::new(),
-            }),
-        );
+            "error": Value::Null,
+        });
+        self.routes
+            .lock()
+            .await
+            .insert(key.to_owned(), MockBody::JsonTemplate(status, envelope));
     }
 
     async fn set_raw(&self, key: &str, result: Result<TransportResponse, AppError>) {
-        self.routes.lock().await.insert(key.to_owned(), result);
+        self.routes
+            .lock()
+            .await
+            .insert(key.to_owned(), MockBody::Raw(result));
     }
 
     fn call_count(&self) -> usize {
@@ -115,17 +118,34 @@ impl KnowledgeTransport for MockTransport {
         validate_transport_request(&request)?;
         self.calls.fetch_add(1, Ordering::SeqCst);
         let key = format!("{} {}", request.method.as_str(), request.path);
+        let req_id = request
+            .headers
+            .get("X-Request-Id")
+            .cloned()
+            .unwrap_or_default();
         *self.last_request.lock().await = Some(request);
-        self.routes.lock().await.remove(&key).unwrap_or_else(|| {
-            Err(AppError {
+        match self.routes.lock().await.remove(&key) {
+            Some(MockBody::JsonTemplate(status, mut envelope)) => {
+                if let Some(meta) = envelope["meta"].as_object_mut() {
+                    meta.insert("request_id".to_owned(), Value::String(req_id));
+                }
+                let body = serde_json::to_vec(&envelope).expect("serialize envelope");
+                Ok(TransportResponse {
+                    status,
+                    body,
+                    headers: HashMap::new(),
+                })
+            }
+            Some(MockBody::Raw(result)) => result,
+            None => Err(AppError {
                 code: ErrorCode::RemoteServiceUnavailable,
                 message: format!("No mock route for {key}"),
                 retryable: true,
                 user_action: None,
                 correlation_id: "mock".to_owned(),
                 details: None,
-            })
-        })
+            }),
+        }
     }
 }
 
@@ -717,6 +737,7 @@ async fn transport_enforces_https_no_userinfo_api_prefix_id_validation_and_body_
         "https://user:pass@knowledge.linuxdoctor.example",
         "file:///etc/passwd",
         "https://knowledge.linuxdoctor.example\r\nX-Injected: 1",
+        "https://knowledge.linuxdoctor.example/",
     ] {
         let mut cfg = enabled_config();
         cfg.base_url = bad_url.to_owned();
@@ -770,6 +791,7 @@ async fn transport_enforces_https_no_userinfo_api_prefix_id_validation_and_body_
 
     for bad_id in [
         "",
+        ".",
         "../etc/passwd",
         "a/b",
         "id with space",
@@ -1057,6 +1079,15 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
     assert!(rpm_spec.contains("--package privileged-agent --package ld-desktop"));
     assert!(rpm_spec.contains("%{_bindir}/linux-doctor-desktop"));
     assert!(rpm_spec.contains("%{_datadir}/linux-doctor/qml/"));
+    let rpm_postun = rpm_spec
+        .split("%postun")
+        .nth(1)
+        .and_then(|rest| rest.split("%files").next())
+        .expect("rpm %postun section");
+    assert!(
+        rpm_postun.contains("busctl call org.freedesktop.DBus"),
+        "rpm %postun must reload D-Bus config via busctl"
+    );
 
     let pkgbuild = std::fs::read_to_string(root.join("packaging/distro/arch/PKGBUILD"))
         .expect("read PKGBUILD");
@@ -1066,6 +1097,17 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
     assert!(pkgbuild.contains("package_linux-doctor-desktop()"));
     assert!(pkgbuild.contains("install=linux-doctor.install"));
     assert!(pkgbuild.contains("--package privileged-agent --package ld-desktop"));
+    let arch_install =
+        std::fs::read_to_string(root.join("packaging/distro/arch/linux-doctor.install"))
+            .expect("read arch install script");
+    let arch_post_remove = arch_install
+        .split("post_remove()")
+        .nth(1)
+        .expect("arch post_remove() function");
+    assert!(
+        arch_post_remove.contains("busctl call org.freedesktop.DBus"),
+        "arch post_remove() must reload D-Bus config via busctl"
+    );
 
     let flatpak_manifest =
         std::fs::read_to_string(root.join("packaging/distro/flatpak/org.linuxdoctor.Desktop.yml"))
@@ -1107,6 +1149,9 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "f\"{component_name}-{version}-{target}.cdx.json\"",
         "linux-doctor-agent-${VERSION}-${{ matrix.target }}",
         "linux-doctor-desktop-${VERSION}-${{ matrix.target }}",
+        "--remap-path-prefix=${GITHUB_WORKSPACE}=/build",
+        "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo",
+        "\"--filter-platform\", target",
     ] {
         assert!(
             release_yml.contains(needle),
@@ -1458,4 +1503,258 @@ async fn verify_safe_for_upload_validates_platform_rule_id_keys_and_nested_objec
         ErrorCode::UnsafeOperation
     );
     assert_eq!(transport.call_count(), 0);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn final_review_guards_cover_request_id_cache_validation_trust_and_offline_ordering() {
+    // 1. Mismatched envelope.meta.request_id is rejected.
+    let transport = MockTransport::default();
+    let mismatch_body = serde_json::to_vec(&ApiResponse {
+        data: Some(HealthStatus {
+            status: "ok".to_owned(),
+            api_version: API_VERSION.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+        }),
+        meta: ApiMeta {
+            request_id: "req-wrong".to_owned(),
+            api_version: API_VERSION.to_owned(),
+            protocol_version: PROTOCOL_VERSION,
+        },
+        error: None,
+    })
+    .expect("serialize mismatch envelope");
+    transport
+        .set_raw(
+            "GET /api/v1/health",
+            Ok(TransportResponse {
+                status: 200,
+                body: mismatch_body,
+                headers: HashMap::new(),
+            }),
+        )
+        .await;
+    let client = KnowledgeClient::new(
+        enabled_config(),
+        transport.clone(),
+        TestOnlySignatureVerifier,
+        sample_trust_store(),
+        InMemoryKnowledgeCache::new(),
+    )
+    .expect("client init");
+    assert_eq!(
+        client
+            .health()
+            .await
+            .expect_err("mismatched request_id must fail")
+            .code,
+        ErrorCode::RemoteServiceUnavailable
+    );
+
+    // 2. Malformed content_hash in search_knowledge is skipped instead of cached.
+    let cache = InMemoryKnowledgeCache::new();
+    let search_client = KnowledgeClient::new(
+        enabled_config(),
+        transport.clone(),
+        TestOnlySignatureVerifier,
+        sample_trust_store(),
+        cache.clone(),
+    )
+    .expect("client init");
+    let platform = PlatformQuery {
+        distribution_id: "fedora".to_owned(),
+        version_id: "42".to_owned(),
+        kernel_release: "6.x".to_owned(),
+        architecture: "x86_64".to_owned(),
+    };
+    let req = KnowledgeSearchRequest {
+        query: "PipeWire".to_owned(),
+        platform,
+        categories: vec![],
+        limit: 10,
+        language: "en".to_owned(),
+        cursor: None,
+    };
+    let valid_item = KnowledgeSearchItem {
+        id: "kb-valid-hash".to_owned(),
+        title: "Valid PipeWire".to_owned(),
+        summary: "Good hash.".to_owned(),
+        source: "Linux Doctor".to_owned(),
+        review_status: ReviewStatus::Verified,
+        updated_at: NOW,
+        compatibility: json!({}),
+        content_hash: sha256_hex(b"valid"),
+    };
+    let bad_hash_item = KnowledgeSearchItem {
+        id: "kb-bad-hash".to_owned(),
+        content_hash: "not-a-64-char-hex-hash".to_owned(),
+        ..valid_item.clone()
+    };
+    transport
+        .set_json(
+            "GET /api/v1/knowledge/search",
+            200,
+            &KnowledgeSearchResponse {
+                items: vec![valid_item, bad_hash_item],
+                next_cursor: None,
+            },
+        )
+        .await;
+    let search_resp = search_client
+        .search_knowledge(&req, NOW)
+        .await
+        .expect("search succeeds");
+    assert_eq!(search_resp.items.len(), 2);
+    assert!(cache.get_knowledge("kb-valid-hash", NOW).await.is_some());
+    assert!(cache.get_knowledge("kb-bad-hash", NOW).await.is_none());
+
+    // 3. Offline client validates search_knowledge and submit_feedback inputs before NetworkUnavailable.
+    let offline = KnowledgeClient::offline();
+    let empty_req = KnowledgeSearchRequest {
+        query: "   ".to_owned(),
+        ..req.clone()
+    };
+    assert_eq!(
+        offline
+            .search_knowledge(&empty_req, NOW)
+            .await
+            .expect_err("empty query must return InvalidArgument offline")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    let zero_limit = KnowledgeSearchRequest { limit: 0, ..req };
+    assert_eq!(
+        offline
+            .search_knowledge(&zero_limit, NOW)
+            .await
+            .expect_err("limit 0 must return InvalidArgument offline")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    let fb = FeedbackRequest {
+        helpful: true,
+        resolved: false,
+        comment: None,
+    };
+    assert_eq!(
+        offline
+            .submit_feedback(".", &fb)
+            .await
+            .expect_err("dot report_id must return InvalidArgument offline")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    // 4. InMemoryKnowledgeCache::put_playbook rejects empty/whitespace required fields.
+    let valid_pb_cache = ld_knowledge::PlaybookCacheEntry {
+        id: "audio.pb".to_owned(),
+        version: "1.0.0".to_owned(),
+        content_json: json!({}),
+        signature: "sig".to_owned(),
+        signer_id: "key-1".to_owned(),
+        compatible_platforms_json: json!(["fedora"]),
+        risk: RepairRisk::Low,
+        content_hash: sha256_hex(b"pb"),
+        fetched_at: NOW,
+        expires_at: None,
+        enabled: true,
+    };
+    for bad in [
+        ld_knowledge::PlaybookCacheEntry {
+            id: "  ".to_owned(),
+            ..valid_pb_cache.clone()
+        },
+        ld_knowledge::PlaybookCacheEntry {
+            version: String::new(),
+            ..valid_pb_cache.clone()
+        },
+        ld_knowledge::PlaybookCacheEntry {
+            signature: " ".to_owned(),
+            ..valid_pb_cache.clone()
+        },
+        ld_knowledge::PlaybookCacheEntry {
+            signer_id: String::new(),
+            ..valid_pb_cache.clone()
+        },
+        ld_knowledge::PlaybookCacheEntry {
+            content_hash: "\t".to_owned(),
+            ..valid_pb_cache.clone()
+        },
+    ] {
+        assert_eq!(
+            cache
+                .put_playbook(bad)
+                .await
+                .expect_err("blank playbook cache field must fail")
+                .code,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    // 5. verify_article_trust rejects non-https:// source_url.
+    let body = "Body text.";
+    for bad_source in [
+        "http://knowledge.linuxdoctor.example/article",
+        "javascript:alert(1)",
+    ] {
+        let article = KnowledgeArticle {
+            id: "kb-1".to_owned(),
+            title: "Title".to_owned(),
+            summary: "Summary".to_owned(),
+            body_markdown: body.to_owned(),
+            source: "Docs".to_owned(),
+            source_url: Some(bad_source.to_owned()),
+            license: None,
+            review_status: ReviewStatus::Verified,
+            updated_at: NOW,
+            compatibility: json!({}),
+            content_hash: sha256_hex(body.as_bytes()),
+            signature: None,
+        };
+        assert_eq!(
+            ld_knowledge::verify_article_trust(
+                &article,
+                "kb-1",
+                &sample_trust_store(),
+                &TestOnlySignatureVerifier,
+                NOW,
+            )
+            .expect_err("non-https source_url must be rejected")
+            .code,
+            ErrorCode::PlaybookInvalid
+        );
+    }
+
+    // 6. canonical_playbook_digest changes when deprecation changes.
+    let base_pb = sample_signed_playbook(VALID_PLAYBOOK_YAML, ReviewStatus::Verified);
+    let mut dep_pb = base_pb.clone();
+    dep_pb.deprecation = Some(DeprecationNotice {
+        reason: "Superseded".to_owned(),
+        replacement_id: Some("audio.pb.v2".to_owned()),
+        deprecated_at: NOW,
+    });
+    assert_ne!(
+        canonical_playbook_digest(&base_pb),
+        canonical_playbook_digest(&dep_pb)
+    );
+
+    // 7. Mixed-case and uppercase shell fields are rejected.
+    for field_name in ["Shell", "SHELL"] {
+        let yaml = format!(
+            "id: audio.restart_pipewire_user_service\nversion: 1.0.0\nrisk: low\noperations:\n  - id: bad_step\n    operation_id: systemd.user_service.inspect\n    {field_name}: id\n"
+        );
+        let pb = sample_signed_playbook(&yaml, ReviewStatus::Verified);
+        assert_eq!(
+            ld_knowledge::verify_playbook_envelope(
+                &pb,
+                &pb.id,
+                &sample_trust_store(),
+                &TestOnlySignatureVerifier,
+                NOW,
+            )
+            .expect_err("case-variant shell field must be rejected")
+            .code,
+            ErrorCode::PlaybookInvalid
+        );
+    }
 }

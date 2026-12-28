@@ -58,10 +58,9 @@ jobs:
           echo "SOURCE_DATE_EPOCH=${EPOCH}" >> "${GITHUB_ENV}"
 
       - name: Build privileged-agent and ld-desktop (locked, reproducible flags)
-        env:
-          RUSTFLAGS: "-D warnings --remap-path-prefix=${{ github.workspace }}=/build"
         run: |
-          cargo build --release --locked --target "${{ matrix.target }}" --package privileged-agent --package ld-desktop
+          RUSTFLAGS="-D warnings --remap-path-prefix=${GITHUB_WORKSPACE}=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
+            cargo build --release --locked --target "${{ matrix.target }}" --package privileged-agent --package ld-desktop
 
       - name: Stage separate reproducible agent and desktop release bundles
         run: |
@@ -111,15 +110,15 @@ jobs:
           python3 - <<'EOF'
           import datetime, json, os, subprocess
 
+          target = os.environ["TARGET"]
           meta = json.loads(subprocess.check_output(
-              ["cargo", "metadata", "--format-version", "1", "--locked"]
+              ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target]
           ))
           pkgs = {p["id"]: p for p in meta["packages"]}
           nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
           epoch = int(os.environ["SOURCE_DATE_EPOCH"])
           ts = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
           version = os.environ.get("VERSION") or "0.1.0-manual"
-          target = os.environ["TARGET"]
 
           def write_sbom(root_pkg: str, component_name: str) -> None:
               root = next(p["id"] for p in meta["packages"] if p["name"] == root_pkg)

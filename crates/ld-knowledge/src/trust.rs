@@ -7,7 +7,7 @@ use ld_domain::{AppError, ErrorCode, RepairRisk, ReviewStatus, UnixMillis};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::protocol::KnowledgeArticle;
+use crate::protocol::{KnowledgeArticle, validate_base_url};
 
 /// Allowlisted signature algorithms for trusted remote content (`ADR-007`).
 pub const ALLOWED_SIGNATURE_ALGORITHMS: &[&str] = &["ed25519"];
@@ -204,7 +204,7 @@ impl SignatureVerifier for DenyAllSignatureVerifier {
 /// Computes a deterministic SHA-256 hex digest binding playbook metadata and `content_hash`.
 ///
 /// Excludes `fetched_at` (client-observed time) while binding `id`, `version`,
-/// `content_hash`, `review_status`, `risk`, `compatible_platforms`, `expires_at`,
+/// `content_hash`, `review_status`, `deprecation`, `risk`, `compatible_platforms`, `expires_at`,
 /// and signature metadata (`key_id`, `algorithm`, `signed_at`, `signature_expires_at`).
 ///
 /// # Panics
@@ -217,6 +217,7 @@ pub fn canonical_playbook_digest(envelope: &SignedPlaybookEnvelope) -> String {
         version: &'a str,
         content_hash: &'a str,
         review_status: ReviewStatus,
+        deprecation: Option<&'a DeprecationNotice>,
         risk: RepairRisk,
         compatible_platforms: &'a [String],
         expires_at: Option<UnixMillis>,
@@ -231,6 +232,7 @@ pub fn canonical_playbook_digest(envelope: &SignedPlaybookEnvelope) -> String {
         version: &envelope.version,
         content_hash: &envelope.content_hash,
         review_status: envelope.review_status,
+        deprecation: envelope.deprecation.as_ref(),
         risk: envelope.risk,
         compatible_platforms: &envelope.compatible_platforms,
         expires_at: envelope.expires_at,
@@ -335,6 +337,13 @@ pub fn verify_article_trust<V: SignatureVerifier>(
             "Only verified knowledge articles may be trusted.",
         ));
     }
+    if let Some(source_url) = &article.source_url {
+        validate_base_url(source_url).map_err(|_| {
+            playbook_invalid(
+                "Article source_url must be a valid https:// URL without userinfo, query, fragment, trailing slash, or control characters.",
+            )
+        })?;
+    }
     let computed_hash = sha256_hex(article.body_markdown.as_bytes());
     if !constant_time_eq_ascii(computed_hash.as_bytes(), article.content_hash.as_bytes()) {
         return Err(playbook_invalid("Article content hash mismatch."));
@@ -398,12 +407,15 @@ fn validate_playbook_yaml(yaml: &str, envelope: &SignedPlaybookEnvelope) -> Resu
         let op_map = op
             .as_mapping()
             .ok_or_else(|| playbook_invalid("Each playbook operation entry must be a mapping."))?;
-        for field in DISALLOWED_SHELL_FIELDS {
-            if op_map.contains_key(serde_yaml_ng::Value::String((*field).to_owned())) {
-                return Err(playbook_invalid(
-                    "Playbook operations must not include arbitrary shell or script fields.",
-                ));
-            }
+        if op_map.keys().any(|key| {
+            key.as_str().is_some_and(|name| {
+                let lower = name.to_ascii_lowercase();
+                DISALLOWED_SHELL_FIELDS.contains(&lower.as_str())
+            })
+        }) {
+            return Err(playbook_invalid(
+                "Playbook operations must not include arbitrary shell or script fields.",
+            ));
         }
         let step_id = op_map
             .get(serde_yaml_ng::Value::String("id".to_owned()))

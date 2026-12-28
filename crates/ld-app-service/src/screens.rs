@@ -679,6 +679,9 @@ fn ev_text(
     let Some(ev) = ev_by_key.get(key) else {
         return MetricDisplay::unavailable(NOT_COLLECTED_REASON);
     };
+    if ev.redaction != RedactionLevel::Public {
+        return MetricDisplay::unavailable("Excluded by redaction policy.");
+    }
     let text = match &ev.value {
         serde_json::Value::String(s) => redact_text(s).0,
         serde_json::Value::Bool(flag) => {
@@ -697,6 +700,9 @@ fn ev_bytes(ev_by_key: &HashMap<&str, &Evidence>, key: &str) -> MetricDisplay {
     let Some(ev) = ev_by_key.get(key) else {
         return MetricDisplay::unavailable(NOT_COLLECTED_REASON);
     };
+    if ev.redaction != RedactionLevel::Public {
+        return MetricDisplay::unavailable("Excluded by redaction policy.");
+    }
     let Some(bytes) = ev.value.as_u64() else {
         return MetricDisplay::unavailable("Observed memory value was malformed.");
     };
@@ -711,6 +717,9 @@ fn ev_string_vec(ev_by_key: &HashMap<&str, &Evidence>, key: &str) -> Vec<String>
     let Some(ev) = ev_by_key.get(key) else {
         return Vec::new();
     };
+    if ev.redaction != RedactionLevel::Public {
+        return Vec::new();
+    }
     ev.value
         .as_array()
         .map(|arr| {
@@ -835,5 +844,71 @@ mod tests {
         assert_eq!(unknown_dto.steps[0].operation_id, "Unavailable");
         assert_eq!(unknown_dto.playbook_id, "Unavailable");
         assert_eq!(unknown_dto.outcome_label, "Repair attempted, not verified");
+    }
+
+    #[test]
+    fn evidence_helpers_exclude_local_only_and_sensitive_records() {
+        use ld_domain::{EvidenceId, ScanId};
+        use serde_json::json;
+
+        let scan_id = ScanId::new();
+        let now = UnixMillis(1_760_000_000_000);
+        let mk_ev = |key: &str, value: serde_json::Value, redaction: RedactionLevel| Evidence {
+            id: EvidenceId::new(),
+            scan_id,
+            collector_id: "test".to_owned(),
+            key: key.to_owned(),
+            value,
+            unit: None,
+            observed_at: now,
+            source: EvidenceSource::Sysfs,
+            redaction,
+        };
+
+        let samples = [
+            mk_ev(
+                "k.text.local",
+                json!("secret-local"),
+                RedactionLevel::LocalOnly,
+            ),
+            mk_ev(
+                "k.text.sens",
+                json!("secret-sens"),
+                RedactionLevel::Sensitive,
+            ),
+            mk_ev("k.text.pub", json!("ok-text"), RedactionLevel::Public),
+            mk_ev("k.bytes.local", json!(4096), RedactionLevel::LocalOnly),
+            mk_ev("k.bytes.sens", json!(8192), RedactionLevel::Sensitive),
+            mk_ev("k.bytes.pub", json!(1024), RedactionLevel::Public),
+            mk_ev("k.vec.local", json!(["a"]), RedactionLevel::LocalOnly),
+            mk_ev("k.vec.sens", json!(["b"]), RedactionLevel::Sensitive),
+            mk_ev("k.vec.pub", json!(["ok"]), RedactionLevel::Public),
+        ];
+        let map: HashMap<&str, &Evidence> =
+            samples.iter().map(|ev| (ev.key.as_str(), ev)).collect();
+
+        assert_eq!(
+            ev_text(&map, "k.text.local", None, SamplingMode::Instantaneous).display_text(),
+            "Unavailable"
+        );
+        assert_eq!(
+            ev_text(&map, "k.text.sens", None, SamplingMode::Instantaneous).display_text(),
+            "Unavailable"
+        );
+        assert_eq!(
+            ev_text(&map, "k.text.pub", None, SamplingMode::Instantaneous).display_text(),
+            "ok-text"
+        );
+
+        assert_eq!(
+            ev_bytes(&map, "k.bytes.local").display_text(),
+            "Unavailable"
+        );
+        assert_eq!(ev_bytes(&map, "k.bytes.sens").display_text(), "Unavailable");
+        assert_eq!(ev_bytes(&map, "k.bytes.pub").display_text(), "1024");
+
+        assert!(ev_string_vec(&map, "k.vec.local").is_empty());
+        assert!(ev_string_vec(&map, "k.vec.sens").is_empty());
+        assert_eq!(ev_string_vec(&map, "k.vec.pub"), vec!["ok".to_owned()]);
     }
 }

@@ -22,6 +22,9 @@ Frame {
     function resetConfirmation() {
         acknowledged = false
         typedPhrase = ""
+        if (phraseField) {
+            phraseField.clear()
+        }
     }
 
     onPlanIdChanged: resetConfirmation()
@@ -59,6 +62,7 @@ Frame {
         }
 
         TextField {
+            id: phraseField
             visible: footer.needsPhrase
             enabled: footer.requiredPhrase !== ""
             text: footer.typedPhrase
