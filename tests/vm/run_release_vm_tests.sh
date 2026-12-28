@@ -9,6 +9,7 @@ BASE_IMAGE="$CACHE_DIR/$IMAGE_NAME"
 
 VERSION_V1="${VERSION_V1:-0.1.0}"
 VERSION_V2="${VERSION_V2:-0.1.1}"
+BUILD_IN_VM="${BUILD_IN_VM:-0}"
 AGENT_DEB_V1="${AGENT_DEB_V1:-}"
 DESKTOP_DEB_V1="${DESKTOP_DEB_V1:-}"
 AGENT_DEB_V2="${AGENT_DEB_V2:-}"
@@ -31,8 +32,16 @@ if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
   echo "ERROR: /dev/kvm is not accessible." >&2
   exit 1
 fi
-if ! command -v dpkg-deb >/dev/null 2>&1; then
+if [[ "$BUILD_IN_VM" != "0" && "$BUILD_IN_VM" != "1" ]]; then
+  echo "ERROR: BUILD_IN_VM must be 0 or 1 (got '$BUILD_IN_VM')." >&2
+  exit 1
+fi
+if [[ "$BUILD_IN_VM" -eq 0 ]] && ! command -v dpkg-deb >/dev/null 2>&1; then
   echo "ERROR: dpkg-deb not found; required to inspect/build .deb packages." >&2
+  exit 1
+fi
+if [[ "$BUILD_IN_VM" -eq 1 ]] && ! command -v tar >/dev/null 2>&1; then
+  echo "ERROR: tar not found; required for BUILD_IN_VM=1." >&2
   exit 1
 fi
 
@@ -44,11 +53,44 @@ if [[ ( -n "$AGENT_DEB_V2" && -z "$DESKTOP_DEB_V2" ) || ( -z "$AGENT_DEB_V2" && 
   echo "ERROR: Set both AGENT_DEB_V2 and DESKTOP_DEB_V2 together, or neither." >&2
   exit 1
 fi
+if [[ "$BUILD_IN_VM" -eq 1 && ( -n "$AGENT_DEB_V1" || -n "$AGENT_DEB_V2" ) ]]; then
+  echo "ERROR: Cannot combine BUILD_IN_VM=1 with pre-built AGENT_DEB_*/DESKTOP_DEB_* overrides." >&2
+  exit 1
+fi
+if [[ "$BUILD_IN_VM" -eq 1 && "$VERSION_V1" == "$VERSION_V2" ]]; then
+  echo "ERROR: VERSION_V1 and VERSION_V2 must differ to test upgrade/downgrade (both $VERSION_V1)." >&2
+  exit 1
+fi
+
+if [[ -n "${VM_RAM_MB:-}" ]]; then
+  if [[ ! "$VM_RAM_MB" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: VM_RAM_MB must be a positive integer (got '$VM_RAM_MB')." >&2
+    exit 1
+  fi
+elif [[ "$BUILD_IN_VM" -eq 1 ]]; then
+  VM_RAM_MB=4096
+else
+  VM_RAM_MB=2048
+fi
+
+if [[ -n "${VM_CPUS:-}" ]]; then
+  if [[ ! "$VM_CPUS" =~ ^[0-9]+$ ]] || [[ "$VM_CPUS" -lt 1 ]]; then
+    echo "ERROR: VM_CPUS must be a positive integer (got '$VM_CPUS')." >&2
+    exit 1
+  fi
+elif [[ "$BUILD_IN_VM" -eq 1 ]]; then
+  HOST_CPUS="$(nproc 2>/dev/null || echo 2)"
+  VM_CPUS=$(( HOST_CPUS > 4 ? 4 : HOST_CPUS ))
+else
+  VM_CPUS=2
+fi
 
 NEED_BUILD_V1=0
 NEED_BUILD_V2=0
-[[ -z "$AGENT_DEB_V1" ]] && NEED_BUILD_V1=1
-[[ -z "$AGENT_DEB_V2" ]] && NEED_BUILD_V2=1
+if [[ "$BUILD_IN_VM" -eq 0 ]]; then
+  [[ -z "$AGENT_DEB_V1" ]] && NEED_BUILD_V1=1
+  [[ -z "$AGENT_DEB_V2" ]] && NEED_BUILD_V2=1
+fi
 
 if [[ "$NEED_BUILD_V1" -eq 1 || "$NEED_BUILD_V2" -eq 1 ]]; then
   if [[ -z "${BIN_DIR:-}" ]]; then
@@ -61,7 +103,7 @@ if [[ "$NEED_BUILD_V1" -eq 1 || "$NEED_BUILD_V2" -eq 1 ]]; then
       BIN_DIR="$REPO_ROOT/target/${HOST_TRIPLE}/release"
     else
       echo "ERROR: Release binaries not found under target/release or target/${HOST_TRIPLE}/release." >&2
-      echo "Build with: cargo build --release --locked --package privileged-agent --package ld-desktop" >&2
+      echo "Build with: cargo build --release --locked --package privileged-agent --package ld-desktop --features ld-desktop/qt" >&2
       exit 1
     fi
   fi
@@ -129,44 +171,56 @@ if [[ "$NEED_BUILD_V2" -eq 1 ]]; then
   DESKTOP_DEB_V2="$WORK_DIR/debs-v2/linux-doctor-desktop_${VERSION_V2}_${BUILD_ARCH}.deb"
 fi
 
-for deb in "$AGENT_DEB_V1" "$DESKTOP_DEB_V1" "$AGENT_DEB_V2" "$DESKTOP_DEB_V2"; do
-  if [[ ! -f "$deb" ]]; then
-    echo "ERROR: .deb file not found: $deb" >&2
+if [[ "$BUILD_IN_VM" -eq 0 ]]; then
+  for deb in "$AGENT_DEB_V1" "$DESKTOP_DEB_V1" "$AGENT_DEB_V2" "$DESKTOP_DEB_V2"; do
+    if [[ ! -f "$deb" ]]; then
+      echo "ERROR: .deb file not found: $deb" >&2
+      exit 1
+    fi
+  done
+
+  check_deb_pkg() {
+    local deb="$1"
+    local expected_pkg="$2"
+    local actual_pkg
+    actual_pkg="$(dpkg-deb -f "$deb" Package)"
+    if [[ "$actual_pkg" != "$expected_pkg" ]]; then
+      echo "ERROR: Expected Package=$expected_pkg in $deb, got '$actual_pkg'." >&2
+      exit 1
+    fi
+  }
+
+  check_deb_pkg "$AGENT_DEB_V1" "linux-doctor-agent"
+  check_deb_pkg "$DESKTOP_DEB_V1" "linux-doctor-desktop"
+  check_deb_pkg "$AGENT_DEB_V2" "linux-doctor-agent"
+  check_deb_pkg "$DESKTOP_DEB_V2" "linux-doctor-desktop"
+
+  VER_AGENT_V1="$(dpkg-deb -f "$AGENT_DEB_V1" Version)"
+  VER_DESKTOP_V1="$(dpkg-deb -f "$DESKTOP_DEB_V1" Version)"
+  VER_AGENT_V2="$(dpkg-deb -f "$AGENT_DEB_V2" Version)"
+  VER_DESKTOP_V2="$(dpkg-deb -f "$DESKTOP_DEB_V2" Version)"
+  if [[ "$VER_AGENT_V1" != "$VER_DESKTOP_V1" ]]; then
+    echo "ERROR: V1 package versions differ (agent=$VER_AGENT_V1, desktop=$VER_DESKTOP_V1)." >&2
     exit 1
   fi
-done
-
-check_deb_pkg() {
-  local deb="$1"
-  local expected_pkg="$2"
-  local actual_pkg
-  actual_pkg="$(dpkg-deb -f "$deb" Package)"
-  if [[ "$actual_pkg" != "$expected_pkg" ]]; then
-    echo "ERROR: Expected Package=$expected_pkg in $deb, got '$actual_pkg'." >&2
+  if [[ "$VER_AGENT_V2" != "$VER_DESKTOP_V2" ]]; then
+    echo "ERROR: V2 package versions differ (agent=$VER_AGENT_V2, desktop=$VER_DESKTOP_V2)." >&2
     exit 1
   fi
-}
-
-check_deb_pkg "$AGENT_DEB_V1" "linux-doctor-agent"
-check_deb_pkg "$DESKTOP_DEB_V1" "linux-doctor-desktop"
-check_deb_pkg "$AGENT_DEB_V2" "linux-doctor-agent"
-check_deb_pkg "$DESKTOP_DEB_V2" "linux-doctor-desktop"
-
-VER_AGENT_V1="$(dpkg-deb -f "$AGENT_DEB_V1" Version)"
-VER_DESKTOP_V1="$(dpkg-deb -f "$DESKTOP_DEB_V1" Version)"
-VER_AGENT_V2="$(dpkg-deb -f "$AGENT_DEB_V2" Version)"
-VER_DESKTOP_V2="$(dpkg-deb -f "$DESKTOP_DEB_V2" Version)"
-if [[ "$VER_AGENT_V1" != "$VER_DESKTOP_V1" ]]; then
-  echo "ERROR: V1 package versions differ (agent=$VER_AGENT_V1, desktop=$VER_DESKTOP_V1)." >&2
-  exit 1
-fi
-if [[ "$VER_AGENT_V2" != "$VER_DESKTOP_V2" ]]; then
-  echo "ERROR: V2 package versions differ (agent=$VER_AGENT_V2, desktop=$VER_DESKTOP_V2)." >&2
-  exit 1
-fi
-if [[ "$VER_AGENT_V1" == "$VER_AGENT_V2" ]]; then
-  echo "ERROR: V1 and V2 versions must differ to test upgrade/downgrade (both $VER_AGENT_V1)." >&2
-  exit 1
+  if [[ "$VER_AGENT_V1" == "$VER_AGENT_V2" ]]; then
+    echo "ERROR: V1 and V2 versions must differ to test upgrade/downgrade (both $VER_AGENT_V1)." >&2
+    exit 1
+  fi
+else
+  VER_AGENT_V1="$VERSION_V1"
+  VER_DESKTOP_V1="$VERSION_V1"
+  VER_AGENT_V2="$VERSION_V2"
+  VER_DESKTOP_V2="$VERSION_V2"
+  SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$REPO_ROOT" log -1 --format=%ct)}"
+  if [[ ! "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: Invalid SOURCE_DATE_EPOCH: '$SOURCE_DATE_EPOCH'" >&2
+    exit 1
+  fi
 fi
 
 OVERLAY="$WORK_DIR/overlay.qcow2"
@@ -180,6 +234,9 @@ PUB_KEY="$(cat "$SSH_KEY.pub")"
 SSH_PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 
 "$QEMU_IMG" create -f qcow2 -F qcow2 -b "$BASE_IMAGE" "$OVERLAY" >/dev/null
+if [[ "$BUILD_IN_VM" -eq 1 ]]; then
+  "$QEMU_IMG" resize "$OVERLAY" 20G >/dev/null
+fi
 
 cat > "$WORK_DIR/meta-data" <<EOF
 instance-id: linux-doctor-release-vm-test
@@ -208,12 +265,12 @@ else
   "$ISO_TOOL" -output "$SEED_ISO" -volid cidata -joliet -rock "$WORK_DIR/user-data" "$WORK_DIR/meta-data" >/dev/null 2>&1
 fi
 
-echo "==> Booting disposable Ubuntu 24.04 LTS QEMU/KVM VM (SSH 127.0.0.1:$SSH_PORT) ..."
+echo "==> Booting disposable Ubuntu 24.04 LTS QEMU/KVM VM (SSH 127.0.0.1:$SSH_PORT, ${VM_CPUS} vCPU, ${VM_RAM_MB} MB RAM) ..."
 "$QEMU_BIN" \
   -enable-kvm \
   -cpu host \
-  -smp 2 \
-  -m 2048 \
+  -smp "$VM_CPUS" \
+  -m "$VM_RAM_MB" \
   -nographic \
   -serial "file:$CONSOLE_LOG" \
   -monitor none \
@@ -259,15 +316,92 @@ if [[ "$READY" -ne 1 ]]; then
   exit 1
 fi
 
-echo "==> Uploading V1 ($VER_AGENT_V1) and V2 ($VER_AGENT_V2) split .deb packages ..."
-ssh_vm "mkdir -p /tmp/ld-debs/v1 /tmp/ld-debs/v2"
-scp_vm "$AGENT_DEB_V1" "$DESKTOP_DEB_V1" ldadmin@127.0.0.1:/tmp/ld-debs/v1/
-scp_vm "$AGENT_DEB_V2" "$DESKTOP_DEB_V2" ldadmin@127.0.0.1:/tmp/ld-debs/v2/
+if [[ "$BUILD_IN_VM" -eq 1 ]]; then
+  echo "==> Archiving repository source for in-VM Ubuntu 24.04 build ..."
+  SRC_TAR="$WORK_DIR/src.tar.gz"
+  tar -czf "$SRC_TAR" -C "$REPO_ROOT" \
+    --exclude='./.git' \
+    --exclude='./target' \
+    --exclude='./dist' \
+    --exclude='./.superpowers' \
+    .
+  scp_vm "$SRC_TAR" ldadmin@127.0.0.1:/tmp/ld-src.tar.gz
+  echo "==> Building release binaries (with --features ld-desktop/qt) and split .deb packages inside VM ..."
+  ssh_vm bash -s -- "$VERSION_V1" "$VERSION_V2" "$BUILD_ARCH" "$SOURCE_DATE_EPOCH" <<'VM_BUILD'
+set -euo pipefail
+VER_V1="$1"
+VER_V2="$2"
+DEB_ARCH="$3"
+SRC_EPOCH="$4"
 
-AGENT_V1_REMOTE="/tmp/ld-debs/v1/$(basename "$AGENT_DEB_V1")"
-DESKTOP_V1_REMOTE="/tmp/ld-debs/v1/$(basename "$DESKTOP_DEB_V1")"
-AGENT_V2_REMOTE="/tmp/ld-debs/v2/$(basename "$AGENT_DEB_V2")"
-DESKTOP_V2_REMOTE="/tmp/ld-debs/v2/$(basename "$DESKTOP_DEB_V2")"
+rm -rf /tmp/ld-src /tmp/ld-debs
+mkdir -p /tmp/ld-src /tmp/ld-debs/v1 /tmp/ld-debs/v2
+tar -xzf /tmp/ld-src.tar.gz -C /tmp/ld-src
+rm -f /tmp/ld-src.tar.gz
+
+echo "==> Installing build dependencies inside Ubuntu 24.04 VM ..."
+sudo apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+  build-essential pkg-config libdbus-1-dev qt6-base-dev qt6-declarative-dev \
+  dpkg-dev python3 git ca-certificates curl binutils
+
+if ! command -v rustup >/dev/null 2>&1; then
+  echo "==> Installing pinned Rust 1.95.0 toolchain inside VM ..."
+  curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.95.0 --profile minimal
+fi
+# shellcheck source=/dev/null
+source "$HOME/.cargo/env"
+rustc --version
+cargo --version
+df -h /
+
+cd /tmp/ld-src
+cargo build --release --locked --package privileged-agent --package ld-desktop --features ld-desktop/qt
+
+echo "==> Inspecting linux-doctor-desktop ELF NEEDED entries (Ubuntu 24.04) ..."
+readelf -d target/release/linux-doctor-desktop | grep '(NEEDED)'
+
+SOURCE_DATE_EPOCH="$SRC_EPOCH" VERSION="$VER_V1" DEB_ARCH="$DEB_ARCH" \
+  BIN_DIR=/tmp/ld-src/target/release OUT_DIR=/tmp/ld-debs/v1 \
+  ./scripts/build-deb-packages.sh
+SOURCE_DATE_EPOCH="$SRC_EPOCH" VERSION="$VER_V2" DEB_ARCH="$DEB_ARCH" \
+  BIN_DIR=/tmp/ld-src/target/release OUT_DIR=/tmp/ld-debs/v2 \
+  ./scripts/build-deb-packages.sh
+
+for pair in \
+  "/tmp/ld-debs/v1/linux-doctor-agent_${VER_V1}_${DEB_ARCH}.deb:linux-doctor-agent:${VER_V1}" \
+  "/tmp/ld-debs/v1/linux-doctor-desktop_${VER_V1}_${DEB_ARCH}.deb:linux-doctor-desktop:${VER_V1}" \
+  "/tmp/ld-debs/v2/linux-doctor-agent_${VER_V2}_${DEB_ARCH}.deb:linux-doctor-agent:${VER_V2}" \
+  "/tmp/ld-debs/v2/linux-doctor-desktop_${VER_V2}_${DEB_ARCH}.deb:linux-doctor-desktop:${VER_V2}"; do
+  IFS=: read -r deb expected_pkg expected_ver <<< "$pair"
+  test -f "$deb"
+  test "$(dpkg-deb -f "$deb" Package)" = "$expected_pkg"
+  test "$(dpkg-deb -f "$deb" Version)" = "$expected_ver"
+done
+
+echo "==> Generated V1 desktop .deb control metadata:"
+dpkg-deb -f "/tmp/ld-debs/v1/linux-doctor-desktop_${VER_V1}_${DEB_ARCH}.deb"
+echo "==> Generated V1 agent .deb control metadata:"
+dpkg-deb -f "/tmp/ld-debs/v1/linux-doctor-agent_${VER_V1}_${DEB_ARCH}.deb"
+
+cd /
+rm -rf /tmp/ld-src
+VM_BUILD
+  AGENT_V1_REMOTE="/tmp/ld-debs/v1/linux-doctor-agent_${VERSION_V1}_${BUILD_ARCH}.deb"
+  DESKTOP_V1_REMOTE="/tmp/ld-debs/v1/linux-doctor-desktop_${VERSION_V1}_${BUILD_ARCH}.deb"
+  AGENT_V2_REMOTE="/tmp/ld-debs/v2/linux-doctor-agent_${VERSION_V2}_${BUILD_ARCH}.deb"
+  DESKTOP_V2_REMOTE="/tmp/ld-debs/v2/linux-doctor-desktop_${VERSION_V2}_${BUILD_ARCH}.deb"
+else
+  echo "==> Uploading V1 ($VER_AGENT_V1) and V2 ($VER_AGENT_V2) split .deb packages ..."
+  ssh_vm "mkdir -p /tmp/ld-debs/v1 /tmp/ld-debs/v2"
+  scp_vm "$AGENT_DEB_V1" "$DESKTOP_DEB_V1" ldadmin@127.0.0.1:/tmp/ld-debs/v1/
+  scp_vm "$AGENT_DEB_V2" "$DESKTOP_DEB_V2" ldadmin@127.0.0.1:/tmp/ld-debs/v2/
+
+  AGENT_V1_REMOTE="/tmp/ld-debs/v1/$(basename "$AGENT_DEB_V1")"
+  DESKTOP_V1_REMOTE="/tmp/ld-debs/v1/$(basename "$DESKTOP_DEB_V1")"
+  AGENT_V2_REMOTE="/tmp/ld-debs/v2/$(basename "$AGENT_DEB_V2")"
+  DESKTOP_V2_REMOTE="/tmp/ld-debs/v2/$(basename "$DESKTOP_DEB_V2")"
+fi
 
 echo "==> Ensuring base runtime dependencies (dbus, polkitd) are present ..."
 ssh_vm bash -s <<'VM_SETUP'
@@ -297,7 +431,8 @@ AGENT_DEB="$1"
 DESKTOP_DEB="$2"
 EXPECTED_VER="$3"
 
-sudo dpkg -i "$AGENT_DEB" "$DESKTOP_DEB"
+sudo apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$AGENT_DEB" "$DESKTOP_DEB"
 
 for pkg in linux-doctor-agent linux-doctor-desktop; do
   STATUS="$(dpkg-query -W -f='${Status}' "$pkg")"
@@ -323,6 +458,16 @@ test -f /usr/share/polkit-1/actions/org.linuxdoctor.agent.policy
 test -d /usr/share/linux-doctor/rules/catalog
 test -d /usr/share/linux-doctor/rules/schemas
 test -f /usr/share/linux-doctor/qml/Main.qml
+test "$(stat -c '%a' /usr/share/applications/org.linuxdoctor.Desktop.desktop)" = "644"
+test "$(stat -c '%a' /usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg)" = "644"
+
+LDD_OUT="$(ldd /usr/bin/linux-doctor-desktop)"
+if printf '%s\n' "$LDD_OUT" | grep -q 'not found'; then
+  echo "ERROR: Unresolved shared library in /usr/bin/linux-doctor-desktop:" >&2
+  printf '%s\n' "$LDD_OUT" >&2
+  exit 1
+fi
+echo "R1_LDD ok: zero missing shared libraries"
 
 echo "R1 PASS version=$EXPECTED_VER load_state=$LOAD_STATE active_state=$ACTIVE_STATE unit_file_state=$UNIT_FILE_STATE"
 R1_CHECK
@@ -615,6 +760,8 @@ test ! -e /usr/share/dbus-1/system-services/org.linuxdoctor.Agent1.service
 test ! -e /usr/share/polkit-1/actions/org.linuxdoctor.agent.policy
 test ! -e /usr/share/linux-doctor/rules
 test ! -e /usr/share/linux-doctor/qml
+test ! -e /usr/share/applications/org.linuxdoctor.Desktop.desktop
+test ! -e /usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg
 
 ACTIVE_AFTER_REMOVE="$(systemctl show -p ActiveState --value linux-doctor-agent.service)"
 LOAD_AFTER_REMOVE="$(systemctl show -p LoadState --value linux-doctor-agent.service)"
