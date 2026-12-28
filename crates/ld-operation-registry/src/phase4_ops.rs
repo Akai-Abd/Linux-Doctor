@@ -9,7 +9,8 @@ use crate::{
 use async_trait::async_trait;
 use ld_backup::{
     BackupArtifact, BackupStore, MAX_BACKUP_BYTES, MAX_INITRAMFS_BACKUP_BYTES,
-    available_bytes_on_dir, sha256_hex, validate_relative_path, write_safe_file_preserving_stat,
+    available_bytes_on_dir, sha256_file_nofollow, sha256_hex, validate_relative_path,
+    write_safe_file_preserving_stat,
 };
 use ld_collectors::{
     ConfigDiffPreview, ConfigDiffRequest, build_config_diff_preview, validate_fstab,
@@ -500,44 +501,53 @@ fn execute_config_edit(
         ctx.now,
     )?;
 
-    write_safe_file_preserving_stat(
-        root,
-        rel_path,
-        req.proposed_content.as_bytes(),
-        MAX_BACKUP_BYTES,
-    )?;
-
-    let verified = BackupStore::read_safe_file(root, rel_path)
-        .is_ok_and(|bytes| sha256_hex(&bytes) == prepared.preview.proposed_sha256);
-    if !verified {
-        let restored = store.restore_backup(&pre_edit, root, rel_path);
-        let msg = if restored.is_ok() {
-            format!(
-                "Post-write verification failed for {}; restored backup {}.",
-                req.config_id.as_str(),
-                pre_edit.id
-            )
-        } else {
-            format!(
-                "Post-write verification failed for {} and automatic restore of backup {} failed.",
-                req.config_id.as_str(),
-                pre_edit.id
-            )
-        };
+    if pre_edit.checksum_sha256 != req.expected_current_sha256 {
         return Err(AppError {
-            code: ErrorCode::OperationFailed,
-            message: redact_text(&msg).0,
+            code: ErrorCode::Conflict,
+            message: redact_text(&format!(
+                "Configuration file {} changed concurrently before backup completed; retained backup {}.",
+                req.config_id.as_str(),
+                pre_edit.id
+            ))
+            .0,
             retryable: false,
             user_action: Some(
-                "Inspect the target configuration file and backup before retrying.".to_owned(),
+                "Reload the current configuration file and retry the edit.".to_owned(),
             ),
             correlation_id: "ld-operation-registry".to_owned(),
             details: Some(json!({
                 "pre_edit_backup_id": pre_edit.id,
-                "restored_prior": restored.is_ok(),
+                "restored_prior": false,
             })),
         });
     }
+
+    if let Err(mut err) = write_safe_file_preserving_stat(
+        root,
+        rel_path,
+        req.proposed_content.as_bytes(),
+        MAX_BACKUP_BYTES,
+    ) {
+        err.message = redact_text(&format!(
+            "{} (pre-edit backup {} retained).",
+            err.message, pre_edit.id
+        ))
+        .0;
+        err.details = Some(json!({
+            "pre_edit_backup_id": pre_edit.id,
+            "restored_prior": false,
+        }));
+        return Err(err);
+    }
+
+    verify_or_restore_config_edit(
+        store,
+        root,
+        rel_path,
+        req.config_id,
+        &pre_edit,
+        &prepared.preview.proposed_sha256,
+    )?;
 
     Ok(OperationResult {
         summary: format!("Updated configuration {}.", req.config_id.as_str()),
@@ -547,6 +557,57 @@ fn execute_config_edit(
             "config_id": req.config_id.as_str(),
             "expected_post_sha256": prepared.preview.proposed_sha256,
         })),
+    })
+}
+
+fn verify_or_restore_config_edit(
+    store: &BackupStore,
+    root: &Path,
+    rel_path: &str,
+    config_id: AllowlistedConfigId,
+    pre_edit: &BackupArtifact,
+    expected_proposed_sha256: &str,
+) -> Result<(), AppError> {
+    let verified = BackupStore::read_safe_file(root, rel_path)
+        .is_ok_and(|bytes| sha256_hex(&bytes) == expected_proposed_sha256);
+    if verified {
+        return Ok(());
+    }
+    let restored = store.restore_backup(pre_edit, root, rel_path);
+    let (msg, details) = match restored {
+        Ok(()) => (
+            format!(
+                "Post-write verification failed for {}; restored backup {}.",
+                config_id.as_str(),
+                pre_edit.id
+            ),
+            json!({
+                "pre_edit_backup_id": pre_edit.id,
+                "restored_prior": true,
+            }),
+        ),
+        Err(restore_err) => (
+            format!(
+                "Post-write verification failed for {} and automatic restore of backup {} failed.",
+                config_id.as_str(),
+                pre_edit.id
+            ),
+            json!({
+                "pre_edit_backup_id": pre_edit.id,
+                "restored_prior": false,
+                "restore_error_code": serde_json::to_value(restore_err.code).unwrap_or(Value::Null),
+            }),
+        ),
+    };
+    Err(AppError {
+        code: ErrorCode::OperationFailed,
+        message: redact_text(&msg).0,
+        retryable: false,
+        user_action: Some(
+            "Inspect the target configuration file and backup before retrying.".to_owned(),
+        ),
+        correlation_id: "ld-operation-registry".to_owned(),
+        details: Some(details),
     })
 }
 
@@ -580,6 +641,12 @@ fn restore_pre_edit_backup(
         )
     })?;
     let pre_edit = store.find_backup(backup_id)?;
+    if pre_edit.transaction_id != ctx.transaction_id {
+        return Err(op_error(
+            ErrorCode::BackupFailed,
+            "Pre-edit backup does not belong to this transaction.",
+        ));
+    }
     if pre_edit.resource_id != config_id.as_str() {
         return Err(op_error(
             ErrorCode::BackupFailed,
@@ -638,6 +705,7 @@ impl RepairOperation for FileApplyConfigEditOp {
 
     async fn rollback(&self, handle: &Value, ctx: &OperationContext) -> Result<(), AppError> {
         let parsed: ConfigEditRollbackHandle = parse_strict(handle)?;
+        // Intentionally format-validated only so corrupted post-edit files remain rollbackable.
         if let Some(ref digest) = parsed.expected_post_sha256 {
             validate_sha256_hex(digest)?;
         }
@@ -699,6 +767,7 @@ impl RepairOperation for FileApplyFstabEditOp {
     async fn rollback(&self, handle: &Value, ctx: &OperationContext) -> Result<(), AppError> {
         let parsed: FstabEditRollbackHandle = parse_strict(handle)?;
         let _ = parsed.config_id;
+        // Intentionally format-validated only so corrupted post-edit files remain rollbackable.
         validate_sha256_hex(&parsed.expected_post_sha256)?;
         restore_pre_edit_backup(parsed.pre_edit_backup_id, AllowlistedConfigId::Fstab, ctx)
     }
@@ -722,33 +791,37 @@ fn validate_kernel_version(version: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+fn canonical_initramfs_rel_path(distro_id: &str, kernel_version: &str) -> Result<String, AppError> {
+    match distro_id {
+        "ubuntu" | "debian" | "linuxmint" | "pop" => {
+            Ok(format!("boot/initrd.img-{kernel_version}"))
+        }
+        "fedora" | "rocky" | "almalinux" => Ok(format!("boot/initramfs-{kernel_version}.img")),
+        id if id.starts_with("opensuse") => Ok(format!("boot/initramfs-{kernel_version}.img")),
+        "arch" => Err(op_error(
+            ErrorCode::CapabilityUnavailable,
+            "Arch mkinitcpio initramfs rebuild is deferred until preset resolution is implemented.",
+        )),
+        _ => Err(op_error(
+            ErrorCode::CapabilityUnavailable,
+            "Initramfs rebuild is not supported for this distribution.",
+        )),
+    }
+}
+
 fn select_initramfs_plan(
     config_root: &Path,
     kernel_version: &str,
 ) -> Result<InitramfsPlan, AppError> {
     let os = read_host_os_release(config_root)?;
-    let (backend, program, initramfs_rel) = match os.id.as_str() {
+    let initramfs_rel = canonical_initramfs_rel_path(&os.id, kernel_version)?;
+    let (backend, program) = match os.id.as_str() {
         "ubuntu" | "debian" | "linuxmint" | "pop" => (
             InitramfsBackend::UpdateInitramfs,
             "/usr/sbin/update-initramfs",
-            format!("boot/initrd.img-{kernel_version}"),
         ),
-        "fedora" | "rocky" | "almalinux" => (
-            InitramfsBackend::Dracut,
-            "/usr/bin/dracut",
-            format!("boot/initramfs-{kernel_version}.img"),
-        ),
-        id if id.starts_with("opensuse") => (
-            InitramfsBackend::Dracut,
-            "/usr/bin/dracut",
-            format!("boot/initramfs-{kernel_version}.img"),
-        ),
-        "arch" => {
-            return Err(op_error(
-                ErrorCode::CapabilityUnavailable,
-                "Arch mkinitcpio initramfs rebuild is deferred until preset resolution is implemented.",
-            ));
-        }
+        "fedora" | "rocky" | "almalinux" => (InitramfsBackend::Dracut, "/usr/bin/dracut"),
+        id if id.starts_with("opensuse") => (InitramfsBackend::Dracut, "/usr/bin/dracut"),
         _ => {
             return Err(op_error(
                 ErrorCode::CapabilityUnavailable,
@@ -939,7 +1012,9 @@ fn attach_backup_or_restore(
     let Some(backup) = prior_backup else {
         return err;
     };
-    if is_valid_initramfs_image(root, initramfs_rel) {
+    let matches_prior = sha256_file_nofollow(root, initramfs_rel, MAX_INITRAMFS_BACKUP_BYTES)
+        .is_ok_and(|digest| digest == backup.checksum_sha256);
+    if matches_prior {
         err.message = redact_text(&format!(
             "Initramfs rebuild failed for {kernel_version}; prior backup {} retained.",
             backup.id
@@ -954,24 +1029,33 @@ fn attach_backup_or_restore(
 
     let restored =
         store.restore_backup_with_limit(backup, root, initramfs_rel, MAX_INITRAMFS_BACKUP_BYTES);
-    let msg = if restored.is_ok() {
-        format!(
-            "Initramfs rebuild failed for {kernel_version}; immediately restored backup {}.",
-            backup.id
-        )
-    } else {
-        format!(
-            "Initramfs rebuild failed for {kernel_version} and automatic restore of backup {} failed.",
-            backup.id
-        )
+    let (msg, details) = match restored {
+        Ok(()) => (
+            format!(
+                "Initramfs rebuild failed for {kernel_version}; immediately restored backup {}.",
+                backup.id
+            ),
+            json!({
+                "pre_rebuild_backup_id": backup.id,
+                "restored_prior": true,
+            }),
+        ),
+        Err(restore_err) => (
+            format!(
+                "Initramfs rebuild failed for {kernel_version} and automatic restore of backup {} failed.",
+                backup.id
+            ),
+            json!({
+                "pre_rebuild_backup_id": backup.id,
+                "restored_prior": false,
+                "restore_error_code": serde_json::to_value(restore_err.code).unwrap_or(Value::Null),
+            }),
+        ),
     };
     err.message = redact_text(&msg).0;
     err.user_action =
         Some("Verify /boot contents and backup integrity before rebooting.".to_owned());
-    err.details = Some(json!({
-        "pre_rebuild_backup_id": backup.id,
-        "restored_prior": restored.is_ok(),
-    }));
+    err.details = Some(details);
     err
 }
 
@@ -1154,17 +1238,6 @@ impl RepairOperation for BootInitramfsRebuildOp {
         let parsed: InitramfsRollbackHandle = parse_strict(handle)?;
         validate_kernel_version(&parsed.kernel_version)?;
 
-        let expected_ubuntu = format!("boot/initrd.img-{}", parsed.kernel_version);
-        let expected_dracut = format!("boot/initramfs-{}.img", parsed.kernel_version);
-        if parsed.initramfs_rel_path != expected_ubuntu
-            && parsed.initramfs_rel_path != expected_dracut
-        {
-            return Err(op_error(
-                ErrorCode::InvalidArgument,
-                "Rollback initramfs_rel_path does not match allowlisted path for kernel_version.",
-            ));
-        }
-
         let store = ctx.backup_store.as_ref().ok_or_else(|| {
             op_error(
                 ErrorCode::PreconditionFailed,
@@ -1178,7 +1251,22 @@ impl RepairOperation for BootInitramfsRebuildOp {
             )
         })?;
 
+        let os = read_host_os_release(root)?;
+        let expected_rel = canonical_initramfs_rel_path(&os.id, &parsed.kernel_version)?;
+        if parsed.initramfs_rel_path != expected_rel {
+            return Err(op_error(
+                ErrorCode::InvalidArgument,
+                "Rollback initramfs_rel_path does not match canonical path for host distribution and kernel_version.",
+            ));
+        }
+
         let backup = store.find_backup(parsed.pre_rebuild_backup_id)?;
+        if backup.transaction_id != ctx.transaction_id {
+            return Err(op_error(
+                ErrorCode::BackupFailed,
+                "Pre-rebuild backup does not belong to this transaction.",
+            ));
+        }
         let expected_resource_id = format!("initramfs:{}", parsed.kernel_version);
         if backup.resource_id != expected_resource_id {
             return Err(op_error(

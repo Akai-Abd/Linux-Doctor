@@ -798,14 +798,26 @@ pub fn validate_ld_so_conf(content: &str) -> Vec<String> {
         if let Some(pattern) = body.strip_prefix("include")
             && pattern.starts_with(char::is_whitespace)
         {
-            if pattern.trim().is_empty() {
+            let trimmed = pattern.trim();
+            if trimmed.is_empty() {
                 issues.push(format!("Line {line_no} has an empty include pattern."));
+            } else if trimmed
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .any(|seg| seg == "..")
+            {
+                issues.push(format!(
+                    "Line {line_no} include pattern contains path traversal ('..')."
+                ));
             }
             continue;
         }
         if !body.starts_with('/') {
             issues.push(format!(
                 "Line {line_no} is not an absolute library directory path."
+            ));
+        } else if body.split('/').any(|seg| seg == "..") {
+            issues.push(format!(
+                "Line {line_no} path contains path traversal ('..')."
             ));
         }
     }

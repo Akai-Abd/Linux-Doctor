@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
@@ -21,6 +21,9 @@ pub const MAX_BACKUP_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum size for a single initramfs backup (`256 MiB`).
 pub const MAX_INITRAMFS_BACKUP_BYTES: usize = 256 * 1024 * 1024;
+
+/// Streaming I/O chunk size (`64 KiB`) to avoid buffering large images in memory.
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Verified metadata artifact for a stored backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,15 +153,20 @@ impl BackupStore {
         validate_resource_id(resource_id)?;
         let segments = validate_relative_path(source_rel_path)?;
         let source_fd = open_abs_dir_nofollow(source_root, false, false)?;
-        let (bytes, ownership) =
-            read_regular_file_segments_with_stat(&source_fd, &segments, max_bytes, false)?;
+        let (mut src_file, ownership, _) =
+            open_regular_file_segments_with_stat(&source_fd, &segments, max_bytes, false)?;
 
         let id = BackupId::new();
         let storage_rel_path = format!("{id}.bak");
         let meta_rel_path = format!("{id}.meta.json");
-        let checksum_sha256 = sha256_hex(&bytes);
-        let size_bytes = u64::try_from(bytes.len())
-            .map_err(|_| backup_error("Backup size exceeds supported range."))?;
+        let bak_target = TempFileTarget {
+            dir_fd: &self.root_fd,
+            filename: &storage_rel_path,
+            mode: 0o600,
+            desired_owner: None,
+        };
+        let (checksum_sha256, size_bytes) =
+            atomic_copy_file_nofollow(&bak_target, &mut src_file, max_bytes, None)?;
 
         let artifact = BackupArtifact {
             id,
@@ -176,7 +184,6 @@ impl BackupStore {
         let meta_bytes = serde_json::to_vec(&artifact)
             .map_err(|_| backup_error("Failed to encode backup metadata."))?;
 
-        atomic_write_file_nofollow(&self.root_fd, &storage_rel_path, &bytes, 0o600, None)?;
         if let Err(err) =
             atomic_write_file_nofollow(&self.root_fd, &meta_rel_path, &meta_bytes, 0o600, None)
         {
@@ -184,8 +191,8 @@ impl BackupStore {
             return Err(err);
         }
 
-        // Verify readability, mode bits, metadata binding, and SHA-256 before returning.
-        let _ = self.verify_backup_with_limit(&artifact, max_bytes)?;
+        // Verify readability, mode bits, metadata binding, and SHA-256 via streaming read.
+        self.verify_backup_streaming(&artifact, max_bytes)?;
         Ok(artifact)
     }
 
@@ -239,6 +246,49 @@ impl BackupStore {
         artifact: &BackupArtifact,
         max_bytes: usize,
     ) -> Result<Vec<u8>, AppError> {
+        let segments = self.verify_backup_metadata(artifact)?;
+        let bytes = read_regular_file_segments(&self.root_fd, &segments, max_bytes, true)?;
+        let actual_len = u64::try_from(bytes.len())
+            .map_err(|_| backup_error("Backup size exceeds supported range."))?;
+        if actual_len != artifact.size_bytes {
+            return Err(backup_error("Backup file length does not match metadata."));
+        }
+        let actual_hash = sha256_hex(&bytes);
+        if actual_hash != artifact.checksum_sha256 {
+            return Err(backup_error("Backup SHA-256 checksum verification failed."));
+        }
+        Ok(bytes)
+    }
+
+    /// Verifies metadata binding, `0600` permissions, exact byte length within `max_bytes`,
+    /// and SHA-256 digest using bounded `64 KiB` streaming reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` if any integrity, size limit, or permission check fails.
+    pub fn verify_backup_streaming(
+        &self,
+        artifact: &BackupArtifact,
+        max_bytes: usize,
+    ) -> Result<(), AppError> {
+        let segments = self.verify_backup_metadata(artifact)?;
+        let (mut file, _, _) =
+            open_regular_file_segments_with_stat(&self.root_fd, &segments, max_bytes, true)?;
+        let (actual_hash, actual_len) =
+            stream_file_with_hash(&mut file, &mut std::io::sink(), max_bytes)?;
+        if actual_len != artifact.size_bytes {
+            return Err(backup_error("Backup file length does not match metadata."));
+        }
+        if actual_hash != artifact.checksum_sha256 {
+            return Err(backup_error("Backup SHA-256 checksum verification failed."));
+        }
+        Ok(())
+    }
+
+    fn verify_backup_metadata<'a>(
+        &self,
+        artifact: &'a BackupArtifact,
+    ) -> Result<Vec<&'a str>, AppError> {
         let stored = self.find_backup(artifact.id)?;
         if stored.transaction_id != artifact.transaction_id
             || stored.resource_id != artifact.resource_id
@@ -258,17 +308,7 @@ impl BackupStore {
                 "Backup storage path must be a single filename.",
             ));
         }
-        let bytes = read_regular_file_segments(&self.root_fd, &segments, max_bytes, true)?;
-        let actual_len = u64::try_from(bytes.len())
-            .map_err(|_| backup_error("Backup size exceeds supported range."))?;
-        if actual_len != artifact.size_bytes {
-            return Err(backup_error("Backup file length does not match metadata."));
-        }
-        let actual_hash = sha256_hex(&bytes);
-        if actual_hash != artifact.checksum_sha256 {
-            return Err(backup_error("Backup SHA-256 checksum verification failed."));
-        }
-        Ok(bytes)
+        Ok(segments)
     }
 
     /// Verifies the most recent backup matching `transaction_id` and `resource_id`, if any.
@@ -314,7 +354,7 @@ impl BackupStore {
         let Some(artifact) = latest else {
             return Ok(false);
         };
-        let _ = self.verify_backup(&artifact)?;
+        self.verify_backup_streaming(&artifact, MAX_BACKUP_BYTES)?;
         Ok(true)
     }
 
@@ -346,7 +386,15 @@ impl BackupStore {
         target_rel_path: &str,
         max_bytes: usize,
     ) -> Result<(), AppError> {
-        let bytes = self.verify_backup_with_limit(artifact, max_bytes)?;
+        self.verify_backup_streaming(artifact, max_bytes)?;
+        let bak_segments = validate_relative_path(&artifact.storage_rel_path)?;
+        if bak_segments.len() != 1 {
+            return Err(backup_error(
+                "Backup storage path must be a single filename.",
+            ));
+        }
+        let (mut bak_file, _, _) =
+            open_regular_file_segments_with_stat(&self.root_fd, &bak_segments, max_bytes, true)?;
         let segments = validate_relative_path(target_rel_path)?;
         let Some((leaf, parents)) = segments.split_last() else {
             return Err(backup_error("Restore target path must not be empty."));
@@ -364,7 +412,19 @@ impl BackupStore {
                 let mode = artifact.original_mode.map_or(0o644, |m| m & 0o7777);
                 (owner, mode)
             };
-        atomic_write_file_nofollow(&parent_fd, leaf, &bytes, file_mode, desired_owner)
+        let target = TempFileTarget {
+            dir_fd: &parent_fd,
+            filename: leaf,
+            mode: file_mode,
+            desired_owner,
+        };
+        let _ = atomic_copy_file_nofollow(
+            &target,
+            &mut bak_file,
+            max_bytes,
+            Some((&artifact.checksum_sha256, artifact.size_bytes)),
+        )?;
+        Ok(())
     }
 }
 
@@ -414,9 +474,35 @@ pub fn available_bytes_on_dir(dir: &Path) -> Result<u64, AppError> {
     Ok(stat.f_bavail.saturating_mul(block_size))
 }
 
+/// Computes lowercase SHA-256 hex digest of `source_root/source_rel_path` using bounded
+/// `64 KiB` streaming reads while rejecting symlinks, non-regular files, and files over `max_bytes`.
+///
+/// # Errors
+///
+/// Returns `BackupFailed` on path traversal, symlink escape, non-regular file, oversized input,
+/// or I/O failure.
+pub fn sha256_file_nofollow(
+    source_root: &Path,
+    source_rel_path: &str,
+    max_bytes: usize,
+) -> Result<String, AppError> {
+    let segments = validate_relative_path(source_rel_path)?;
+    let source_fd = open_abs_dir_nofollow(source_root, false, false)?;
+    let (mut file, _, _) =
+        open_regular_file_segments_with_stat(&source_fd, &segments, max_bytes, false)?;
+    let (digest, _) = stream_file_with_hash(&mut file, &mut std::io::sink(), max_bytes)?;
+    Ok(digest)
+}
+
 /// Computes lowercase SHA-256 hex digest of `bytes`.
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    finish_sha256_hex(hasher)
+}
+
+fn finish_sha256_hex(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
     let mut hex = String::with_capacity(digest.len() * 2);
     for b in digest {
         let _ = write!(&mut hex, "{b:02x}");
@@ -563,12 +649,19 @@ fn read_regular_file_segments(
         .map(|(bytes, _)| bytes)
 }
 
-fn read_regular_file_segments_with_stat(
+struct TempFileTarget<'a> {
+    dir_fd: &'a OwnedFd,
+    filename: &'a str,
+    mode: u32,
+    desired_owner: Option<(u32, u32)>,
+}
+
+fn open_regular_file_segments_with_stat(
     base_fd: &OwnedFd,
     segments: &[&str],
     max_bytes: usize,
     require_private_mode: bool,
-) -> Result<(Vec<u8>, FileOwnership), AppError> {
+) -> Result<(File, FileOwnership, u64), AppError> {
     let Some((leaf, parents)) = segments.split_last() else {
         return Err(backup_error("File path must not be empty."));
     };
@@ -591,11 +684,56 @@ fn read_regular_file_segments_with_stat(
     }
     let ownership = (stat.st_uid, stat.st_gid, stat.st_mode & 0o7777);
     let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-    if stat.st_size < 0 || u64::try_from(stat.st_size).unwrap_or(u64::MAX) > cap {
+    if stat.st_size < 0 {
         return Err(backup_error("File exceeds maximum permitted backup size."));
     }
+    let file_size = u64::try_from(stat.st_size).unwrap_or(u64::MAX);
+    if file_size > cap {
+        return Err(backup_error("File exceeds maximum permitted backup size."));
+    }
+    Ok((File::from(fd), ownership, file_size))
+}
 
-    let mut file = File::from(fd);
+fn stream_file_with_hash<W: Write>(
+    src: &mut File,
+    dst: &mut W,
+    max_bytes: usize,
+) -> Result<(String, u64), AppError> {
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut hasher = Sha256::new();
+    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let mut total: u64 = 0;
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Err(backup_error("Failed to read file bytes.")),
+        };
+        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+        if n_u64 > cap.saturating_sub(total) {
+            return Err(backup_error(
+                "File grew past maximum permitted backup size.",
+            ));
+        }
+        let chunk = &buf[..n];
+        dst.write_all(chunk)
+            .map_err(|_| backup_error("Failed to write temporary backup file."))?;
+        hasher.update(chunk);
+        total = total.saturating_add(n_u64);
+    }
+    Ok((finish_sha256_hex(hasher), total))
+}
+
+fn read_regular_file_segments_with_stat(
+    base_fd: &OwnedFd,
+    segments: &[&str],
+    max_bytes: usize,
+    require_private_mode: bool,
+) -> Result<(Vec<u8>, FileOwnership), AppError> {
+    let (mut file, ownership, _) =
+        open_regular_file_segments_with_stat(base_fd, segments, max_bytes, require_private_mode)?;
+    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     let mut buf = Vec::new();
     let mut limited = Read::by_ref(&mut file).take(cap.saturating_add(1));
     limited
@@ -636,6 +774,95 @@ fn existing_file_stat_reject_symlink(
     }
 }
 
+fn create_temp_file_nofollow(dir_fd: &OwnedFd) -> Result<(File, String), AppError> {
+    let tmp_name = format!(".tmp-{}", Uuid::new_v4());
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let tmp_fd = openat(dir_fd, tmp_name.as_str(), flags, Mode::from_raw_mode(0o600))
+        .map_err(|_| backup_error("Failed to create temporary backup file."))?;
+    Ok((File::from(tmp_fd), tmp_name))
+}
+
+fn finalize_temp_file_nofollow(
+    file: &File,
+    mode: u32,
+    desired_owner: Option<(u32, u32)>,
+) -> Result<(), AppError> {
+    let desired_mode = mode & 0o7777;
+    if let Some((uid, gid)) = desired_owner {
+        let current_stat =
+            fstat(file).map_err(|_| backup_error("Failed to stat temporary backup file."))?;
+        if current_stat.st_uid != uid || current_stat.st_gid != gid {
+            fchown(file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(|_| {
+                backup_error("Failed to restore original ownership (uid/gid) on temporary file.")
+            })?;
+        }
+    }
+    // Apply mode after fchown so setuid/setgid bits are preserved if requested.
+    fchmod(file, Mode::from_raw_mode(desired_mode))
+        .map_err(|_| backup_error("Failed to set permissions on temporary backup file."))?;
+    file.sync_all()
+        .map_err(|_| backup_error("Failed to fsync temporary backup file."))?;
+    let final_stat =
+        fstat(file).map_err(|_| backup_error("Failed to stat temporary backup file."))?;
+    if let Some((uid, gid)) = desired_owner
+        && (final_stat.st_uid != uid || final_stat.st_gid != gid)
+    {
+        return Err(backup_error(
+            "Temporary backup file ownership does not match expected uid/gid.",
+        ));
+    }
+    if (final_stat.st_mode & 0o7777) != desired_mode {
+        return Err(backup_error(
+            "Temporary backup file mode does not match expected permissions.",
+        ));
+    }
+    Ok(())
+}
+
+fn commit_temp_file_nofollow(
+    dir_fd: &OwnedFd,
+    tmp_name: &str,
+    filename: &str,
+) -> Result<(), AppError> {
+    if renameat(dir_fd, tmp_name, dir_fd, filename).is_err() {
+        let _ = unlinkat(dir_fd, tmp_name, AtFlags::empty());
+        return Err(backup_error("Failed to atomically commit backup file."));
+    }
+    fsync(dir_fd).map_err(|_| backup_error("Failed to fsync parent directory."))?;
+    Ok(())
+}
+
+fn atomic_copy_file_nofollow(
+    target: &TempFileTarget<'_>,
+    src: &mut File,
+    max_bytes: usize,
+    expected: Option<(&str, u64)>,
+) -> Result<(String, u64), AppError> {
+    let (mut file, tmp_name) = create_temp_file_nofollow(target.dir_fd)?;
+    let write_res = (|| -> Result<(String, u64), AppError> {
+        let (digest, total) = stream_file_with_hash(src, &mut file, max_bytes)?;
+        if let Some((expected_hash, expected_len)) = expected
+            && (total != expected_len || digest != expected_hash)
+        {
+            return Err(backup_error(
+                "Backup content failed integrity verification during streaming restore.",
+            ));
+        }
+        finalize_temp_file_nofollow(&file, target.mode, target.desired_owner)?;
+        Ok((digest, total))
+    })();
+    drop(file);
+    let outcome = match write_res {
+        Ok(val) => val,
+        Err(err) => {
+            let _ = unlinkat(target.dir_fd, tmp_name.as_str(), AtFlags::empty());
+            return Err(err);
+        }
+    };
+    commit_temp_file_nofollow(target.dir_fd, tmp_name.as_str(), target.filename)?;
+    Ok(outcome)
+}
+
 fn atomic_write_file_nofollow(
     dir_fd: &OwnedFd,
     filename: &str,
@@ -643,60 +870,18 @@ fn atomic_write_file_nofollow(
     mode: u32,
     desired_owner: Option<(u32, u32)>,
 ) -> Result<(), AppError> {
-    let desired_mode = mode & 0o7777;
-    let tmp_name = format!(".tmp-{}", Uuid::new_v4());
-    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let tmp_fd = openat(dir_fd, tmp_name.as_str(), flags, Mode::from_raw_mode(0o600))
-        .map_err(|_| backup_error("Failed to create temporary backup file."))?;
-    let mut file = File::from(tmp_fd);
+    let (mut file, tmp_name) = create_temp_file_nofollow(dir_fd)?;
     let write_res = (|| -> Result<(), AppError> {
         file.write_all(bytes)
             .map_err(|_| backup_error("Failed to write temporary backup file."))?;
-        if let Some((uid, gid)) = desired_owner {
-            let current_stat =
-                fstat(&file).map_err(|_| backup_error("Failed to stat temporary backup file."))?;
-            if current_stat.st_uid != uid || current_stat.st_gid != gid {
-                fchown(&file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(
-                    |_| {
-                        backup_error(
-                            "Failed to restore original ownership (uid/gid) on temporary file.",
-                        )
-                    },
-                )?;
-            }
-        }
-        // Apply mode after fchown so setuid/setgid bits are preserved if requested.
-        fchmod(&file, Mode::from_raw_mode(desired_mode))
-            .map_err(|_| backup_error("Failed to set permissions on temporary backup file."))?;
-        file.sync_all()
-            .map_err(|_| backup_error("Failed to fsync temporary backup file."))?;
-        let final_stat =
-            fstat(&file).map_err(|_| backup_error("Failed to stat temporary backup file."))?;
-        if let Some((uid, gid)) = desired_owner
-            && (final_stat.st_uid != uid || final_stat.st_gid != gid)
-        {
-            return Err(backup_error(
-                "Temporary backup file ownership does not match expected uid/gid.",
-            ));
-        }
-        if (final_stat.st_mode & 0o7777) != desired_mode {
-            return Err(backup_error(
-                "Temporary backup file mode does not match expected permissions.",
-            ));
-        }
-        Ok(())
+        finalize_temp_file_nofollow(&file, mode, desired_owner)
     })();
     drop(file);
     if let Err(err) = write_res {
         let _ = unlinkat(dir_fd, tmp_name.as_str(), AtFlags::empty());
         return Err(err);
     }
-    if renameat(dir_fd, tmp_name.as_str(), dir_fd, filename).is_err() {
-        let _ = unlinkat(dir_fd, tmp_name.as_str(), AtFlags::empty());
-        return Err(backup_error("Failed to atomically commit backup file."));
-    }
-    fsync(dir_fd).map_err(|_| backup_error("Failed to fsync parent directory."))?;
-    Ok(())
+    commit_temp_file_nofollow(dir_fd, tmp_name.as_str(), filename)
 }
 
 fn backup_error(message: &str) -> AppError {

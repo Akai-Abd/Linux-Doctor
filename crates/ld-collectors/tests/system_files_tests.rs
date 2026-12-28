@@ -829,3 +829,21 @@ fn diff_preview_handles_asymmetric_empty_side_large_diffs_without_unbounded_lcs(
             .all(|line| line.starts_with('-'))
     );
 }
+
+#[test]
+fn validate_ld_so_conf_rejects_parent_traversal_in_path_and_include() {
+    assert!(validate_ld_so_conf("/etc/ld.so.conf.d/foo..bar.conf\n").is_empty());
+    assert!(validate_ld_so_conf("include /etc/ld.so.conf.d/*.conf\n").is_empty());
+
+    let path_issues = validate_ld_so_conf("/usr/../lib\n");
+    assert_eq!(path_issues.len(), 1);
+    assert!(path_issues[0].contains(".."));
+
+    let include_issues = validate_ld_so_conf("include /etc/ld.so.conf.d/../*.conf\n");
+    assert_eq!(include_issues.len(), 1);
+    assert!(include_issues[0].contains(".."));
+
+    let spaced_include_issues = validate_ld_so_conf("include /etc/ld.so.conf.d/*.conf ..\n");
+    assert_eq!(spaced_include_issues.len(), 1);
+    assert!(spaced_include_issues[0].contains(".."));
+}

@@ -18,7 +18,7 @@ PrivateTmp=true
 PrivateDevices=true
 ProtectHome=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/linux-doctor /etc -/etc/systemd -/etc/wireplumber
+ReadWritePaths=/var/lib/linux-doctor /etc -/etc/systemd -/etc/wireplumber -/boot
 ProtectClock=true
 ProtectHostname=true
 ProtectKernelTunables=true
@@ -38,12 +38,14 @@ MemoryDenyWriteExecute=true
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
-MemoryMax=64M
-TasksMax=16
+MemoryMax=512M
+TasksMax=64
 LimitNOFILE=256
 # No network access (ADR-002, TDD §10 #1).
 # Capabilities and writable paths are strictly scoped to ownership-preserving config
-# backup/restore for AllowlistedConfigId parent dirs (/etc, /etc/systemd, /etc/wireplumber).
+# backup/restore for AllowlistedConfigId parent dirs (/etc, /etc/systemd, /etc/wireplumber)
+# and optional -/boot for boot.initramfs.rebuild; MemoryMax=512M/TasksMax=64 accommodate
+# update-initramfs/dracut child processes (exact sandbox flags pending live VM verification).
 
 [Install]
 Alias=dbus-org.linuxdoctor.Agent1.service

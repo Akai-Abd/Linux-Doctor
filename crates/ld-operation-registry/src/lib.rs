@@ -10,7 +10,7 @@ use ld_domain::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -192,6 +192,9 @@ fn run_direct_blocking(
             )
         })?;
 
+    let stdout_reader = spawn_bounded_reader(child.stdout.take());
+    let stderr_reader = spawn_bounded_reader(child.stderr.take());
+
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -202,6 +205,8 @@ fn run_direct_blocking(
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_reader.1.recv_timeout(Duration::from_millis(200));
+                let _ = stderr_reader.1.recv_timeout(Duration::from_millis(200));
                 return Err(op_error(
                     ErrorCode::OperationTimeout,
                     "Operation exceeded its timeout budget and was terminated.",
@@ -210,6 +215,8 @@ fn run_direct_blocking(
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_reader.1.recv_timeout(Duration::from_millis(200));
+                let _ = stderr_reader.1.recv_timeout(Duration::from_millis(200));
                 return Err(op_error(
                     ErrorCode::OperationFailed,
                     "Failed while waiting for operation process.",
@@ -218,8 +225,8 @@ fn run_direct_blocking(
         }
     };
 
-    let stdout = read_bounded(child.stdout.take());
-    let stderr = read_bounded(child.stderr.take());
+    let stdout = join_bounded_reader(stdout_reader);
+    let stderr = join_bounded_reader(stderr_reader);
     Ok(CommandOutput {
         exit_code: status.code().unwrap_or(-1),
         stdout,
@@ -227,13 +234,38 @@ fn run_direct_blocking(
     })
 }
 
-fn read_bounded<R: Read>(reader: Option<R>) -> String {
-    let Some(r) = reader else {
-        return String::new();
-    };
-    let mut buf = Vec::new();
-    let _ = r.take(MAX_COMMAND_OUTPUT_BYTES).read_to_end(&mut buf);
-    redact_text(&String::from_utf8_lossy(&buf)).0
+fn spawn_bounded_reader<R: Read + Send + 'static>(
+    reader: Option<R>,
+) -> (
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Receiver<String>,
+) {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let handle = std::thread::spawn(move || {
+        let Some(mut r) = reader else {
+            let _ = tx.send(String::new());
+            return;
+        };
+        let mut buf = Vec::new();
+        let _ = r
+            .by_ref()
+            .take(MAX_COMMAND_OUTPUT_BYTES)
+            .read_to_end(&mut buf);
+        // Drain excess bytes so the child never deadlocks on a full pipe buffer.
+        let _ = io::copy(&mut r, &mut io::sink());
+        let _ = tx.send(redact_text(&String::from_utf8_lossy(&buf)).0);
+    });
+    (handle, rx)
+}
+
+fn join_bounded_reader(
+    reader: (
+        std::thread::JoinHandle<()>,
+        std::sync::mpsc::Receiver<String>,
+    ),
+) -> String {
+    let _ = reader.0.join();
+    reader.1.try_recv().unwrap_or_default()
 }
 
 /// Trait implemented by every compiled, allowlisted repair operation (`ADR-003`).

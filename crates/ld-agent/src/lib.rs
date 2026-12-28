@@ -37,6 +37,8 @@ const MAX_AUDIT_EVENTS: usize = 1_000;
 const MAX_AUDIT_PAGE_LIMIT: usize = 200;
 /// Maximum concurrent in-flight D-Bus calls handled by the agent.
 const MAX_CONCURRENT_REQUESTS: usize = 16;
+/// Server-side timeout for unauthenticated `CheckOperation` preflight calls.
+const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum journal file size read on startup (`16 MiB`).
 const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum single journal line length (`16 KiB`).
@@ -303,6 +305,10 @@ impl AgentCore {
 
     /// Validates an operation against the compiled allowlist, strict argument schema,
     /// and non-mutating operation preflight (when backed by a live [`OperationRegistry`]).
+    ///
+    /// Note: Local unauthenticated `CheckOperation` preflight is an intentional trade-off:
+    /// it performs no mutations, redacts failure reasons, and is capped by a 5-second timeout
+    /// on the D-Bus handler (`PREFLIGHT_TIMEOUT`).
     pub async fn check_operation_with_preflight(
         &self,
         req: &CheckOperationRequest,
@@ -1040,10 +1046,11 @@ impl AgentCore {
 #[allow(missing_docs, clippy::unused_async)]
 mod dbus_iface {
     use super::{
-        AgentCore, Arc, AuditQueryRequest, AuthorizePlanRequest, CheckOperationRequest, ErrorCode,
-        ExecuteOperationRequest, MAX_PAYLOAD_BYTES, RollbackOperationRequest, Semaphore,
-        SnapshotRequest, TransactionIdRequest, VerifyOperationRequest, agent_error, decode_request,
-        encode_err, encode_ok, header_sender, json,
+        AgentCore, Arc, AuditQueryRequest, AuthorizePlanRequest, CheckOperationRequest,
+        CheckOperationResponse, ErrorCode, ExecuteOperationRequest, MAX_PAYLOAD_BYTES,
+        PREFLIGHT_TIMEOUT, RepairRisk, RollbackOperationRequest, Semaphore, SnapshotRequest,
+        TransactionIdRequest, VerifyOperationRequest, agent_error, decode_request, encode_err,
+        encode_ok, header_sender, json,
     };
 
     /// `zbus` D-Bus object exposing the 10 canonical `ADR-011` methods and 3 signals.
@@ -1088,10 +1095,23 @@ mod dbus_iface {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
             match decode_request::<CheckOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
-                Ok(req) => encode_ok(
-                    req.request_id,
-                    self.core.check_operation_with_preflight(&req.payload).await,
-                ),
+                Ok(req) => {
+                    let response = match tokio::time::timeout(
+                        PREFLIGHT_TIMEOUT,
+                        self.core.check_operation_with_preflight(&req.payload),
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(_) => CheckOperationResponse {
+                            allowed: false,
+                            risk: RepairRisk::Critical,
+                            reasons: vec!["Operation preflight timed out.".to_owned()],
+                            requires_backup: true,
+                        },
+                    };
+                    encode_ok(req.request_id, response)
+                }
                 Err(err) => encode_err(err),
             }
         }

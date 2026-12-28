@@ -1026,6 +1026,7 @@ async fn initramfs_rebuild_rejects_oversized_symlinks_and_tampered_rollback() {
     );
 
     // Rollback rejects tampered initramfs_rel_path
+    h.write_ubuntu_os_release();
     let bad_handle = json!({
         "pre_rebuild_backup_id": Uuid::new_v4(),
         "kernel_version": ver,
@@ -1038,4 +1039,170 @@ async fn initramfs_rebuild_rejects_oversized_symlinks_and_tampered_rollback() {
             .code,
         ErrorCode::InvalidArgument
     );
+}
+
+#[tokio::test]
+async fn initramfs_rollback_rejects_cross_distro_filename_and_cross_tx_replay() {
+    let ver = "6.8.0-170-generic";
+    let h = TestHarness::new("initramfs-cross-distro-tx");
+    h.write_ubuntu_os_release();
+    h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    let initrd_path = h.write_file(&format!("boot/initrd.img-{ver}"), b"orig-initrd", 0o600);
+
+    let initrd_for_mock = initrd_path.clone();
+    let mock = Arc::new(MockExecutor::new(move |_p, _a| {
+        fs::write(&initrd_for_mock, b"rebuilt-initrd").expect("mock write");
+        Ok(ok_output())
+    }));
+    let reg = OperationRegistry::with_privileged_offline_operations(mock);
+    let op = reg.get("boot.initramfs.rebuild").expect("initramfs op");
+
+    let res = op
+        .execute(&json!({ "kernel_version": ver }), &h.ctx)
+        .await
+        .expect("execute");
+    let handle = res.rollback_handle.expect("rollback handle");
+
+    // Cross-distro Fedora filename rejected on Ubuntu host (even without dracut installed).
+    let wrong_distro = json!({
+        "pre_rebuild_backup_id": handle["pre_rebuild_backup_id"],
+        "kernel_version": ver,
+        "initramfs_rel_path": format!("boot/initramfs-{ver}.img"),
+    });
+    assert_eq!(
+        op.rollback(&wrong_distro, &h.ctx)
+            .await
+            .expect_err("cross-distro filename must be rejected")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    // Cross-transaction replay rejected.
+    let mut other_ctx = h.ctx.clone();
+    other_ctx.transaction_id = RepairTransactionId::new();
+    assert_eq!(
+        op.rollback(&handle, &other_ctx)
+            .await
+            .expect_err("cross-transaction rollback must be rejected")
+            .code,
+        ErrorCode::BackupFailed
+    );
+    assert_eq!(
+        fs::read(&initrd_path).expect("still rebuilt"),
+        b"rebuilt-initrd"
+    );
+
+    // Valid rollback works even if update-initramfs binary is later removed.
+    fs::remove_file(h.cfg_root.join("usr/sbin/update-initramfs")).expect("remove binary");
+    op.rollback(&handle, &h.ctx)
+        .await
+        .expect("owner rollback without rebuilder binary succeeds");
+    assert_eq!(fs::read(&initrd_path).expect("restored"), b"orig-initrd");
+}
+
+#[tokio::test]
+async fn initramfs_rebuild_auto_restores_partial_corrupt_non_empty_output_on_failure() {
+    let ver = "6.8.0-171-generic";
+    let h = TestHarness::new("initramfs-partial-corrupt");
+    h.write_ubuntu_os_release();
+    h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    let img = h.write_file(
+        &format!("boot/initrd.img-{ver}"),
+        b"good-full-initrd",
+        0o600,
+    );
+
+    let img_mock = img.clone();
+    let mock = Arc::new(MockExecutor::new(move |_p, _a| {
+        fs::write(&img_mock, b"partial-corrupt").expect("write corrupt non-empty image");
+        Ok(CommandOutput {
+            exit_code: 1,
+            stdout: String::new(),
+            stderr: "mkinitramfs failed".to_owned(),
+        })
+    }));
+    let op = OperationRegistry::with_privileged_offline_operations(mock)
+        .get("boot.initramfs.rebuild")
+        .expect("op");
+
+    let err = op
+        .execute(&json!({ "kernel_version": ver }), &h.ctx)
+        .await
+        .expect_err("nonzero exit after partial write must fail");
+    assert_eq!(err.code, ErrorCode::OperationFailed);
+    let details = err.details.expect("details present");
+    assert_eq!(details["restored_prior"], json!(true));
+    assert_eq!(fs::read(&img).expect("restored image"), b"good-full-initrd");
+}
+
+#[tokio::test]
+async fn config_and_fstab_rollback_reject_cross_transaction_replay() {
+    let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+
+    // file.apply_config_edit
+    let hc = TestHarness::new("cfg-cross-tx");
+    hc.write_ubuntu_os_release();
+    let hosts_orig = "127.0.0.1 localhost\n";
+    let hosts_new = "127.0.0.1 localhost\n::1 localhost\n";
+    let hosts_path = hc.write_file("etc/hosts", hosts_orig.as_bytes(), 0o644);
+    let cfg_op = reg.get("file.apply_config_edit").expect("cfg op");
+    let cfg_res = cfg_op
+        .execute(
+            &json!({
+                "config_id": "hosts",
+                "proposed_content": hosts_new,
+                "expected_current_sha256": sha256_hex(hosts_orig.as_bytes()),
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+            &hc.ctx,
+        )
+        .await
+        .expect("execute cfg edit");
+    let cfg_handle = cfg_res.rollback_handle.expect("cfg handle");
+    let mut other_cfg_ctx = hc.ctx.clone();
+    other_cfg_ctx.transaction_id = RepairTransactionId::new();
+    assert_eq!(
+        cfg_op
+            .rollback(&cfg_handle, &other_cfg_ctx)
+            .await
+            .expect_err("cross-tx config rollback must be rejected")
+            .code,
+        ErrorCode::BackupFailed
+    );
+    assert_eq!(fs::read_to_string(&hosts_path).expect("read"), hosts_new);
+
+    // file.apply_fstab_edit
+    let hf = TestHarness::new("fstab-cross-tx");
+    hf.write_ubuntu_os_release();
+    let fstab_orig = "UUID=root-1 / ext4 defaults 0 1\n";
+    let fstab_new = "UUID=root-1 / ext4 defaults,noatime 0 1\n";
+    let fstab_path = hf.write_file("etc/fstab", fstab_orig.as_bytes(), 0o644);
+    let fstab_op = reg.get("file.apply_fstab_edit").expect("fstab op");
+    let fstab_res = fstab_op
+        .execute(
+            &json!({
+                "proposed_content": fstab_new,
+                "expected_current_sha256": sha256_hex(fstab_orig.as_bytes()),
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+            &hf.ctx,
+        )
+        .await
+        .expect("execute fstab edit");
+    let fstab_handle = fstab_res.rollback_handle.expect("fstab handle");
+    let mut other_fstab_ctx = hf.ctx.clone();
+    other_fstab_ctx.transaction_id = RepairTransactionId::new();
+    assert_eq!(
+        fstab_op
+            .rollback(&fstab_handle, &other_fstab_ctx)
+            .await
+            .expect_err("cross-tx fstab rollback must be rejected")
+            .code,
+        ErrorCode::BackupFailed
+    );
+    assert_eq!(fs::read_to_string(&fstab_path).expect("read"), fstab_new);
 }

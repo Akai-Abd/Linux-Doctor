@@ -2,7 +2,7 @@
 
 use ld_backup::{
     BackupStore, MAX_BACKUP_BYTES, MAX_INITRAMFS_BACKUP_BYTES, available_bytes_on_dir,
-    write_safe_file_preserving_stat,
+    sha256_file_nofollow, sha256_hex, write_safe_file_preserving_stat,
 };
 use ld_domain::{ErrorCode, RepairTransactionId, UnixMillis};
 use std::fs::{self, Permissions};
@@ -273,5 +273,88 @@ fn create_backup_allows_plus_in_resource_id_and_rejects_traversal() {
             UnixMillis(5_000),
         )
         .expect_err("slash in resource_id must still be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+}
+
+#[test]
+fn sha256_file_nofollow_and_verify_backup_streaming_cover_happy_tamper_symlink_and_cap() {
+    let temp = TempDir::new("streaming");
+    let store = open_store(temp.path());
+    let src_dir = temp.path().join("boot");
+    let restore_dir = temp.path().join("restore");
+    fs::create_dir_all(&src_dir).expect("create src_dir");
+    fs::create_dir_all(&restore_dir).expect("create restore_dir");
+
+    // Multi-chunk payload (> 64 KiB) to exercise streaming loop across chunk boundaries.
+    let payload: Vec<u8> = (0..(150 * 1024))
+        .map(|i| u8::try_from(i % 251).expect("fits u8"))
+        .collect();
+    let expected_hash = sha256_hex(&payload);
+    write_mode_file(&src_dir.join("initrd.img"), &payload, 0o600);
+
+    // Happy path for sha256_file_nofollow
+    let got_hash = sha256_file_nofollow(&src_dir, "initrd.img", payload.len())
+        .expect("streaming sha256 should succeed at exact limit");
+    assert_eq!(got_hash, expected_hash);
+
+    // Size cap enforced
+    let err = sha256_file_nofollow(&src_dir, "initrd.img", payload.len() - 1)
+        .expect_err("oversized file must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    // Symlink rejected
+    symlink(src_dir.join("initrd.img"), src_dir.join("initrd-link")).expect("create symlink");
+    let err = sha256_file_nofollow(&src_dir, "initrd-link", payload.len())
+        .expect_err("symlink must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    // Streaming backup creation, verification, and restore happy path
+    let tx_id = RepairTransactionId::new();
+    let artifact = store
+        .create_backup_with_limit(
+            &src_dir,
+            "initrd.img",
+            "initramfs:6.8.0-stream",
+            tx_id,
+            UnixMillis(6_000),
+            payload.len(),
+        )
+        .expect("streaming create_backup_with_limit should succeed");
+    assert_eq!(artifact.checksum_sha256, expected_hash);
+    store
+        .verify_backup_streaming(&artifact, payload.len())
+        .expect("verify_backup_streaming happy path");
+    store
+        .restore_backup_with_limit(&artifact, &restore_dir, "initrd.img", payload.len())
+        .expect("streaming restore should succeed");
+    assert_eq!(
+        fs::read(restore_dir.join("initrd.img")).expect("read restored"),
+        payload
+    );
+
+    // Size cap enforced by verify_backup_streaming
+    let err = store
+        .verify_backup_streaming(&artifact, payload.len() - 1)
+        .expect_err("verify_backup_streaming must enforce size cap");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    // Tampered .bak bytes fail verify_backup_streaming and restore_backup_with_limit
+    let bak_path = store.root_path().join(&artifact.storage_rel_path);
+    let mut tampered = payload.clone();
+    tampered[70 * 1024] ^= 0xFF;
+    write_mode_file(&bak_path, &tampered, 0o600);
+    let err = store
+        .verify_backup_streaming(&artifact, payload.len())
+        .expect_err("tampered bytes must fail streaming verification");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    // Symlinked .bak rejected by verify_backup_streaming
+    let outside = temp.path().join("outside.bak");
+    write_mode_file(&outside, &payload, 0o600);
+    fs::remove_file(&bak_path).expect("remove tampered bak");
+    symlink(&outside, &bak_path).expect("symlink bak");
+    let err = store
+        .verify_backup_streaming(&artifact, payload.len())
+        .expect_err("symlinked bak must fail streaming verification");
     assert_eq!(err.code, ErrorCode::BackupFailed);
 }
