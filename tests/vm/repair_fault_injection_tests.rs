@@ -959,7 +959,7 @@ fn catalog_playbooks_parse_and_reference_only_registered_operations() {
     let executor = Arc::new(RecordingExecutor::new());
     let registry = OperationRegistry::with_default_operations(executor);
     let ids = registry.ids();
-    assert_eq!(ids.len(), 8);
+    assert_eq!(ids.len(), 11);
 
     let catalog_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../playbooks/catalog");
     let mut count = 0;
