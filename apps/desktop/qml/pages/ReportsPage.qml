@@ -64,7 +64,7 @@ ScrollView {
                         wrapMode: Text.WrapAnywhere
                         font.family: "monospace"
                         text: JSON.stringify(page.reportPreview, null, 2)
-                        Accessible.role: Accessible.EditableText
+                        Accessible.role: Accessible.StaticText
                         Accessible.name: qsTr("Redacted report preview JSON")
                     }
                 }
