@@ -688,6 +688,8 @@ states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
     independently.
 -   Publish compatibility notes and known limitations.
 
+*Current implementation baseline (2026-12-28, Task 9):* Native packaging specs (`packaging/distro/{deb,rpm,arch}/`), Flatpak sandbox boundary manifest (`packaging/distro/flatpak/`), and `.github/workflows/release.yml` (pinned Rust `1.95.0`, `--locked`, `SOURCE_DATE_EPOCH`, CycloneDX SBOM, `SHA256SUMS`, `actions/attest-build-provenance`, secret-gated GPG signing) are implemented for the verified `privileged-agent` bundle (`packaging/{systemd,dbus,polkit}/`, `rules/`, `LICENSE`, `README.md`). Unprivileged desktop binary packaging awaits Task 8 merge; disposable VM install/upgrade/uninstall/rollback tests and live TLS/Ed25519 crate integrations remain pending.
+
 ## 18. Observability and Support
 
 -   Structured local logs.
@@ -755,6 +757,7 @@ states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
 -   Sandbox testing
 -   Reviewed playbook publishing
 -   Compatibility and outcome tracking
+-   *Status:* Offline-first `ld-knowledge` client contracts (`ADR-011` `/api/v1` endpoints, `ConsentReceipt`-gated strict redaction payload builder, `SignatureVerifier`/`ContentTrustStore`, `KnowledgeCacheStore` mirroring `0002_knowledge_cache.sql`) implemented with fail-closed `OfflineTransport` and `DenyAllSignatureVerifier` defaults; live TLS HTTP adapter, real Ed25519 crate, and SQLite cache wiring remain pending.
 
 ### Phase 7 --- Production maturity
 

@@ -1,0 +1,7 @@
+linux-doctor (0.1.0-1) unstable; urgency=medium
+
+  * Initial privileged-agent package with hardened systemd unit, D-Bus policy,
+    Polkit actions, and declarative diagnostic rules.
+  * Desktop GUI binary (linux-doctor-desktop) is pending Task 8 merge.
+
+ -- Abdurrahman <maintainers@linuxdoctor.invalid>  Mon, 28 Dec 2026 00:00:00 +0000

@@ -1,0 +1,27 @@
+app-id: org.linuxdoctor.Desktop
+runtime: org.kde.Platform
+runtime-version: '6.8'
+sdk: org.kde.Sdk
+# Pending Task 8 merge: `apps/desktop` binary is not yet present on `main`.
+# This manifest documents the planned Flatpak sandbox boundary ONLY.
+command: linux-doctor-desktop
+finish-args:
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Least-privilege system bus talk permission for the host-installed privileged agent.
+  # Never ship privileged-agent inside the Flatpak sandbox.
+  - --system-talk-name=org.linuxdoctor.Agent1
+  # Network is intentionally omitted by default; optional remote knowledge requires explicit opt-in.
+modules:
+  - name: linux-doctor-rules
+    buildsystem: simple
+    build-commands:
+      - install -d /app/share/linux-doctor/rules
+      - cp -r rules/catalog rules/schemas /app/share/linux-doctor/rules/
+      - install -Dm0644 LICENSE /app/share/licenses/org.linuxdoctor.Desktop/LICENSE
+      - install -Dm0644 README.md /app/share/doc/org.linuxdoctor.Desktop/README.md
+    sources:
+      - type: dir
+        path: ../../..
