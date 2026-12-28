@@ -242,11 +242,13 @@ sudo stat -c '%u:%g:%a' /etc/fstab > /tmp/p4-baseline/fstab.stat
 sudo sha256sum /etc/fstab | awk '{print $1}' > /tmp/p4-baseline/fstab.sha
 sudo stat -c '%u:%g:%a' "/boot/initrd.img-${KVER}" > /tmp/p4-baseline/initrd.stat
 sudo sha256sum "/boot/initrd.img-${KVER}" | awk '{print $1}' > /tmp/p4-baseline/initrd.sha
+lsinitramfs "/boot/initrd.img-${KVER}" | sort > /tmp/p4-baseline/initrd.entries
+wc -l < /tmp/p4-baseline/initrd.entries > /tmp/p4-baseline/initrd.entry_count
 
 echo "VM_SETUP ok: kernel=$KVER dbus=$(systemctl is-active dbus) polkit=$(systemctl is-active polkit) resolved=$(systemctl is-active systemd-resolved)"
 echo "baseline hosts_stat=$(cat /tmp/p4-baseline/hosts.stat) hosts_sha=$(cat /tmp/p4-baseline/hosts.sha)"
 echo "baseline fstab_stat=$(cat /tmp/p4-baseline/fstab.stat) fstab_sha=$(cat /tmp/p4-baseline/fstab.sha)"
-echo "baseline initrd_stat=$(cat /tmp/p4-baseline/initrd.stat) initrd_sha=$(cat /tmp/p4-baseline/initrd.sha)"
+echo "baseline initrd_stat=$(cat /tmp/p4-baseline/initrd.stat) initrd_sha=$(cat /tmp/p4-baseline/initrd.sha) initrd_entries=$(cat /tmp/p4-baseline/initrd.entry_count)"
 sudo stat -c 'baseline initrd_full=%u:%g:%a size=%s mtime=%y %n' "/boot/initrd.img-${KVER}"
 VM_SETUP
 
@@ -372,6 +374,11 @@ OUT="$(sudo -u ldtest /usr/local/bin/phase4_mutators_vm_client m6-initramfs "$KV
 echo "$OUT"
 BACKUP_ID="$(echo "$OUT" | awk -F= '/^BACKUP_ID=/{print $2}')"
 test -n "$BACKUP_ID"
+BASE_ENTRIES="$(cat /tmp/p4-baseline/initrd.entry_count)"
+REBUILT_ENTRIES="$(echo "$OUT" | awk '/^INITRD_CONTENTS_AFTER_REBUILD /{for(i=1;i<=NF;i++) if($i~/^entries=/){sub(/^entries=/,"",$i); print $i}}')"
+test -n "$REBUILT_ENTRIES"
+test "$REBUILT_ENTRIES" -eq "$BASE_ENTRIES"
+echo "M6_CONTENTS ok: rebuilt_entries=$REBUILT_ENTRIES baseline_entries=$BASE_ENTRIES"
 
 DIR_MODE="$(sudo stat -c '%a' /var/lib/linux-doctor/backups)"
 BAK_MODE="$(sudo stat -c '%a' "/var/lib/linux-doctor/backups/${BACKUP_ID}.bak")"
@@ -395,6 +402,7 @@ systemctl status linux-doctor-agent.service --no-pager
 systemctl show linux-doctor-agent.service \
   -p ActiveState -p SubState -p RestrictAddressFamilies -p ProtectSystem \
   -p NoNewPrivileges -p CapabilityBoundingSet -p PrivateTmp -p PrivateDevices \
+  -p ProtectKernelModules -p ProtectProc -p ProcSubset -p SystemCallFilter \
   -p MemoryDenyWriteExecute -p MemoryMax -p TasksMax -p MemoryCurrent \
   -p MemoryPeak -p TasksCurrent -p ReadWritePaths
 assert_prop() {
@@ -414,10 +422,22 @@ assert_prop RestrictAddressFamilies AF_UNIX
 assert_prop ProtectSystem strict
 assert_prop NoNewPrivileges yes
 assert_prop PrivateTmp yes
-assert_prop PrivateDevices yes
+assert_prop PrivateDevices no
+assert_prop ProtectKernelModules no
+assert_prop ProtectProc invisible
+assert_prop ProcSubset all
 assert_prop MemoryDenyWriteExecute yes
 assert_prop MemoryMax 536870912
 assert_prop TasksMax 64
+SC_FILTER="$(systemctl show -p SystemCallFilter --value linux-doctor-agent.service)"
+test -n "$SC_FILTER"
+for blocked_sc in init_module finit_module delete_module; do
+  if [[ " $SC_FILTER " == *" $blocked_sc "* ]]; then
+    echo "ERROR: Hardening assertion failed: SystemCallFilter allows '${blocked_sc}'" >&2
+    exit 1
+  fi
+done
+echo "ASSERT ok: SystemCallFilter excludes init_module, finit_module, delete_module"
 RW_PATHS="$(systemctl show -p ReadWritePaths --value linux-doctor-agent.service)"
 if [[ " $RW_PATHS " != *" -/boot "* ]]; then
   echo "ERROR: Hardening assertion failed: ReadWritePaths='${RW_PATHS}' missing '-/boot'" >&2
@@ -441,7 +461,7 @@ test -z "$LISTEN_SOCKS"
 echo "NETWORK_LISTENERS=none"
 echo "--- journalctl linux-doctor-agent.service ---"
 sudo journalctl -u linux-doctor-agent.service --no-pager -n 40
-if sudo journalctl -u linux-doctor-agent.service --no-pager | grep -iE 'SIGSYS|bad system call|oom-kill|EROFS|EAFNOSUPPORT|address family not supported'; then
+if sudo journalctl -u linux-doctor-agent.service --no-pager | grep -iE 'SIGSYS|bad system call|oom-kill|EROFS|EAFNOSUPPORT|address family not supported|System call .* is not known'; then
   echo "ERROR: Found sandbox denial/crash in agent journal!" >&2
   exit 1
 fi

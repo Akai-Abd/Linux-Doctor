@@ -15,18 +15,18 @@ StateDirectoryMode=0700
 NoNewPrivileges=true
 CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
 PrivateTmp=true
-PrivateDevices=true
+PrivateDevices=false
 ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/var/lib/linux-doctor /etc -/etc/systemd -/etc/wireplumber -/boot
 ProtectClock=true
 ProtectHostname=true
 ProtectKernelTunables=true
-ProtectKernelModules=true
+ProtectKernelModules=false
 ProtectKernelLogs=true
 ProtectControlGroups=true
 ProtectProc=invisible
-ProcSubset=pid
+ProcSubset=all
 RemoveIPC=true
 KeyringMode=private
 LockPersonality=true
@@ -37,6 +37,7 @@ RestrictAddressFamilies=AF_UNIX
 MemoryDenyWriteExecute=true
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
+SystemCallFilter=~@module
 SystemCallErrorNumber=EPERM
 MemoryMax=512M
 TasksMax=64
@@ -45,7 +46,11 @@ LimitNOFILE=256
 # Capabilities and writable paths are strictly scoped to ownership-preserving config
 # backup/restore for AllowlistedConfigId parent dirs (/etc, /etc/systemd, /etc/wireplumber)
 # and optional -/boot for boot.initramfs.rebuild; MemoryMax=512M/TasksMax=64 accommodate
-# update-initramfs/dracut child processes (exact sandbox flags pending live VM verification).
+# update-initramfs/dracut child processes.
+# ProtectKernelModules=false keeps /usr/lib/modules readable (still read-only under
+# ProtectSystem=strict) while CAP_SYS_MODULE is omitted and ~@module blocks loading syscalls;
+# PrivateDevices=false lets initramfs fsck hooks probe the root block device; ProcSubset=all
+# (with ProtectProc=invisible) preserves non-PID /proc metadata so etc/mtab is included.
 
 [Install]
 Alias=dbus-org.linuxdoctor.Agent1.service

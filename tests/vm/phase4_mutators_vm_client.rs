@@ -826,6 +826,42 @@ async fn run_m5_fstab_edit(fstab_sha: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn verify_initramfs_contents(initrd_abs: &Path, kernel_ver: &str) -> Result<(), String> {
+    let ls_out = std::process::Command::new("lsinitramfs")
+        .arg(initrd_abs)
+        .output()
+        .map_err(|e| format!("M6 failed to run lsinitramfs: {e}"))?;
+    if !ls_out.status.success() {
+        return Err(format!(
+            "M6 lsinitramfs exited with {}: {}",
+            ls_out.status,
+            String::from_utf8_lossy(&ls_out.stderr).trim()
+        ));
+    }
+    let listing = String::from_utf8_lossy(&ls_out.stdout);
+    let entries: Vec<&str> = listing.lines().filter(|line| !line.is_empty()).collect();
+    let modules_prefix = format!("usr/lib/modules/{kernel_ver}/");
+    let module_count = entries
+        .iter()
+        .filter(|entry| entry.starts_with(&modules_prefix) && entry.contains(".ko"))
+        .count();
+    let has_fsck = entries.contains(&"usr/sbin/fsck");
+    let has_mtab = entries.contains(&"etc/mtab");
+    println!(
+        "INITRD_CONTENTS_AFTER_REBUILD entries={} modules={} has_fsck={} has_mtab={}",
+        entries.len(),
+        module_count,
+        has_fsck,
+        has_mtab
+    );
+    if module_count == 0 || !has_fsck || !has_mtab {
+        return Err(format!(
+            "M6 rebuilt initramfs missing critical boot content: modules={module_count} has_fsck={has_fsck} has_mtab={has_mtab}"
+        ));
+    }
+    Ok(())
+}
+
 async fn run_m6_initramfs(kernel_ver: &str) -> Result<(), String> {
     let op = "boot.initramfs.rebuild";
     let expected_rel = format!("boot/initrd.img-{kernel_ver}");
@@ -889,6 +925,7 @@ async fn run_m6_initramfs(kernel_ver: &str) -> Result<(), String> {
         "INITRD_STAT_AFTER_REBUILD={}",
         format_file_stat(&initrd_abs)
     );
+    verify_initramfs_contents(&initrd_abs, kernel_ver)?;
     if pre_rollback_elapsed.as_secs() > TOKEN_TTL_WARN_SECS {
         eprintln!(
             "WARN: M6 elapsed {}ms exceeded {}s warning threshold (TOKEN_TTL=60s)",

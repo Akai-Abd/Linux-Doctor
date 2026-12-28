@@ -413,7 +413,7 @@ assert_prop RestrictAddressFamilies AF_UNIX
 assert_prop ProtectSystem strict
 assert_prop NoNewPrivileges yes
 assert_prop PrivateTmp yes
-assert_prop PrivateDevices yes
+assert_prop PrivateDevices no
 assert_prop MemoryDenyWriteExecute yes
 ACTUAL_CAPS="$(systemctl show -p CapabilityBoundingSet --value linux-doctor-agent.service | tr ' ' '\n' | sed '/^$/d' | sort | paste -sd' ' -)"
 EXPECTED_CAPS="cap_chown cap_dac_override cap_fowner"
