@@ -9,7 +9,8 @@ use cxx_qt::casting::Upcast;
 use cxx_qt::{CxxQtType, Threading};
 use cxx_qt_lib::{QGuiApplication, QQmlApplicationEngine, QQmlEngine, QString, QUrl};
 use ld_app_service::{
-    AppService, AsyncActionState, CancellationHandle, SafeUiError, ScreenId, default_db_path,
+    AppService, AsyncActionState, CancellationHandle, ProgressState, RepairApprovalDto,
+    RepairPathsConfig, RepairProgressScreenDto, SafeUiError, ScreenId, default_db_path,
 };
 use std::future::Future;
 use std::path::PathBuf;
@@ -35,6 +36,7 @@ mod ffi {
         #[qproperty(QString, shell_json)]
         #[qproperty(QString, current_page)]
         #[qproperty(bool, is_scanning)]
+        #[qproperty(bool, is_repairing)]
         #[qproperty(QString, status_message)]
         #[qproperty(QString, search_results_json)]
         #[qproperty(QString, report_preview_json)]
@@ -70,6 +72,12 @@ mod ffi {
         );
 
         #[qinvokable]
+        fn select_repair_playbook(self: Pin<&mut LinuxDoctorBridge>, playbook_id: &QString);
+
+        #[qinvokable]
+        fn cancel_repair(self: Pin<&mut LinuxDoctorBridge>);
+
+        #[qinvokable]
         fn export_report_preview(self: Pin<&mut LinuxDoctorBridge>);
     }
 
@@ -84,6 +92,7 @@ pub(crate) struct RequestCounters {
     finding: AtomicU64,
     search: AtomicU64,
     report: AtomicU64,
+    repair_review: AtomicU64,
 }
 
 impl RequestCounters {
@@ -130,6 +139,18 @@ impl RequestCounters {
     pub(crate) fn is_latest_report(&self, id: u64) -> bool {
         Self::is_latest(&self.report, id)
     }
+
+    pub(crate) fn begin_repair_review(&self) -> u64 {
+        Self::begin(&self.repair_review)
+    }
+
+    pub(crate) fn is_latest_repair_review(&self, id: u64) -> bool {
+        Self::is_latest(&self.repair_review, id)
+    }
+
+    pub(crate) fn invalidate_repair_review(&self) {
+        let _ = self.begin_repair_review();
+    }
 }
 
 /// Inner Rust state backing `LinuxDoctorBridge`.
@@ -137,11 +158,13 @@ pub struct LinuxDoctorBridgeRust {
     shell_json: QString,
     current_page: QString,
     is_scanning: bool,
+    is_repairing: bool,
     status_message: QString,
     search_results_json: QString,
     report_preview_json: QString,
     approval_message: QString,
     active_cancel: Option<CancellationHandle>,
+    active_repair_cancel: Option<CancellationHandle>,
     cached_shell: Option<DesktopShellViewModel>,
     requests: RequestCounters,
 }
@@ -152,11 +175,13 @@ impl Default for LinuxDoctorBridgeRust {
             shell_json: QString::from("{}"),
             current_page: QString::from("overview"),
             is_scanning: false,
+            is_repairing: false,
             status_message: QString::from("Ready"),
             search_results_json: QString::default(),
             report_preview_json: QString::default(),
             approval_message: QString::default(),
             active_cancel: None,
+            active_repair_cancel: None,
             cached_shell: None,
             requests: RequestCounters::default(),
         }
@@ -167,6 +192,7 @@ impl Default for LinuxDoctorBridgeRust {
 struct BridgeRuntimeConfig {
     db_path: Option<PathBuf>,
     root: Option<PathBuf>,
+    repair_paths: RepairPathsConfig,
 }
 
 type BridgeFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
@@ -178,10 +204,15 @@ fn runtime_config() -> &'static Mutex<BridgeRuntimeConfig> {
     RUNTIME_CONFIG.get_or_init(|| Mutex::new(BridgeRuntimeConfig::default()))
 }
 
-fn set_runtime_config(db_path: Option<PathBuf>, root: Option<PathBuf>) {
+fn set_runtime_config(
+    db_path: Option<PathBuf>,
+    root: Option<PathBuf>,
+    repair_paths: RepairPathsConfig,
+) {
     if let Ok(mut cfg) = runtime_config().lock() {
         cfg.db_path = db_path;
         cfg.root = root;
+        cfg.repair_paths = repair_paths;
     }
 }
 
@@ -198,6 +229,7 @@ fn open_bridge_service() -> Result<AppService, String> {
         Some(custom_root) => AppService::open(&resolved_db, custom_root, std::env::consts::ARCH),
         None => AppService::open_host(&resolved_db),
     }
+    .map(|svc| svc.with_repair_paths(cfg.repair_paths))
     .map_err(|err| err.message)
 }
 
@@ -252,6 +284,17 @@ fn queue_scan_failure(qt_thread: &cxx_qt::CxxQtThread<ffi::LinuxDoctorBridge>, m
         qobject.as_mut().rust_mut().active_cancel = None;
         qobject.as_mut().set_is_scanning(false);
         let qmsg = QString::from(message.as_str());
+        qobject.as_mut().set_status_message(qmsg.clone());
+        qobject.as_mut().error_occurred(qmsg);
+    });
+}
+
+fn queue_repair_failure(qt_thread: &cxx_qt::CxxQtThread<ffi::LinuxDoctorBridge>, message: String) {
+    let _ = qt_thread.queue(move |mut qobject| {
+        qobject.as_mut().rust_mut().active_repair_cancel = None;
+        qobject.as_mut().set_is_repairing(false);
+        let qmsg = QString::from(message.as_str());
+        qobject.as_mut().set_approval_message(qmsg.clone());
         qobject.as_mut().set_status_message(qmsg.clone());
         qobject.as_mut().error_occurred(qmsg);
     });
@@ -316,24 +359,68 @@ pub(crate) fn apply_and_serialize_finding(
     Ok((shell, json))
 }
 
-/// Evaluates repair approval inputs strictly fail-closed without faking privileged execution.
-pub(crate) fn format_approval_outcome(
-    review: Option<&RepairReviewViewModel>,
-    acknowledged: bool,
-    typed_phrase: &str,
-) -> (bool, String) {
-    let Some(review) = review else {
-        return (
-            false,
-            "No repair plan is currently selected for review.".to_owned(),
+/// Updates the active repair review on a cached shell view model and serializes it to JSON.
+///
+/// Fails closed with a user-safe error if no snapshot is cached yet or serialization fails.
+pub(crate) fn apply_repair_review(
+    cached_shell: Option<&DesktopShellViewModel>,
+    review: Option<RepairReviewViewModel>,
+) -> Result<(DesktopShellViewModel, String), String> {
+    let Some(mut shell) = cached_shell.cloned() else {
+        return Err(
+            "Cannot display repair review before a diagnostic snapshot is loaded.".to_owned(),
         );
     };
+    shell.repair_review = review;
+    let json = serde_json::to_string(&shell)
+        .map_err(|_| "Failed to serialize updated repair review snapshot.".to_owned())?;
+    Ok((shell, json))
+}
+
+/// Updates the active repair progress state on a cached shell view model and serializes it to JSON.
+///
+/// Fails closed with a user-safe error if no snapshot is cached yet or serialization fails.
+pub(crate) fn apply_repair_progress(
+    cached_shell: Option<&DesktopShellViewModel>,
+    progress: RepairProgressScreenDto,
+) -> Result<(DesktopShellViewModel, String), String> {
+    let Some(mut shell) = cached_shell.cloned() else {
+        return Err(
+            "Cannot display repair progress before a diagnostic snapshot is loaded.".to_owned(),
+        );
+    };
+    shell.repair_progress = progress;
+    let json = serde_json::to_string(&shell)
+        .map_err(|_| "Failed to serialize updated repair progress snapshot.".to_owned())?;
+    Ok((shell, json))
+}
+
+/// Evaluates repair approval inputs strictly fail-closed before invoking repair execution.
+pub(crate) fn evaluate_bridge_approval(
+    review: Option<&RepairReviewViewModel>,
+    is_repairing: bool,
+    acknowledged: bool,
+    typed_phrase: &str,
+) -> Result<RepairApprovalDto, String> {
+    if is_repairing {
+        return Err("A repair is already running.".to_owned());
+    }
+
+    let Some(review) = review else {
+        return Err("No repair plan is currently selected for review.".to_owned());
+    };
+
+    if !review.can_execute {
+        let reason = review.execution_availability.trim();
+        return Err(if reason.is_empty() {
+            "This repair plan is currently blocked from execution.".to_owned()
+        } else {
+            reason.to_owned()
+        });
+    }
 
     if !acknowledged {
-        return (
-            false,
-            "You must review and acknowledge the repair plan before submitting.".to_owned(),
-        );
+        return Err("You must review and acknowledge the repair plan before submitting.".to_owned());
     }
 
     if review.risk.requires_typed_confirmation {
@@ -343,18 +430,128 @@ pub(crate) fn format_approval_outcome(
             .map(str::trim)
             .filter(|phrase| !phrase.is_empty());
         if expected.is_none_or(|phrase| typed_phrase.trim() != phrase) {
-            return (
-                false,
-                "Typed confirmation phrase does not match the required phrase.".to_owned(),
-            );
+            return Err("Typed confirmation phrase does not match the required phrase.".to_owned());
         }
     }
 
-    (
-        false,
-        "Approval checks passed, but live privileged execution from the review screen is gated behind a signed playbook and Polkit authorization."
-            .to_owned(),
-    )
+    let trimmed = typed_phrase.trim();
+    Ok(RepairApprovalDto {
+        approved_step_ids: review.steps.iter().map(|step| step.step_id.clone()).collect(),
+        typed_confirmation: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
+        impact_disclosed: true,
+        recovery_guidance: None,
+        is_fix_all: false,
+        actor: "desktop-user".to_owned(),
+    })
+}
+
+async fn run_repair_background(
+    qt_thread: cxx_qt::CxxQtThread<ffi::LinuxDoctorBridge>,
+    playbook_id: String,
+    approval_dto: RepairApprovalDto,
+    cancel: CancellationHandle,
+) {
+    let service = match open_bridge_service() {
+        Ok(svc) => svc,
+        Err(msg) => {
+            queue_repair_failure(&qt_thread, msg);
+            return;
+        }
+    };
+
+    let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<RepairProgressScreenDto>();
+    let forward_qt_thread = qt_thread.clone();
+    let forward_handle = tokio::spawn(async move {
+        while let Some(progress_dto) = progress_rx.recv().await {
+            let _ = forward_qt_thread.queue(move |mut qobject| {
+                if !qobject.rust().is_repairing {
+                    return;
+                }
+                if let Ok((shell, json)) =
+                    apply_repair_progress(qobject.rust().cached_shell.as_ref(), progress_dto)
+                {
+                    qobject.as_mut().rust_mut().cached_shell = Some(shell);
+                    qobject
+                        .as_mut()
+                        .set_shell_json(QString::from(json.as_str()));
+                }
+            });
+        }
+    });
+
+    let result = service
+        .execute_playbook_repair_with_progress(&playbook_id, approval_dto, Some(&cancel), progress_tx)
+        .await;
+
+    // Await the progress forwarder after `progress_tx` is dropped so every progress event is
+    // queued on the Qt event loop strictly before the final snapshot reload.
+    let _ = forward_handle.await;
+
+    let snapshot_result = match service.load_snapshot().await {
+        Ok(snapshot) => {
+            let shell = DesktopShellViewModel::from_snapshot(&snapshot);
+            serde_json::to_string(&shell)
+                .map(|json| (shell, json))
+                .map_err(|_| "Failed to serialize updated desktop snapshot.".to_owned())
+        }
+        Err(err) => Err(format_safe_error(&err)),
+    };
+
+    let _ = qt_thread.queue(move |mut qobject| {
+        let _ = qobject.rust().requests.begin_snapshot();
+        qobject.rust().requests.invalidate_finding();
+        qobject.as_mut().rust_mut().active_repair_cancel = None;
+        qobject.as_mut().set_is_repairing(false);
+
+        let snapshot_err = match snapshot_result {
+            Ok((shell, json)) => {
+                qobject.as_mut().rust_mut().cached_shell = Some(shell);
+                qobject
+                    .as_mut()
+                    .set_shell_json(QString::from(json.as_str()));
+                None
+            }
+            Err(err_msg) => Some(err_msg),
+        };
+
+        match result {
+            AsyncActionState::Success { data } => {
+                let msg = data.outcome_label;
+                qobject
+                    .as_mut()
+                    .set_status_message(QString::from(msg.as_str()));
+                if let Some(err_msg) = snapshot_err {
+                    let qerr = QString::from(err_msg.as_str());
+                    qobject.as_mut().set_status_message(qerr.clone());
+                    qobject.as_mut().error_occurred(qerr);
+                }
+            }
+            AsyncActionState::Cancelled { message } => {
+                qobject
+                    .as_mut()
+                    .set_status_message(QString::from(message.as_str()));
+                if let Some(err_msg) = snapshot_err {
+                    let qerr = QString::from(err_msg.as_str());
+                    qobject.as_mut().error_occurred(qerr);
+                }
+            }
+            AsyncActionState::Failure { error } => {
+                let msg = format_safe_error(&error);
+                let qmsg = QString::from(msg.as_str());
+                qobject.as_mut().set_approval_message(qmsg.clone());
+                qobject.as_mut().set_status_message(qmsg.clone());
+                qobject.as_mut().error_occurred(qmsg);
+            }
+            AsyncActionState::Idle | AsyncActionState::Loading { .. } => {
+                let msg = snapshot_err
+                    .unwrap_or_else(|| "Repair ended without a final result.".to_owned());
+                let qmsg = QString::from(msg.as_str());
+                qobject.as_mut().set_approval_message(qmsg.clone());
+                qobject.as_mut().set_status_message(qmsg.clone());
+                qobject.as_mut().error_occurred(qmsg);
+            }
+        }
+    });
 }
 
 impl ffi::LinuxDoctorBridge {
@@ -447,6 +644,7 @@ impl ffi::LinuxDoctorBridge {
     /// Loads full finding details for `finding_id` from the latest scan without blocking the GUI.
     pub fn select_finding(mut self: Pin<&mut Self>, finding_id: &QString) {
         let req_id = self.rust().requests.begin_finding();
+        self.rust().requests.invalidate_repair_review();
         let id = finding_id.to_string();
         let trimmed = id.trim().to_owned();
         if trimmed.is_empty() {
@@ -700,26 +898,170 @@ impl ffi::LinuxDoctorBridge {
         }
     }
 
-    /// Validates approval inputs fail-closed and updates `approval_message` honestly.
+    /// Loads a playbook repair review from `ld-app-service` and navigates to `repair_review`.
+    pub fn select_repair_playbook(mut self: Pin<&mut Self>, playbook_id: &QString) {
+        let req_id = self.rust().requests.begin_repair_review();
+        let trimmed = playbook_id.to_string().trim().to_owned();
+        if trimmed.is_empty() {
+            let msg = QString::from("No repair playbook identifier was provided.");
+            self.as_mut().set_status_message(msg.clone());
+            self.as_mut().error_occurred(msg);
+            return;
+        }
+
+        self.as_mut()
+            .set_status_message(QString::from("Loading repair plan review…"));
+        let qt_thread = self.qt_thread();
+        let spawned = spawn_background(async move {
+            let service = match open_bridge_service() {
+                Ok(svc) => svc,
+                Err(msg) => {
+                    queue_error_if_latest(
+                        &qt_thread,
+                        req_id,
+                        RequestCounters::is_latest_repair_review,
+                        msg,
+                    );
+                    return;
+                }
+            };
+            match service.prepare_repair_review(&trimmed).await {
+                Ok(review) => {
+                    let _ = qt_thread.queue(move |mut qobject| {
+                        if !qobject.rust().requests.is_latest_repair_review(req_id) {
+                            return;
+                        }
+                        let title = review.title.clone();
+                        match apply_repair_review(
+                            qobject.rust().cached_shell.as_ref(),
+                            Some(review),
+                        ) {
+                            Ok((shell, json)) => {
+                                qobject.as_mut().rust_mut().cached_shell = Some(shell);
+                                qobject
+                                    .as_mut()
+                                    .set_shell_json(QString::from(json.as_str()));
+                                qobject.as_mut().set_approval_message(QString::default());
+                                qobject
+                                    .as_mut()
+                                    .set_current_page(QString::from("repair_review"));
+                                qobject.as_mut().set_status_message(QString::from(
+                                    format!("Reviewing repair plan: {title}").as_str(),
+                                ));
+                            }
+                            Err(err_msg) => {
+                                let qmsg = QString::from(err_msg.as_str());
+                                qobject.as_mut().set_status_message(qmsg.clone());
+                                qobject.as_mut().error_occurred(qmsg);
+                            }
+                        }
+                    });
+                }
+                Err(err) => queue_error_if_latest(
+                    &qt_thread,
+                    req_id,
+                    RequestCounters::is_latest_repair_review,
+                    format_safe_error(&err),
+                ),
+            }
+        });
+        if !spawned {
+            let msg = QString::from("Failed to dispatch repair review lookup to background worker.");
+            self.as_mut().set_status_message(msg.clone());
+            self.as_mut().error_occurred(msg);
+        }
+    }
+
+    /// Signals cooperative cancellation for an active repair execution, if any.
+    pub fn cancel_repair(mut self: Pin<&mut Self>) {
+        if let Some(cancel) = self.rust().active_repair_cancel.as_ref() {
+            cancel.cancel();
+            self.as_mut()
+                .set_status_message(QString::from("Cancelling repair…"));
+        } else {
+            self.as_mut()
+                .set_status_message(QString::from("No active repair to cancel."));
+        }
+    }
+
+    /// Validates approval inputs fail-closed and runs the signed playbook repair with live progress.
     pub fn submit_repair_approval(
         mut self: Pin<&mut Self>,
         acknowledged: bool,
         typed_phrase: &QString,
     ) {
         let phrase = typed_phrase.to_string();
-        let (executed, message) = {
+        let (playbook_id, approval_result) = {
             let review = self
                 .rust()
                 .cached_shell
                 .as_ref()
                 .and_then(|shell| shell.repair_review.as_ref());
-            format_approval_outcome(review, acknowledged, &phrase)
+            let playbook_id = review.map(|r| r.playbook_id.clone());
+            let result =
+                evaluate_bridge_approval(review, self.rust().is_repairing, acknowledged, &phrase);
+            (playbook_id, result)
         };
-        let qmsg = QString::from(message.as_str());
-        self.as_mut().set_approval_message(qmsg.clone());
-        self.as_mut().set_status_message(qmsg.clone());
-        if !executed && !message.starts_with("Approval checks passed,") {
+
+        let approval_dto = match approval_result {
+            Ok(dto) => dto,
+            Err(message) => {
+                let qmsg = QString::from(message.as_str());
+                self.as_mut().set_approval_message(qmsg.clone());
+                self.as_mut().set_status_message(qmsg.clone());
+                self.as_mut().error_occurred(qmsg);
+                return;
+            }
+        };
+        let Some(playbook_id) = playbook_id else {
+            let qmsg = QString::from("No repair plan is currently selected for review.");
+            self.as_mut().set_approval_message(qmsg.clone());
+            self.as_mut().set_status_message(qmsg.clone());
             self.as_mut().error_occurred(qmsg);
+            return;
+        };
+
+        let cancel = CancellationHandle::new();
+        self.rust().requests.invalidate_repair_review();
+        self.as_mut().rust_mut().active_repair_cancel = Some(cancel.clone());
+        self.as_mut().set_is_repairing(true);
+        self.as_mut().set_approval_message(QString::default());
+        self.as_mut()
+            .set_current_page(QString::from("repair_progress"));
+        self.as_mut()
+            .set_status_message(QString::from("Preparing repair transaction…"));
+
+        let initial_progress = RepairProgressScreenDto {
+            active_transaction: None,
+            banner_status: "loading".to_owned(),
+            progress: ProgressState::Indeterminate {
+                label: "Preparing repair transaction…".to_owned(),
+            },
+            can_cancel: true,
+            backend_status: "Preparing repair transaction…".to_owned(),
+        };
+        if let Ok((shell, json)) =
+            apply_repair_progress(self.rust().cached_shell.as_ref(), initial_progress)
+        {
+            self.as_mut().rust_mut().cached_shell = Some(shell);
+            self.as_mut()
+                .set_shell_json(QString::from(json.as_str()));
+        }
+
+        let qt_thread = self.qt_thread();
+        let spawned = spawn_background(run_repair_background(
+            qt_thread,
+            playbook_id,
+            approval_dto,
+            cancel,
+        ));
+        if !spawned {
+            self.as_mut().rust_mut().active_repair_cancel = None;
+            self.as_mut().set_is_repairing(false);
+            let msg = QString::from("Failed to dispatch repair execution to background worker.");
+            self.as_mut().set_approval_message(msg.clone());
+            self.as_mut().set_status_message(msg.clone());
+            self.as_mut().error_occurred(msg);
         }
     }
 
@@ -786,8 +1128,12 @@ impl ffi::LinuxDoctorBridge {
 }
 
 /// Starts the Qt 6/QML desktop GUI event loop using the static `org.linuxdoctor.desktop` module.
-pub fn run_qt_gui(db_path: Option<PathBuf>, root: Option<PathBuf>) -> ExitCode {
-    set_runtime_config(db_path, root);
+pub fn run_qt_gui(
+    db_path: Option<PathBuf>,
+    root: Option<PathBuf>,
+    repair_paths: RepairPathsConfig,
+) -> ExitCode {
+    set_runtime_config(db_path, root, repair_paths);
     cxx_qt::init_qml_module!("org.linuxdoctor.desktop");
 
     let mut app = QGuiApplication::new();
@@ -988,36 +1334,6 @@ mod tests {
     }
 
     #[test]
-    fn format_approval_outcome_fails_closed_for_every_invalid_state() {
-        let (ok, msg) = format_approval_outcome(None, true, "CONFIRM");
-        assert!(!ok);
-        assert!(msg.contains("No repair plan"));
-
-        let low = sample_review(false, None);
-        let (ok, msg) = format_approval_outcome(Some(&low), false, "");
-        assert!(!ok);
-        assert!(msg.contains("acknowledge"));
-
-        let high = sample_review(true, Some("I UNDERSTAND THE RISK"));
-        let (ok, msg) = format_approval_outcome(Some(&high), true, "wrong phrase");
-        assert!(!ok);
-        assert!(msg.contains("does not match"));
-
-        let high_missing_phrase = sample_review(true, None);
-        let (ok, msg) = format_approval_outcome(Some(&high_missing_phrase), true, "anything");
-        assert!(!ok);
-        assert!(msg.contains("does not match"));
-
-        let (ok, msg) = format_approval_outcome(Some(&high), true, "  I UNDERSTAND THE RISK  ");
-        assert!(!ok);
-        assert!(msg.contains("Polkit authorization"));
-
-        let (ok, msg) = format_approval_outcome(Some(&low), true, "");
-        assert!(!ok);
-        assert!(msg.contains("Polkit authorization"));
-    }
-
-    #[test]
     fn request_counters_keep_only_latest_id_per_lane() {
         let counters = RequestCounters::default();
 
@@ -1093,5 +1409,176 @@ mod tests {
         assert!(counters.is_latest_snapshot(post_scan));
         assert!(!counters.is_latest_finding(in_flight_finding));
         assert!(counters.is_latest_search(in_flight_search));
+    }
+
+    #[test]
+    fn evaluate_bridge_approval_blocks_when_busy_missing_unexecutable_unacknowledged_or_wrong_phrase()
+    {
+        use ld_app_service::RepairStepDisplayDto;
+
+        let step = RepairStepDisplayDto {
+            step_id: "step-1".to_owned(),
+            operation_id: "systemd.user_service.restart".to_owned(),
+            title: "Restart PipeWire".to_owned(),
+            risk: RiskDisplay {
+                label: "Low".to_owned(),
+                icon: "info".to_owned(),
+                requires_separate_step: false,
+                requires_typed_confirmation: false,
+            },
+            reversible: true,
+            state_label: "Pending".to_owned(),
+            output_summary: None,
+            verification_passed: None,
+        };
+
+        let mut ready = sample_review(false, None);
+        ready.can_execute = true;
+        ready.execution_mode_label = "Unprivileged user session".to_owned();
+        ready.execution_availability = "Ready to run".to_owned();
+        ready.steps = vec![step.clone()];
+
+        // Busy
+        let err = evaluate_bridge_approval(Some(&ready), true, true, "")
+            .expect_err("must block when repair is already running");
+        assert!(err.to_ascii_lowercase().contains("already running"));
+
+        // Missing review
+        let err = evaluate_bridge_approval(None, false, true, "")
+            .expect_err("must block when no review is selected");
+        assert!(err.contains("No repair plan"));
+
+        // Unexecutable review
+        let blocked = sample_review(false, None);
+        let err = evaluate_bridge_approval(Some(&blocked), false, true, "")
+            .expect_err("must block when can_execute is false");
+        assert!(err.contains("Gated"));
+
+        // Unacknowledged
+        let err = evaluate_bridge_approval(Some(&ready), false, false, "")
+            .expect_err("must block when unacknowledged");
+        assert!(err.contains("acknowledge"));
+
+        // High-risk wrong or missing phrase
+        let mut high = sample_review(true, Some("CONFIRM HIGH RISK REPAIR"));
+        high.can_execute = true;
+        high.steps = vec![step];
+        let err = evaluate_bridge_approval(Some(&high), false, true, "wrong phrase")
+            .expect_err("must block on mismatched confirmation phrase");
+        assert!(err.contains("does not match"));
+
+        let mut high_missing_phrase = sample_review(true, None);
+        high_missing_phrase.can_execute = true;
+        let err = evaluate_bridge_approval(Some(&high_missing_phrase), false, true, "anything")
+            .expect_err("must block when required phrase is missing");
+        assert!(err.contains("does not match"));
+
+        // Valid low-risk ready review
+        let approval = evaluate_bridge_approval(Some(&ready), false, true, "   ")
+            .expect("valid low-risk ready review should produce approval DTO");
+        assert_eq!(approval.approved_step_ids, vec!["step-1".to_owned()]);
+        assert!(!approval.is_fix_all);
+        assert!(approval.impact_disclosed);
+        assert_eq!(approval.typed_confirmation, None);
+
+        // Valid high-risk ready review trims typed confirmation
+        let approval_high =
+            evaluate_bridge_approval(Some(&high), false, true, "  CONFIRM HIGH RISK REPAIR  ")
+                .expect("valid high-risk ready review should trim phrase");
+        assert_eq!(approval_high.approved_step_ids, vec!["step-1".to_owned()]);
+        assert!(!approval_high.is_fix_all);
+        assert!(approval_high.impact_disclosed);
+        assert_eq!(
+            approval_high.typed_confirmation.as_deref(),
+            Some("CONFIRM HIGH RISK REPAIR")
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_repair_review_and_progress_update_shell_json() {
+        use ld_app_service::{ProgressState, RepairProgressScreenDto};
+
+        let review = sample_review(false, None);
+        let progress = RepairProgressScreenDto {
+            active_transaction: None,
+            banner_status: "loading".to_owned(),
+            progress: ProgressState::Indeterminate {
+                label: "Preparing repair transaction…".to_owned(),
+            },
+            can_cancel: true,
+            backend_status: "Preparing repair transaction…".to_owned(),
+        };
+
+        // Fail closed without cached snapshot
+        assert!(apply_repair_review(None, Some(review.clone())).is_err());
+        assert!(apply_repair_progress(None, progress.clone()).is_err());
+
+        let root = TempRoot::new();
+        root.write("etc/os-release", "ID=ubuntu\nNAME=\"Ubuntu\"\n");
+        root.write("proc/sys/kernel/osrelease", "6.8.0\n");
+        root.write("proc/cpuinfo", "processor : 0\nmodel name : Test CPU\n");
+        root.write(
+            "proc/meminfo",
+            "MemTotal: 1000000 kB\nMemAvailable: 50000 kB\n",
+        );
+
+        let service = AppService::open_in_memory(root.0.clone(), "x86_64").unwrap();
+        let state = service
+            .run_profile_scan(ScanProfile::VerticalSlice, 5_000, None)
+            .await;
+        assert!(matches!(state, AsyncActionState::Success { .. }));
+        let snapshot = service.load_snapshot().await.unwrap();
+        let shell = DesktopShellViewModel::from_snapshot(&snapshot);
+
+        let (with_review, review_json) =
+            apply_repair_review(Some(&shell), Some(review.clone())).expect("review update ok");
+        assert_eq!(with_review.repair_review, Some(review));
+        let parsed_review: serde_json::Value = serde_json::from_str(&review_json).unwrap();
+        assert_eq!(
+            parsed_review["repair_review"]["playbook_id"].as_str(),
+            Some("pb-1")
+        );
+
+        let (with_progress, progress_json) =
+            apply_repair_progress(Some(&with_review), progress.clone())
+                .expect("progress update ok");
+        assert_eq!(with_progress.repair_progress, progress);
+        let parsed_progress: serde_json::Value = serde_json::from_str(&progress_json).unwrap();
+        assert_eq!(
+            parsed_progress["repair_progress"]["banner_status"].as_str(),
+            Some("loading")
+        );
+        assert_eq!(
+            parsed_progress["repair_progress"]["can_cancel"].as_bool(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn request_counters_repair_review_lane_drops_stale_ids() {
+        let counters = RequestCounters::default();
+        let snap = counters.begin_snapshot();
+        let finding = counters.begin_finding();
+        let search = counters.begin_search();
+        let report = counters.begin_report();
+
+        let rr1 = counters.begin_repair_review();
+        let rr2 = counters.begin_repair_review();
+        assert!(!counters.is_latest_repair_review(rr1));
+        assert!(counters.is_latest_repair_review(rr2));
+
+        // Other lanes remain untouched
+        assert!(counters.is_latest_snapshot(snap));
+        assert!(counters.is_latest_finding(finding));
+        assert!(counters.is_latest_search(search));
+        assert!(counters.is_latest_report(report));
+
+        // Invalidating repair_review drops rr2 without affecting other lanes
+        counters.invalidate_repair_review();
+        assert!(!counters.is_latest_repair_review(rr2));
+        assert!(counters.is_latest_snapshot(snap));
+        assert!(counters.is_latest_finding(finding));
+        assert!(counters.is_latest_search(search));
+        assert!(counters.is_latest_report(report));
     }
 }
