@@ -472,6 +472,8 @@ detectable after application restart.
 
 ### 10.1 Capabilities
 
+> **Offline knowledge search status (Option A, 2026-12-28):** Local-only unified search is implemented across 7 built-in recovery guides, 15 curated Phase 2/4 offline articles (covering all 21 real rule IDs across `rules/catalog/` and `crates/ld-rules/src/`), redacted local diagnostic findings, and unexpired verified `knowledge_cache` rows over existing `migrations/0002_knowledge_cache.sql` `LIKE` search — with zero schema migrations and zero new external crates. Matching is strictly local, case-insensitive ASCII substring (`"substring_like"`, `offline_only: true`) with no stemming, BM25 ranking, or fuzzy matching. Remote community submission/review and live TLS HTTP search remain pending.
+
 -   Search by error signature, distribution, version, kernel, hardware,
     and application.
 -   Submit issues and proposed solutions.
@@ -769,6 +771,8 @@ states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
 -   Offline recovery support
 
 ### Phase 5 --- Intelligence
+
+> **Implementation progress (2026-12-28, Option A offline knowledge search):** Implemented `ld-knowledge::offline_articles` (15 reviewed Phase 2/4 articles covering all 21 real rule IDs), `AppService::search_offline_knowledge` (unifying 7 built-in recovery guides + 15 bundled articles + redacted local findings + unexpired verified `knowledge_cache` rows over existing `migrations/0002_knowledge_cache.sql` `LIKE` search with zero schema migrations and zero new external crates), `KnowledgeSourceKind`/`KnowledgeSearchResultVm`/`KnowledgeSearchResponseVm`, `ld-desktop --search <query> [--limit <n>] [--db <path>] [--root <path>] [--json]` (default `--limit 10`, clamped to `50`), and updated `GlobalSearch.qml` placeholder/`Accessible.description` (`312/312` workspace tests passing across `54` non-doc targets, `0` failed, `0` ignored; `20` doc-test targets, `0` doc-tests). **Trade-offs & limitations:** Substring-only case-insensitive ASCII `LIKE` matching (`"substring_like"`, `offline_only: true`) with no stemming, BM25 ranking, or fuzzy matching; `--db` requires a private subdirectory because `SqliteStorage::open` applies `0o700` to the DB parent directory; native Qt 6/QML linking/rendering and live TLS HTTP transport remain pending; root-cause correlation and optional isolated AI assistant remain planned.
 
 -   Root-cause correlation
 -   Local knowledge search
