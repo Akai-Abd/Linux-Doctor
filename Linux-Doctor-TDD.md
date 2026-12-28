@@ -2008,7 +2008,7 @@ changes always pass through plan review.
 
 **Modules:** `ld-knowledge`, packaging, update client.
 
-> **Local search & correlation baseline (2026-12-28):** Offline-only 4-source substring search (`ld-knowledge::offline_articles` + `AppService::search_offline_knowledge` + `linux-doctor-desktop --search`) and deterministic offline root-cause correlation (`ld-diagnostics::correlation` + `AppService::correlate_latest_scan` + `linux-doctor-desktop --correlate`) are implemented over existing SQLite tables with zero schema migrations and zero new external crates (`337/337` workspace tests passing across `54` non-doc targets, `0` failed, `0` ignored; `20` doc-test targets, `0` doc-tests). Optional AI assistant, native Qt 6/QML linking/rendering, live TLS HTTP transport, and release signing keys remain pending.
+> **Local search & correlation baseline (2026-12-28):** Offline-only 4-source substring search (`ld-knowledge::offline_articles` + `AppService::search_offline_knowledge` + `linux-doctor-desktop --search`) and deterministic offline root-cause correlation (`ld-diagnostics::correlation` + `AppService::correlate_latest_scan` + `linux-doctor-desktop --correlate`) are implemented over existing SQLite tables with zero schema migrations and zero new external crates (`338/338` workspace tests passing across `54` non-doc targets, `0` failed, `0` ignored; `20` doc-test targets, `0` doc-tests). Optional AI assistant, native Qt 6/QML linking/rendering, live TLS HTTP transport, and release signing keys remain pending.
 
 Tasks: 1. Implement HTTPS client and reviewed knowledge search. 2.
 Validate remote content schemas and signatures. 3. Implement opt-in

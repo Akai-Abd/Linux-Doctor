@@ -210,10 +210,6 @@ impl<'a> CorrelationContext<'a> {
         self.active_by_rule.get(rule_id).map_or(&[], Vec::as_slice)
     }
 
-    fn has_evidence_key(&self, key: &str) -> bool {
-        self.evidence_by_key.contains_key(key)
-    }
-
     fn latest_evidence(&self, key: &str) -> Option<&'a Evidence> {
         self.evidence_by_key
             .get(key)
@@ -467,16 +463,18 @@ fn correlate_boot_initramfs_dkms(ctx: &CorrelationContext<'_>) -> Option<Correla
         false,
     );
 
-    if !ctx.has_evidence_key("boot.driver_mismatch_count") {
-        builder.add_limitation(
-            "Evidence key 'boot.driver_mismatch_count' was absent; DKMS/driver mismatch could not be directly verified.",
-        );
-    }
-    if !ctx.has_evidence_key("boot.kernels.missing_initramfs_count") {
-        builder.add_limitation(
-            "Evidence key 'boot.kernels.missing_initramfs_count' was absent; missing initramfs count could not be directly verified.",
-        );
-    }
+    add_u64_count_limitation(
+        &mut builder,
+        ctx,
+        "boot.driver_mismatch_count",
+        "DKMS/driver mismatch",
+    );
+    add_u64_count_limitation(
+        &mut builder,
+        ctx,
+        "boot.kernels.missing_initramfs_count",
+        "missing initramfs count",
+    );
     builder.add_limitation(
         "Correlation cannot confirm a boot failure without previous-boot journal inspection.",
     );
@@ -502,6 +500,27 @@ fn correlate_boot_initramfs_dkms(ctx: &CorrelationContext<'_>) -> Option<Correla
             "Secure Boot may be rejecting unsigned DKMS modules.".to_owned(),
         ],
     ))
+}
+
+fn add_u64_count_limitation(
+    builder: &mut ChainBuilder<'_>,
+    ctx: &CorrelationContext<'_>,
+    key: &str,
+    subject: &str,
+) {
+    match ctx.latest_evidence(key) {
+        None => {
+            builder.add_limitation(format!(
+                "Evidence key '{key}' was absent; {subject} could not be directly verified."
+            ));
+        }
+        Some(ev) if ev.value.as_u64().is_none() => {
+            builder.add_limitation(format!(
+                "Evidence key '{key}' did not provide a verifiable unsigned integer count; {subject} could not be directly verified."
+            ));
+        }
+        Some(_) => {}
+    }
 }
 
 fn correlate_packages_dpkg_boot(ctx: &CorrelationContext<'_>) -> Option<CorrelationChain> {
@@ -1870,5 +1889,59 @@ mod tests {
             assert!(lhs <= rhs);
         }
         assert_eq!(forward.uncorrelated_finding_ids, sorted_finding_ids(&[4]));
+    }
+
+    #[test]
+    fn boot_chain_reports_unverifiable_non_u64_count_limitations() {
+        let findings = vec![finding(
+            1,
+            "boot.kernel.health",
+            "Missing initramfs and DKMS mismatch detected",
+            Severity::High,
+            Confidence::Medium,
+            ResultStatus::Detected,
+        )];
+
+        let malformed = vec![
+            make_evidence(2, "boot.driver_mismatch_count", json!("unavailable"), 10),
+            make_evidence(
+                3,
+                "boot.kernels.missing_initramfs_count",
+                json!("tool_missing"),
+                10,
+            ),
+        ];
+        let report = correlate_findings(&findings, &malformed);
+        let chain = report
+            .chains
+            .iter()
+            .find(|c| c.id == "corr.boot.initramfs_dkms_chain")
+            .expect("boot chain should trigger from finding text signals");
+        assert!(chain.limitations.iter().any(|l| {
+            l.contains("boot.driver_mismatch_count")
+                && l.contains("DKMS/driver mismatch could not be directly verified")
+        }));
+        assert!(chain.limitations.iter().any(|l| {
+            l.contains("boot.kernels.missing_initramfs_count")
+                && l.contains("missing initramfs count could not be directly verified")
+        }));
+
+        let valid = vec![
+            make_evidence(4, "boot.driver_mismatch_count", json!(1), 10),
+            make_evidence(5, "boot.kernels.missing_initramfs_count", json!(1), 10),
+        ];
+        let report_valid = correlate_findings(&findings, &valid);
+        let chain_valid = report_valid
+            .chains
+            .iter()
+            .find(|c| c.id == "corr.boot.initramfs_dkms_chain")
+            .expect("boot chain should trigger from numeric evidence");
+        assert!(
+            !chain_valid
+                .limitations
+                .iter()
+                .any(|l| l.contains("boot.driver_mismatch_count")
+                    || l.contains("boot.kernels.missing_initramfs_count"))
+        );
     }
 }
