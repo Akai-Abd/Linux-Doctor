@@ -812,8 +812,12 @@ async fn initramfs_rebuild_validation_failures_restore_and_symlink_guards() {
     let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
     let op = reg.get("boot.initramfs.rebuild").expect("initramfs op");
 
-    // Bad kernel versions
-    let too_long = "a".repeat(129);
+    // Bad kernel versions (119 bytes rejected because "initramfs:<ver>" exceeds ld-backup's 128-byte cap)
+    let max_ok = "a".repeat(118);
+    op.validate_arguments(&json!({ "kernel_version": max_ok }))
+        .expect("118-byte kernel_version must be accepted");
+
+    let too_long = "a".repeat(119);
     for bad in ["-foo", "../x", "6.8/foo", "", "6.8 foo", too_long.as_str()] {
         assert_eq!(
             op.validate_arguments(&json!({ "kernel_version": bad }))
@@ -823,6 +827,14 @@ async fn initramfs_rebuild_validation_failures_restore_and_symlink_guards() {
             "expected InvalidArgument for {bad:?}"
         );
     }
+    let h_len = TestHarness::new("initramfs-ver-len");
+    assert_eq!(
+        op.preflight(&json!({ "kernel_version": too_long }), &h_len.ctx)
+            .await
+            .expect_err("119-byte kernel_version preflight must fail")
+            .code,
+        ErrorCode::InvalidArgument
+    );
 
     // Executor failure returns OperationFailed referencing backup ID
     let ver = "6.8.0-100-generic";
@@ -875,6 +887,70 @@ async fn initramfs_rebuild_validation_failures_restore_and_symlink_guards() {
         fs::read(&img_path).expect("restored after empty output"),
         b"good-initrd"
     );
+}
+
+#[tokio::test]
+async fn initramfs_rebuild_auto_restores_when_executor_clobbers_before_failing() {
+    let ver = "6.8.0-101-generic";
+
+    // Nonzero exit after truncating/deleting prior initramfs restores it automatically.
+    let h1 = TestHarness::new("initramfs-nonzero-clobber");
+    h1.write_ubuntu_os_release();
+    h1.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h1.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    let img1 = h1.write_file(&format!("boot/initrd.img-{ver}"), b"orig-nonzero", 0o644);
+    let img1_mock = img1.clone();
+    let nonzero_mock = Arc::new(MockExecutor::new(move |_p, _a| {
+        fs::remove_file(&img1_mock).expect("delete initrd before failing");
+        Ok(CommandOutput {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: "boom".to_owned(),
+        })
+    }));
+    let nonzero_op = OperationRegistry::with_privileged_offline_operations(nonzero_mock)
+        .get("boot.initramfs.rebuild")
+        .expect("op");
+    let err = nonzero_op
+        .execute(&json!({ "kernel_version": ver }), &h1.ctx)
+        .await
+        .expect_err("nonzero exit fails");
+    assert_eq!(err.code, ErrorCode::OperationFailed);
+    let details = err.details.expect("details present");
+    assert_eq!(details["restored_prior"], json!(true));
+    assert!(details["pre_rebuild_backup_id"].is_string());
+    assert_eq!(fs::read(&img1).expect("restored image"), b"orig-nonzero");
+
+    // Executor Err(OperationTimeout) after truncating prior initramfs restores it automatically.
+    let h2 = TestHarness::new("initramfs-timeout-clobber");
+    h2.write_ubuntu_os_release();
+    h2.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h2.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    let img2 = h2.write_file(&format!("boot/initrd.img-{ver}"), b"orig-timeout", 0o644);
+    let img2_mock = img2.clone();
+    let timeout_mock = Arc::new(MockExecutor::new(move |_p, _a| {
+        fs::write(&img2_mock, b"").expect("truncate initrd before timeout");
+        Err(AppError {
+            code: ErrorCode::OperationTimeout,
+            message: "timed out".to_owned(),
+            retryable: false,
+            user_action: None,
+            correlation_id: "test".to_owned(),
+            details: None,
+        })
+    }));
+    let timeout_op = OperationRegistry::with_privileged_offline_operations(timeout_mock)
+        .get("boot.initramfs.rebuild")
+        .expect("op");
+    let err = timeout_op
+        .execute(&json!({ "kernel_version": ver }), &h2.ctx)
+        .await
+        .expect_err("timeout fails");
+    assert_eq!(err.code, ErrorCode::OperationTimeout);
+    let details = err.details.expect("details present");
+    assert_eq!(details["restored_prior"], json!(true));
+    assert!(details["pre_rebuild_backup_id"].is_string());
+    assert_eq!(fs::read(&img2).expect("restored image"), b"orig-timeout");
 }
 
 #[tokio::test]

@@ -30,7 +30,9 @@ use std::time::Duration;
 pub(crate) const MAX_EDIT_CONTENT_BYTES: usize = 256 * 1024;
 const MAX_OS_RELEASE_BYTES: u64 = 64 * 1024;
 const MIN_BOOT_FREE_BYTES: u64 = 128 * 1024 * 1024;
-const MAX_KERNEL_VERSION_LEN: usize = 128;
+/// Kept at 118 bytes so `"initramfs:{kernel_version}"` (10-byte prefix) fits
+/// within `ld-backup::validate_resource_id`'s 128-byte ceiling.
+const MAX_KERNEL_VERSION_LEN: usize = 118;
 const MAX_SYNTAX_SUMMARY_BYTES: usize = 512;
 
 #[derive(Debug, Deserialize)]
@@ -918,65 +920,59 @@ fn build_initramfs_args(
     }
 }
 
-fn attach_backup_failure(
+fn is_valid_initramfs_image(root: &Path, initramfs_rel: &str) -> bool {
+    let max_bytes = max_initramfs_bytes_u64();
+    matches!(
+        inspect_regular_file_nofollow(root, initramfs_rel),
+        Ok(Some(size)) if size > 0 && size <= max_bytes
+    )
+}
+
+fn attach_backup_or_restore(
     mut err: AppError,
+    store: &BackupStore,
+    root: &Path,
+    initramfs_rel: &str,
     prior_backup: Option<&BackupArtifact>,
     kernel_version: &str,
 ) -> AppError {
-    if let Some(backup) = prior_backup {
+    let Some(backup) = prior_backup else {
+        return err;
+    };
+    if is_valid_initramfs_image(root, initramfs_rel) {
         err.message = redact_text(&format!(
             "Initramfs rebuild failed for {kernel_version}; prior backup {} retained.",
             backup.id
         ))
         .0;
-        err.details = Some(json!({ "pre_rebuild_backup_id": backup.id }));
+        err.details = Some(json!({
+            "pre_rebuild_backup_id": backup.id,
+            "restored_prior": false,
+        }));
+        return err;
     }
-    err
-}
 
-fn restore_after_bad_initramfs_output(
-    store: &BackupStore,
-    root: &Path,
-    initramfs_rel: &str,
-    prior_backup: Option<&BackupArtifact>,
-) -> AppError {
-    if let Some(backup) = prior_backup {
-        let restored = store.restore_backup_with_limit(
-            backup,
-            root,
-            initramfs_rel,
-            MAX_INITRAMFS_BACKUP_BYTES,
-        );
-        let msg = if restored.is_ok() {
-            format!(
-                "Generated initramfs was invalid; immediately restored backup {}.",
-                backup.id
-            )
-        } else {
-            format!(
-                "Generated initramfs was invalid and automatic restore of backup {} failed.",
-                backup.id
-            )
-        };
-        AppError {
-            code: ErrorCode::OperationFailed,
-            message: redact_text(&msg).0,
-            retryable: false,
-            user_action: Some(
-                "Verify /boot contents and backup integrity before rebooting.".to_owned(),
-            ),
-            correlation_id: "ld-operation-registry".to_owned(),
-            details: Some(json!({
-                "pre_rebuild_backup_id": backup.id,
-                "restored_prior": restored.is_ok(),
-            })),
-        }
-    } else {
-        op_error(
-            ErrorCode::OperationFailed,
-            "Generated initramfs image is missing, empty, or invalid.",
+    let restored =
+        store.restore_backup_with_limit(backup, root, initramfs_rel, MAX_INITRAMFS_BACKUP_BYTES);
+    let msg = if restored.is_ok() {
+        format!(
+            "Initramfs rebuild failed for {kernel_version}; immediately restored backup {}.",
+            backup.id
         )
-    }
+    } else {
+        format!(
+            "Initramfs rebuild failed for {kernel_version} and automatic restore of backup {} failed.",
+            backup.id
+        )
+    };
+    err.message = redact_text(&msg).0;
+    err.user_action =
+        Some("Verify /boot contents and backup integrity before rebooting.".to_owned());
+    err.details = Some(json!({
+        "pre_rebuild_backup_id": backup.id,
+        "restored_prior": restored.is_ok(),
+    }));
+    err
 }
 
 pub(crate) struct BootInitramfsRebuildOp {
@@ -1075,8 +1071,11 @@ impl RepairOperation for BootInitramfsRebuildOp {
         {
             Ok(out) => out,
             Err(err) => {
-                return Err(attach_backup_failure(
+                return Err(attach_backup_or_restore(
                     err,
+                    store,
+                    root,
+                    &prepared.plan.initramfs_rel,
                     prior_backup.as_ref(),
                     &kernel_version,
                 ));
@@ -1088,24 +1087,27 @@ impl RepairOperation for BootInitramfsRebuildOp {
                 ErrorCode::OperationFailed,
                 "Initramfs rebuild command failed.",
             );
-            return Err(attach_backup_failure(
+            return Err(attach_backup_or_restore(
                 err,
+                store,
+                root,
+                &prepared.plan.initramfs_rel,
                 prior_backup.as_ref(),
                 &kernel_version,
             ));
         }
 
-        let max_bytes = max_initramfs_bytes_u64();
-        let output_ok = matches!(
-            inspect_regular_file_nofollow(root, &prepared.plan.initramfs_rel),
-            Ok(Some(size)) if size > 0 && size <= max_bytes
-        );
-        if !output_ok {
-            return Err(restore_after_bad_initramfs_output(
+        if !is_valid_initramfs_image(root, &prepared.plan.initramfs_rel) {
+            return Err(attach_backup_or_restore(
+                op_error(
+                    ErrorCode::OperationFailed,
+                    "Generated initramfs image is missing, empty, or invalid.",
+                ),
                 store,
                 root,
                 &prepared.plan.initramfs_rel,
                 prior_backup.as_ref(),
+                &kernel_version,
             ));
         }
 
