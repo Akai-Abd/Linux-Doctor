@@ -16,6 +16,8 @@ NoNewPrivileges=true
 CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
 PrivateTmp=true
 PrivateDevices=false
+DevicePolicy=closed
+DeviceAllow=block-* r
 ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/var/lib/linux-doctor /etc -/etc/systemd -/etc/wireplumber -/boot
@@ -49,8 +51,11 @@ LimitNOFILE=256
 # update-initramfs/dracut child processes.
 # ProtectKernelModules=false keeps /usr/lib/modules readable (still read-only under
 # ProtectSystem=strict) while CAP_SYS_MODULE is omitted and ~@module blocks loading syscalls;
-# PrivateDevices=false lets initramfs fsck hooks probe the root block device; ProcSubset=all
-# (with ProtectProc=invisible) preserves non-PID /proc metadata so etc/mtab is included.
+# PrivateDevices=false with DevicePolicy=closed and DeviceAllow=block-* r keeps real /dev
+# visible for initramfs fsck block probing while the cgroup devices controller allows only
+# systemd's built-in pseudo-devices, read-only char-rtc from ProtectClock=true, and
+# read-only block devices (CAP_MKNOD omitted);
+# ProcSubset=all (with ProtectProc=invisible) preserves non-PID /proc metadata so etc/mtab is included.
 
 [Install]
 Alias=dbus-org.linuxdoctor.Agent1.service

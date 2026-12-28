@@ -395,6 +395,7 @@ systemctl status linux-doctor-agent.service --no-pager
 systemctl show linux-doctor-agent.service \
   -p ActiveState -p SubState -p RestrictAddressFamilies -p ProtectSystem \
   -p NoNewPrivileges -p CapabilityBoundingSet -p PrivateTmp -p PrivateDevices \
+  -p DevicePolicy -p DeviceAllow \
   -p MemoryDenyWriteExecute -p MemoryCurrent -p TasksCurrent -p ReadWritePaths
 assert_prop() {
   local prop="$1"
@@ -414,6 +415,15 @@ assert_prop ProtectSystem strict
 assert_prop NoNewPrivileges yes
 assert_prop PrivateTmp yes
 assert_prop PrivateDevices no
+assert_prop DevicePolicy closed
+# ProtectClock=true implicitly adds read-only char-rtc r alongside DeviceAllow=block-* r.
+ACTUAL_DEVICE_ALLOW="$(systemctl show -p DeviceAllow --value linux-doctor-agent.service | sed '/^$/d' | sort | paste -sd',' -)"
+EXPECTED_DEVICE_ALLOW="block-* r,char-rtc r"
+if [[ "$ACTUAL_DEVICE_ALLOW" != "$EXPECTED_DEVICE_ALLOW" ]]; then
+  echo "ERROR: Hardening assertion failed: DeviceAllow='${ACTUAL_DEVICE_ALLOW}' (expected '${EXPECTED_DEVICE_ALLOW}')" >&2
+  exit 1
+fi
+echo "ASSERT ok: DeviceAllow=${ACTUAL_DEVICE_ALLOW}"
 assert_prop MemoryDenyWriteExecute yes
 ACTUAL_CAPS="$(systemctl show -p CapabilityBoundingSet --value linux-doctor-agent.service | tr ' ' '\n' | sed '/^$/d' | sort | paste -sd' ' -)"
 EXPECTED_CAPS="cap_chown cap_dac_override cap_fowner"
