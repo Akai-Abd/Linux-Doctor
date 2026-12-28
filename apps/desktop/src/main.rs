@@ -22,6 +22,10 @@ enum Command {
         db_path: Option<PathBuf>,
         root: Option<PathBuf>,
     },
+    Correlate {
+        db_path: Option<PathBuf>,
+        root: Option<PathBuf>,
+    },
     Search {
         query: String,
         limit: usize,
@@ -53,6 +57,7 @@ where
             "-h" | "--help" => return Ok(Command::Help),
             "--scan-once" => mode = Some("scan"),
             "--dump-snapshot" => mode = Some("dump"),
+            "--correlate" => mode = Some("correlate"),
             "--search" => {
                 mode = Some("search");
                 let val = args
@@ -109,6 +114,7 @@ where
             profile,
         }),
         Some("dump") => Ok(Command::DumpSnapshot { db_path, root }),
+        Some("correlate") => Ok(Command::Correlate { db_path, root }),
         Some("search") => Ok(Command::Search {
             query: search_query.ok_or_else(|| "Missing query after --search.".to_owned())?,
             limit: search_limit,
@@ -139,6 +145,7 @@ fn print_usage() {
         "  linux-doctor-desktop --scan-once [--db <path>] [--root <path>] [--scope vertical-slice|all] [--json]"
     );
     println!("  linux-doctor-desktop --dump-snapshot [--db <path>] [--root <path>]");
+    println!("  linux-doctor-desktop --correlate [--db <path>] [--root <path>] [--json]");
     println!(
         "  linux-doctor-desktop --search <query> [--limit <n>] [--db <path>] [--root <path>] [--json]"
     );
@@ -189,79 +196,97 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
 
-    runtime.block_on(async move {
-        match cmd {
-            Command::Help => ExitCode::SUCCESS,
-            Command::ScanOnce {
-                db_path,
-                root,
-                profile,
-            } => {
-                let service = match open_service(db_path, root) {
-                    Ok(svc) => svc,
-                    Err(msg) => {
-                        eprintln!("{msg}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                match service.run_profile_scan(profile, 30_000, None).await {
-                    AsyncActionState::Success { .. } => match service.load_snapshot().await {
-                        Ok(snapshot) => emit_json(&DesktopShellViewModel::from_snapshot(&snapshot)),
-                        Err(err) => {
-                            eprintln!("{}", err.message);
-                            ExitCode::FAILURE
-                        }
-                    },
-                    AsyncActionState::Failure { error } => {
-                        eprintln!("{:?}: {}", error.code, error.message);
-                        ExitCode::FAILURE
-                    }
-                    AsyncActionState::Cancelled { message } => {
-                        eprintln!("{message}");
-                        ExitCode::FAILURE
-                    }
-                    AsyncActionState::Idle | AsyncActionState::Loading { .. } => ExitCode::FAILURE,
+    runtime.block_on(run_command(cmd))
+}
+
+async fn run_command(cmd: Command) -> ExitCode {
+    match cmd {
+        Command::Help => ExitCode::SUCCESS,
+        Command::ScanOnce {
+            db_path,
+            root,
+            profile,
+        } => {
+            let service = match open_service(db_path, root) {
+                Ok(svc) => svc,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::FAILURE;
                 }
-            }
-            Command::DumpSnapshot { db_path, root } => {
-                let service = match open_service(db_path, root) {
-                    Ok(svc) => svc,
-                    Err(msg) => {
-                        eprintln!("{msg}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                match service.load_snapshot().await {
+            };
+            match service.run_profile_scan(profile, 30_000, None).await {
+                AsyncActionState::Success { .. } => match service.load_snapshot().await {
                     Ok(snapshot) => emit_json(&DesktopShellViewModel::from_snapshot(&snapshot)),
                     Err(err) => {
                         eprintln!("{}", err.message);
                         ExitCode::FAILURE
                     }
+                },
+                AsyncActionState::Failure { error } => {
+                    eprintln!("{:?}: {}", error.code, error.message);
+                    ExitCode::FAILURE
                 }
+                AsyncActionState::Cancelled { message } => {
+                    eprintln!("{message}");
+                    ExitCode::FAILURE
+                }
+                AsyncActionState::Idle | AsyncActionState::Loading { .. } => ExitCode::FAILURE,
             }
-            Command::Search {
-                query,
-                limit,
-                db_path,
-                root,
-            } => {
-                let service = match open_service(db_path, root) {
-                    Ok(svc) => svc,
-                    Err(msg) => {
-                        eprintln!("{msg}");
-                        return ExitCode::FAILURE;
-                    }
-                };
-                match service.search_offline_knowledge(&query, limit).await {
-                    Ok(response) => emit_json(&response),
-                    Err(err) => {
-                        eprintln!("{:?}: {}", err.code, err.message);
-                        ExitCode::FAILURE
-                    }
+        }
+        Command::DumpSnapshot { db_path, root } => {
+            let service = match open_service(db_path, root) {
+                Ok(svc) => svc,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match service.load_snapshot().await {
+                Ok(snapshot) => emit_json(&DesktopShellViewModel::from_snapshot(&snapshot)),
+                Err(err) => {
+                    eprintln!("{}", err.message);
+                    ExitCode::FAILURE
                 }
             }
         }
-    })
+        Command::Correlate { db_path, root } => {
+            let service = match open_service(db_path, root) {
+                Ok(svc) => svc,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match service.correlate_latest_scan().await {
+                Ok(report) => emit_json(&report),
+                Err(err) => {
+                    eprintln!("{:?}: {}", err.code, err.message);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Search {
+            query,
+            limit,
+            db_path,
+            root,
+        } => {
+            let service = match open_service(db_path, root) {
+                Ok(svc) => svc,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            match service.search_offline_knowledge(&query, limit).await {
+                Ok(response) => emit_json(&response),
+                Err(err) => {
+                    eprintln!("{:?}: {}", err.code, err.message);
+                    ExitCode::FAILURE
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -327,5 +352,37 @@ mod tests {
         assert!(parse_args_from(args(&["--search", "fstab", "--limit"])).is_err());
         assert!(parse_args_from(args(&["--search", "fstab", "--limit", "abc"])).is_err());
         assert!(parse_args_from(args(&["--search", "fstab", "--limit", "-1"])).is_err());
+    }
+
+    #[test]
+    fn parse_correlate_bare_defaults_to_none_paths() {
+        let cmd = parse_args_from(args(&["--correlate"])).expect("valid --correlate");
+        match cmd {
+            Command::Correlate { db_path, root } => {
+                assert_eq!(db_path, None);
+                assert_eq!(root, None);
+            }
+            _ => panic!("expected Command::Correlate"),
+        }
+    }
+
+    #[test]
+    fn parse_correlate_accepts_db_root_and_json() {
+        let cmd = parse_args_from(args(&[
+            "--correlate",
+            "--db",
+            "/tmp/doctor.db",
+            "--root",
+            "/tmp/fixture",
+            "--json",
+        ]))
+        .expect("valid --correlate with flags");
+        match cmd {
+            Command::Correlate { db_path, root } => {
+                assert_eq!(db_path, Some(PathBuf::from("/tmp/doctor.db")));
+                assert_eq!(root, Some(PathBuf::from("/tmp/fixture")));
+            }
+            _ => panic!("expected Command::Correlate"),
+        }
     }
 }

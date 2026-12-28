@@ -2,10 +2,10 @@
 
 use crate::view_models::overview::OverviewViewModel;
 use ld_app_service::{
-    AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CpuMemoryScreenDto, DiagnosticsScreenDto,
-    FindingDetailDto, GpuDisplayScreenDto, HardwareScreenDto, NetworkScreenDto, PackagesScreenDto,
-    RepairHistoryScreenDto, RepairProgressScreenDto, RepairReviewDto, ReportsScreenDto, ScreenId,
-    SettingsScreenDto, StorageScreenDto,
+    AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CorrelationReportVm, CpuMemoryScreenDto,
+    DiagnosticsScreenDto, FindingDetailDto, GpuDisplayScreenDto, HardwareScreenDto,
+    NetworkScreenDto, PackagesScreenDto, RepairHistoryScreenDto, RepairProgressScreenDto,
+    RepairReviewDto, ReportsScreenDto, ScreenId, SettingsScreenDto, StorageScreenDto,
 };
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +86,8 @@ pub struct DesktopShellViewModel {
     pub reports: ReportsViewModel,
     /// Settings screen view model.
     pub settings: SettingsViewModel,
+    /// Deterministic offline root-cause correlation report (metadata attached to existing screens; does not add a 17th screen).
+    pub correlations: CorrelationReportVm,
 }
 
 impl DesktopShellViewModel {
@@ -116,6 +118,7 @@ impl DesktopShellViewModel {
             repair_history: snapshot.repair_history.clone(),
             reports: snapshot.reports.clone(),
             settings: snapshot.settings.clone(),
+            correlations: snapshot.correlations.clone(),
         }
     }
 }
@@ -185,5 +188,87 @@ mod tests {
             "Unavailable"
         );
         assert!(shell.finding_detail.is_some());
+        assert_eq!(shell.correlations, snapshot.correlations);
+        assert!(shell.correlations.offline_only);
+        assert_eq!(shell.correlations.engine_mode, "deterministic_rules_v1");
+        assert!(!shell.correlations.causation_disclaimer.is_empty());
+    }
+
+    #[tokio::test]
+    async fn from_snapshot_populates_redacted_correlations_keeping_16_nav_items() {
+        const MACHINE_ID_CANARY: &str = "CANARY-DESKTOP-MACHINE-ID-112233";
+        const SERIAL_CANARY: &str = "SECRET-DESKTOP-SERIAL-445566";
+
+        let root = TempRoot::new();
+        root.write(
+            "etc/os-release",
+            "ID=ubuntu\nNAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nPRETTY_NAME=\"Ubuntu 24.04 LTS\"\n",
+        );
+        root.write("proc/sys/kernel/osrelease", "6.8.0-generic\n");
+        root.write("run/systemd/system/.keep", "");
+        root.write("sys/class/dmi/id/sys_vendor", "ExampleVendor\n");
+        root.write("sys/class/dmi/id/product_name", "Workstation-X\n");
+        root.write(
+            "sys/class/dmi/id/product_serial",
+            &format!("{SERIAL_CANARY}\n"),
+        );
+        root.write(
+            "proc/cpuinfo",
+            "processor\t: 0\nmodel name\t: /home/alice token=secret123 CPU\n",
+        );
+        root.write(
+            "proc/meminfo",
+            "MemTotal:       1000000 kB\nMemAvailable:     50000 kB\nSwapTotal:            0 kB\n",
+        );
+        root.write(
+            "var/lib/dpkg/status",
+            "Package: broken-pkg\nStatus: install ok half-configured\nVersion: 1.0\n\n",
+        );
+        root.write("boot/vmlinuz-6.8.0-generic", "fake-kernel");
+        root.write("etc/machine-id", &format!("{MACHINE_ID_CANARY}\n"));
+
+        let service = AppService::open_in_memory(root.0.clone(), "x86_64").unwrap();
+        let state = service
+            .run_profile_scan(ScanProfile::FullReadOnly, 5_000, None)
+            .await;
+        assert!(matches!(state, AsyncActionState::Success { .. }));
+
+        let snapshot = service.load_snapshot().await.unwrap();
+        let correlated = service.correlate_latest_scan().await.unwrap();
+        let shell = DesktopShellViewModel::from_snapshot(&snapshot);
+
+        assert_eq!(shell.navigation.len(), 16);
+        assert_eq!(shell.correlations, snapshot.correlations);
+        assert_eq!(shell.correlations, correlated);
+        assert!(shell.correlations.offline_only);
+        assert_eq!(shell.correlations.engine_mode, "deterministic_rules_v1");
+        assert!(!shell.correlations.causation_disclaimer.is_empty());
+
+        let chain_ids: Vec<&str> = shell
+            .correlations
+            .chains
+            .iter()
+            .map(|chain| chain.id.as_str())
+            .collect();
+        assert!(
+            chain_ids.contains(&"corr.boot.initramfs_dkms_chain"),
+            "expected boot chain in {chain_ids:?}"
+        );
+        assert!(
+            chain_ids.contains(&"corr.packages.dpkg_boot_interruption"),
+            "expected packages/boot chain in {chain_ids:?}"
+        );
+        assert!(
+            chain_ids.contains(&"corr.memory.pressure_oom_services"),
+            "expected memory chain in {chain_ids:?}"
+        );
+
+        let rendered = serde_json::to_string(&shell.correlations).unwrap();
+        for forbidden in [MACHINE_ID_CANARY, SERIAL_CANARY, "/home/alice", "secret123"] {
+            assert!(
+                !rendered.contains(forbidden),
+                "correlation JSON must not leak '{forbidden}'"
+            );
+        }
     }
 }
