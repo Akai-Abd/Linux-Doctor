@@ -47,5 +47,9 @@ path = "../../tests/integration/gui_vertical_slice_tests.rs"
 name = "polkit_vm_client"
 path = "../../tests/vm/polkit_vm_client.rs"
 
+[[example]]
+name = "phase4_mutators_vm_client"
+path = "../../tests/vm/phase4_mutators_vm_client.rs"
+
 [lints]
 workspace = true
