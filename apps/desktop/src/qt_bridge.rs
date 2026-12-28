@@ -414,8 +414,7 @@ fn apply_terminal_repair_progress_on_qobject(
         banner_status,
         label,
     );
-    if let Ok((shell, json)) =
-        apply_repair_progress(qobject.rust().cached_shell.as_ref(), progress)
+    if let Ok((shell, json)) = apply_repair_progress(qobject.rust().cached_shell.as_ref(), progress)
     {
         qobject.as_mut().rust_mut().cached_shell = Some(shell);
         qobject
@@ -467,7 +466,9 @@ pub(crate) fn evaluate_bridge_approval(
     }
 
     if !acknowledged {
-        return Err("You must review and acknowledge the repair plan before submitting.".to_owned());
+        return Err(
+            "You must review and acknowledge the repair plan before submitting.".to_owned(),
+        );
     }
 
     if review.risk.requires_typed_confirmation {
@@ -483,7 +484,11 @@ pub(crate) fn evaluate_bridge_approval(
 
     let trimmed = typed_phrase.trim();
     Ok(RepairApprovalDto {
-        approved_step_ids: review.steps.iter().map(|step| step.step_id.clone()).collect(),
+        approved_step_ids: review
+            .steps
+            .iter()
+            .map(|step| step.step_id.clone())
+            .collect(),
         typed_confirmation: (!trimmed.is_empty()).then(|| trimmed.to_owned()),
         impact_disclosed: true,
         recovery_guidance: None,
@@ -609,7 +614,12 @@ async fn run_repair_background(
     });
 
     let result = service
-        .execute_playbook_repair_with_progress(&playbook_id, approval_dto, Some(&cancel), progress_tx)
+        .execute_playbook_repair_with_progress(
+            &playbook_id,
+            approval_dto,
+            Some(&cancel),
+            progress_tx,
+        )
         .await;
 
     // Await the progress forwarder after `progress_tx` is dropped so every progress event is
@@ -1060,7 +1070,8 @@ impl ffi::LinuxDoctorBridge {
             }
         });
         if !spawned {
-            let msg = QString::from("Failed to dispatch repair review lookup to background worker.");
+            let msg =
+                QString::from("Failed to dispatch repair review lookup to background worker.");
             self.as_mut().set_status_message(msg.clone());
             self.as_mut().error_occurred(msg);
         }
@@ -1139,8 +1150,7 @@ impl ffi::LinuxDoctorBridge {
             apply_repair_progress(self.rust().cached_shell.as_ref(), initial_progress)
         {
             self.as_mut().rust_mut().cached_shell = Some(shell);
-            self.as_mut()
-                .set_shell_json(QString::from(json.as_str()));
+            self.as_mut().set_shell_json(QString::from(json.as_str()));
         }
 
         let qt_thread = self.qt_thread();
@@ -1516,7 +1526,7 @@ mod tests {
 
     #[test]
     fn evaluate_bridge_approval_blocks_when_busy_missing_unexecutable_unacknowledged_or_wrong_phrase()
-    {
+     {
         use ld_app_service::RepairStepDisplayDto;
 
         let step = RepairStepDisplayDto {

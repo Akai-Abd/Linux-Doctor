@@ -567,7 +567,10 @@ mod tests {
             } => {
                 let cfg = build_repair_paths_config(trusted_keys, revoked_keys, playbooks_dir);
                 assert!(!cfg.trust.system_paths_enabled);
-                assert_eq!(cfg.trust.override_keys_path, Some(PathBuf::from("/tmp/k.json")));
+                assert_eq!(
+                    cfg.trust.override_keys_path,
+                    Some(PathBuf::from("/tmp/k.json"))
+                );
                 assert_eq!(
                     cfg.trust.override_revocations_path,
                     Some(PathBuf::from("/tmp/r.json"))

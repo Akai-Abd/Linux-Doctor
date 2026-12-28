@@ -8,8 +8,8 @@ use crate::dto::{
 use crate::recommendations::build_recommendations;
 use crate::screens::{
     SnapshotInput, build_snapshot, correlation_report_to_dto, finding_to_detail,
-    finding_to_list_item, plan_to_review_dto, playbook_to_review_dto,
-    progress_event_to_screen_dto, report_to_dto, scan_to_history_item, transaction_to_dto,
+    finding_to_list_item, plan_to_review_dto, playbook_to_review_dto, progress_event_to_screen_dto,
+    report_to_dto, scan_to_history_item, transaction_to_dto,
 };
 use crate::state::{
     ApprovalGateResult, AsyncActionState, CancellationHandle, SafeUiError, evaluate_repair_approval,
@@ -720,7 +720,9 @@ impl AppService {
                 ErrorCode::CapabilityUnavailable,
                 "Legacy repair plan execution is unavailable; review and execute a signed playbook instead.",
                 false,
-                Some("Select a finding and review a signed repair playbook to check trust and authorization requirements."),
+                Some(
+                    "Select a finding and review a signed repair playbook to check trust and authorization requirements.",
+                ),
                 "ld-app-service",
             ),
         }
@@ -2347,7 +2349,11 @@ mod tests {
     async fn prepare_repair_review_blocks_high_risk_critical_deferred_and_platform_mismatch() {
         let root = ubuntu_fixture("review-gates");
         let (sk, trusted_key) = test_ed25519_keypair(12);
-        let keys_path = write_keys_file(&root, "trusted-keys.json", std::slice::from_ref(&trusted_key));
+        let keys_path = write_keys_file(
+            &root,
+            "trusted-keys.json",
+            std::slice::from_ref(&trusted_key),
+        );
         let key_id = trusted_key.key_id.as_str();
 
         let deferred_step = ld_playbooks::PlaybookStep {
@@ -2440,7 +2446,11 @@ mod tests {
     async fn prepare_repair_review_marks_valid_signed_user_session_playbook_ready() {
         let root = ubuntu_fixture("review-ready-user");
         let (sk, trusted_key) = test_ed25519_keypair(13);
-        let keys_path = write_keys_file(&root, "trusted-keys.json", std::slice::from_ref(&trusted_key));
+        let keys_path = write_keys_file(
+            &root,
+            "trusted-keys.json",
+            std::slice::from_ref(&trusted_key),
+        );
         let yaml = build_test_playbook(
             "audio.inspect_signed",
             ld_domain::RepairRisk::Low,
@@ -2474,7 +2484,11 @@ mod tests {
     async fn execute_playbook_repair_with_progress_streams_events_and_rejects_high_risk() {
         let root = ubuntu_fixture("exec-progress");
         let (sk, trusted_key) = test_ed25519_keypair(14);
-        let keys_path = write_keys_file(&root, "trusted-keys.json", std::slice::from_ref(&trusted_key));
+        let keys_path = write_keys_file(
+            &root,
+            "trusted-keys.json",
+            std::slice::from_ref(&trusted_key),
+        );
         let user_yaml = build_test_playbook(
             "audio.inspect_progress",
             ld_domain::RepairRisk::Low,
@@ -2604,10 +2618,7 @@ mod tests {
         );
         let approval = RepairApprovalDto {
             approved_step_ids: vec!["restart_resolved".to_owned()],
-            typed_confirmation: Some(format!(
-                "  {}  ",
-                crate::labels::REQUIRED_HIGH_RISK_PHRASE
-            )),
+            typed_confirmation: Some(format!("  {}  ", crate::labels::REQUIRED_HIGH_RISK_PHRASE)),
             impact_disclosed: true,
             recovery_guidance: Some("Boot live media and restore backup.".to_owned()),
             is_fix_all: false,

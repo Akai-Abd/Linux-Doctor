@@ -42,7 +42,8 @@ pub const UI_RUNTIME_STATUS: &str = "Qt 6/QML component tree and view models are
 /// Guidance shown on finding details before a repair plan review is opened.
 pub const FINDING_REPAIR_GUIDANCE: &str = "Review a repair plan to check signature trust, platform compatibility, and Polkit authorization requirements.";
 
-const BACKUP_NOTICE: &str = "Backups reduce risk before supported mutations but are not a universal rollback guarantee.";
+const BACKUP_NOTICE: &str =
+    "Backups reduce risk before supported mutations but are not a universal rollback guarantee.";
 const NOT_COLLECTED_REASON: &str = "No fresh observation was collected in the latest scan.";
 
 /// Input bundle used to build an [`AppSnapshotDto`] without leaking storage types.
@@ -197,9 +198,7 @@ pub(crate) fn playbook_to_review_dto(
 }
 
 /// Maps a durable [`RepairProgressEvent`] into a [`RepairProgressScreenDto`] without exposing `ld-repair` types.
-pub(crate) fn progress_event_to_screen_dto(
-    event: &RepairProgressEvent,
-) -> RepairProgressScreenDto {
+pub(crate) fn progress_event_to_screen_dto(event: &RepairProgressEvent) -> RepairProgressScreenDto {
     let all_required_verified = !event.steps.is_empty()
         && event
             .steps
@@ -988,7 +987,10 @@ fn build_repair_screens(
         ),
     };
     let backend_status = active_tx.as_ref().map_or_else(
-        || "No repair transaction active. Select a finding and review a signed playbook to begin.".to_owned(),
+        || {
+            "No repair transaction active. Select a finding and review a signed playbook to begin."
+                .to_owned()
+        },
         |tx| tx.outcome_label.clone(),
     );
     (
