@@ -182,6 +182,40 @@ pub(crate) fn load_trusted_keys(
     }
 }
 
+/// Validates explicitly provided CLI `--trusted-keys` and/or `--revoked-keys` override files
+/// using the same `O_NOFOLLOW`, `O_NONBLOCK`, regular-file, size, UTF-8, schema, and key-metadata
+/// checks as [`load_trusted_keys`].
+///
+/// Returns `(flag_name, SafeUiError)` pairs for each explicit override file that fails validation.
+/// Each error contains only a static safe message and never echoes file contents or key material.
+pub fn validate_trust_override_files(
+    trusted_keys: Option<&Path>,
+    revoked_keys: Option<&Path>,
+) -> Vec<(&'static str, SafeUiError)> {
+    let mut errors = Vec::new();
+    if let Some(path) = trusted_keys {
+        let key_sources = [TrustFileSource {
+            path,
+            required: true,
+            require_root_ownership: false,
+        }];
+        if let Err(err) = load_trust_sources(&[], &key_sources, &[]) {
+            errors.push(("--trusted-keys", err));
+        }
+    }
+    if let Some(path) = revoked_keys {
+        let revocation_sources = [TrustFileSource {
+            path,
+            required: true,
+            require_root_ownership: false,
+        }];
+        if let Err(err) = load_trust_sources(&[], &[], &revocation_sources) {
+            errors.push(("--revoked-keys", err));
+        }
+    }
+    errors
+}
+
 /// Loads embedded keys, optional trusted-key files, and optional revocation files.
 ///
 /// Missing files are skipped; any present invalid file fails closed for the entire trust store.
@@ -584,6 +618,69 @@ operations:
             repair_defaults.playbooks_dir,
             PathBuf::from(SYSTEM_PLAYBOOKS_CATALOG_DIR)
         );
+    }
+
+    #[test]
+    fn validate_trust_override_files_checks_each_explicit_override_strictly() {
+        let dir = unique_temp_dir("override-validate");
+
+        assert!(validate_trust_override_files(None, None).is_empty());
+
+        let valid_keys = dir.join("trusted-keys.json");
+        fs::write(&valid_keys, valid_key_json("k1", "ed25519", false)).expect("write valid keys");
+        let valid_rev = dir.join("revoked-keys.json");
+        fs::write(&valid_rev, r#"{"revoked_key_ids":["k1"]}"#).expect("write valid revocations");
+        assert!(
+            validate_trust_override_files(Some(&valid_keys), Some(&valid_rev)).is_empty(),
+            "valid override files must produce no errors"
+        );
+
+        let missing = dir.join("missing.json");
+        let link_keys = dir.join("link-keys.json");
+        symlink(&valid_keys, &link_keys).expect("create symlink");
+        let oversized = dir.join("oversized.json");
+        let pad = " ".repeat(usize::try_from(MAX_TRUST_FILE_BYTES).expect("fits in usize") + 1);
+        fs::write(&oversized, pad).expect("write oversized file");
+        let bad_json = dir.join("bad.json");
+        fs::write(&bad_json, r#"{"secret":"SUPER_SECRET_SENTINEL""#).expect("write bad json");
+        let wrong_alg = dir.join("wrong-alg.json");
+        fs::write(&wrong_alg, valid_key_json("k1", "rsa", false)).expect("write wrong alg");
+        let bad_hex = dir.join("bad-hex.json");
+        fs::write(
+            &bad_hex,
+            format!(
+                r#"[{{"key_id":"k1","algorithm":"ed25519","public_key_hex":"{}","revoked":false,"expires_at":4102444800000}}]"#,
+                VALID_KEY_HEX.to_ascii_uppercase()
+            ),
+        )
+        .expect("write uppercase hex");
+        let unknown_rev = dir.join("unknown-rev.json");
+        fs::write(&unknown_rev, r#"{"unknown_field":["SECRET_REV"]}"#)
+            .expect("write unknown field revocations");
+
+        for bad_path in [
+            &missing, &link_keys, &oversized, &bad_json, &wrong_alg, &bad_hex,
+        ] {
+            let errs = validate_trust_override_files(Some(bad_path), Some(&valid_rev));
+            assert_eq!(errs.len(), 1, "expected 1 error for {bad_path:?}");
+            assert_eq!(errs[0].0, "--trusted-keys");
+            assert_eq!(errs[0].1.code, ErrorCode::PlaybookInvalid);
+            assert!(!errs[0].1.message.contains("SUPER_SECRET_SENTINEL"));
+            assert!(!errs[0].1.message.contains(VALID_KEY_HEX));
+        }
+
+        let rev_errs = validate_trust_override_files(Some(&valid_keys), Some(&unknown_rev));
+        assert_eq!(rev_errs.len(), 1);
+        assert_eq!(rev_errs[0].0, "--revoked-keys");
+        assert_eq!(rev_errs[0].1.code, ErrorCode::PlaybookInvalid);
+        assert!(!rev_errs[0].1.message.contains("SECRET_REV"));
+
+        let both_errs = validate_trust_override_files(Some(&missing), Some(&unknown_rev));
+        assert_eq!(both_errs.len(), 2);
+        assert_eq!(both_errs[0].0, "--trusted-keys");
+        assert_eq!(both_errs[1].0, "--revoked-keys");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

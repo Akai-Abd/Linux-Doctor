@@ -4,6 +4,7 @@ import QtQuick.Controls
 TextField {
     id: searchField
     placeholderText: qsTr("Search offline knowledge and findings...")
+    placeholderTextColor: Qt.rgba(palette.text.r, palette.text.g, palette.text.b, 0.6)
     activeFocusOnTab: true
     signal queryChanged(string query)
 

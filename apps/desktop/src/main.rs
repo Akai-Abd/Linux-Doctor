@@ -5,7 +5,7 @@
 
 use ld_app_service::{
     AppService, AsyncActionState, RepairPathsConfig, ScanProfile, TrustStoreConfig,
-    default_db_path, is_running_as_root,
+    default_db_path, is_running_as_root, validate_trust_override_files,
 };
 use ld_desktop::view_models::DesktopShellViewModel;
 use std::env;
@@ -228,6 +228,21 @@ fn build_repair_paths_config(
     config
 }
 
+fn format_trust_override_warnings(config: &TrustStoreConfig) -> Vec<String> {
+    validate_trust_override_files(
+        config.override_keys_path.as_deref(),
+        config.override_revocations_path.as_deref(),
+    )
+    .into_iter()
+    .map(|(flag, err)| {
+        format!(
+            "Warning: invalid {flag} override file: {} Playbook signature verification will fail closed.",
+            err.message
+        )
+    })
+    .collect()
+}
+
 fn open_service(db_path: Option<PathBuf>, root: Option<PathBuf>) -> Result<AppService, String> {
     let resolved_db = match db_path {
         Some(path) => path,
@@ -302,6 +317,9 @@ fn main() -> ExitCode {
     } = cmd
     {
         let repair_paths = build_repair_paths_config(trusted_keys, revoked_keys, playbooks_dir);
+        for warning in format_trust_override_warnings(&repair_paths.trust) {
+            eprintln!("{warning}");
+        }
         #[cfg(feature = "qt")]
         {
             return ld_desktop::qt_bridge::run_qt_gui(db_path, root, repair_paths);
@@ -579,6 +597,58 @@ mod tests {
             }
             _ => panic!("expected Command::Gui"),
         }
+    }
+
+    #[test]
+    fn format_trust_override_warnings_handles_valid_missing_and_malformed_overrides() {
+        use std::fs;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static COUNTER: AtomicU64 = AtomicU64::new(1);
+        const VALID_KEY_HEX: &str =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "linux-doctor-desktop-trust-warn-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp test dir");
+
+        assert!(format_trust_override_warnings(&TrustStoreConfig::default()).is_empty());
+
+        let valid_keys = dir.join("trusted-keys.json");
+        fs::write(
+            &valid_keys,
+            format!(
+                r#"[{{"key_id":"k1","algorithm":"ed25519","public_key_hex":"{VALID_KEY_HEX}","revoked":false,"expires_at":4102444800000}}]"#
+            ),
+        )
+        .expect("write valid keys");
+        let valid_rev = dir.join("revoked-keys.json");
+        fs::write(&valid_rev, r#"{"revoked_key_ids":["k1"]}"#).expect("write valid revocations");
+        let valid_cfg = TrustStoreConfig::from_cli_overrides(Some(valid_keys), Some(valid_rev));
+        assert!(format_trust_override_warnings(&valid_cfg).is_empty());
+
+        let missing = dir.join("missing.json");
+        let malformed = dir.join("malformed.json");
+        fs::write(&malformed, r#"{"private":"DO_NOT_LEAK_TOKEN""#).expect("write malformed json");
+
+        let bad_cfg = TrustStoreConfig::from_cli_overrides(Some(missing), Some(malformed));
+        let warnings = format_trust_override_warnings(&bad_cfg);
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings[0].starts_with("Warning: invalid --trusted-keys override file:"));
+        assert!(warnings[0].contains("fail closed"));
+        assert!(warnings[1].starts_with("Warning: invalid --revoked-keys override file:"));
+        assert!(warnings[1].contains("fail closed"));
+        for warning in &warnings {
+            assert!(!warning.contains("DO_NOT_LEAK_TOKEN"));
+            assert!(!warning.contains(VALID_KEY_HEX));
+            assert!(!warning.contains(&dir.display().to_string()));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -37,4 +37,4 @@ pub use state::{
     ApprovalGateResult, AsyncActionState, CancellationHandle, ProgressState, SafeUiError,
     evaluate_repair_approval,
 };
-pub use trust::{RepairPathsConfig, TrustStoreConfig};
+pub use trust::{RepairPathsConfig, TrustStoreConfig, validate_trust_override_files};

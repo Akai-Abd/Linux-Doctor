@@ -278,7 +278,9 @@ FocusScope {
                     visible: shell.isScanning || shell.isRepairing
                     implicitWidth: 16
                     implicitHeight: 16
-                    Accessible.name: shell.isRepairing ? qsTr("Repair in progress") : qsTr("Scan in progress")
+                    Accessible.role: Accessible.Indicator
+                    Accessible.ignored: !running
+                    Accessible.name: shell.isRepairing ? qsTr("Repair in progress") : (shell.isScanning ? qsTr("Scan in progress") : "")
                 }
 
                 Label {
