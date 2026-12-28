@@ -116,7 +116,7 @@ Phase 2 deepens those collectors and adds `HardwareCollector`, `PackagesCollecto
 ### 5.3 Partial-Failure & Honesty Evidence Convention
 - A collector returns `Err(AppError)` only for invalid invocation (`timeout_ms == 0`) or unrecoverable collector-wide failure.
 - For individual missing files/tools/permissions inside multi-source collectors, emit explicit `Evidence`:
-  - Status vocabulary: `"available"`, `"not_detected"`, `"tool_missing"`, `"permission_denied"`, `"driver_failure"`, `"hardware_failure"`, `"unsupported"`, `"timed_out"`, `"failed"`.
+  - Status vocabulary: `"available"`, `"not_detected"`, `"tool_missing"`, `"permission_denied"`, `"driver_failure_candidate"`, `"hardware_failure"`, `"unsupported"`, `"timed_out"`, `"failed"`.
   - Redaction: mark raw/sensitive local log snippets `RedactionLevel::LocalOnly` (never `Public`); pass all command/journal/config strings through `ld_config::redact_text`.
   - Never fabricate values (`0`, `"ok"`, `"healthy"`) for unreadable or missing metrics.
 
@@ -175,7 +175,7 @@ Existing files `crates/ld-collectors/src/lib.rs` and `system_collectors.rs` rema
 
 - **`hardware.rs` — `HardwareCollector`** (`id = "system.hardware"`, `DiagnosticCategory::System`):
   - Reads bounded sysfs/procfs beneath `root`: motherboard/vendor/BIOS (`/sys/class/dmi/id/{sys_vendor,product_name,board_vendor,board_name,bios_version}` — **explicitly excludes serial numbers, UUIDs, asset tags**), PCI devices (`/sys/bus/pci/devices/*/{vendor,device,class,driver}` symlink basename), USB devices (`/sys/bus/usb/devices/*/{idVendor,idProduct,product}`), battery/power supply (`/sys/class/power_supply/*/{type,status,capacity,cycle_count}`), thermal/fan hwmon sensors (`/sys/class/hwmon/hwmon*/{name,temp*_input,fan*_input}`), and device class presence summaries (audio, net, bluetooth, input, video/camera, display/drm, storage).
-  - Distinguishes absent directory (`not_detected`), `EACCES`/`EPERM` (`permission_denied`), unbound PCI/DRM device (`driver_failure` candidate), and readable state (`available`).
+  - Distinguishes absent directory (`not_detected`), `EACCES`/`EPERM` (`permission_denied`), unbound PCI/DRM device (`driver_failure_candidate`), and readable state (`available`).
 - **`cpu_memory.rs` — `CpuMemoryCollector`** (`id = "system.cpu_memory"`, `DiagnosticCategory::CpuMemory`):
   - Preserves `parse_cpuinfo`, `parse_meminfo`, `CpuInfo`, `MemoryInfo`, and all existing keys (`cpu.model`, `cpu.logical_cores`, `memory.total_bytes`, `memory.available_bytes`, `memory.swap_total_bytes`, `memory.swap_free_bytes`).
   - Adds: `cpu.load_avg_{1m,5m,15m}` (`/proc/loadavg`), `cpu.scaling_governor` & `cpu.freq_khz` (`/sys/devices/system/cpu/cpu0/cpufreq/*`), `cpu.pressure_some_avg10` & `memory.pressure_some_avg10` (`/proc/pressure/{cpu,memory}`), `memory.zram_devices` (`/sys/block/zram*`), `cpu.thermal_throttle_events` (`/sys/devices/system/cpu/cpu*/thermal_throttle/*` where readable), `memory.oom_killer_events` (bounded count only when `journalctl` / `/proc` evidence is readable; `permission_denied` otherwise), and `memory.physical_ram_health_proven = false`.

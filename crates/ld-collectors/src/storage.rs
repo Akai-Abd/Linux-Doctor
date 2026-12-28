@@ -479,7 +479,7 @@ fn read_block_devices(root: &Path, max_bytes: usize) -> BlockDeviceInfo {
                     let dm_name = read_optional_trimmed(&path.join("dm/name"), max_bytes)
                         .ok()
                         .flatten()
-                        .map_or_else(|| name.clone(), |raw| redact_text(&raw).0);
+                        .map_or_else(|| name.clone(), |raw| redact_uuids(&redact_text(&raw).0));
                     lvm_devices.push(dm_name);
                 } else if uuid.starts_with("CRYPT-") {
                     luks_detected = true;
@@ -827,22 +827,70 @@ fn classify_smart_output(output: &ProbeOutput, is_nvme: bool) -> &'static str {
     }
 }
 
-fn aggregate_smart_statuses(statuses: &[&'static str]) -> &'static str {
-    if statuses.contains(&"hardware_failure") {
-        "hardware_failure"
-    } else if statuses.contains(&"available") {
-        "available"
-    } else if statuses.contains(&"permission_denied") {
-        "permission_denied"
-    } else if statuses.contains(&"timed_out") {
-        "timed_out"
-    } else if statuses.contains(&"failed") {
-        "failed"
-    } else if statuses.contains(&"tool_missing") {
-        "tool_missing"
-    } else {
-        "not_detected"
+fn smart_status_rank(status: &str) -> (&'static str, u8) {
+    match status {
+        "hardware_failure" => ("hardware_failure", 7),
+        "permission_denied" => ("permission_denied", 6),
+        "timed_out" => ("timed_out", 5),
+        "failed" => ("failed", 4),
+        "tool_missing" => ("tool_missing", 3),
+        "available" => ("available", 1),
+        "not_detected" => ("not_detected", 0),
+        // "unavailable" and any unexpected status share rank 2.
+        _ => ("unavailable", 2),
     }
+}
+
+fn aggregate_smart_statuses(statuses: &[&'static str]) -> &'static str {
+    statuses
+        .iter()
+        .map(|status| smart_status_rank(status))
+        .max_by_key(|(_, rank)| *rank)
+        .map_or("not_detected", |(canonical, _)| canonical)
+}
+
+fn is_uuid_at(bytes: &[u8], start: usize) -> bool {
+    const UUID_LEN: usize = 36;
+    if start + UUID_LEN > bytes.len() {
+        return false;
+    }
+    if start > 0 && bytes[start - 1].is_ascii_hexdigit() {
+        return false;
+    }
+    if start + UUID_LEN < bytes.len() && bytes[start + UUID_LEN].is_ascii_hexdigit() {
+        return false;
+    }
+    for (offset, &byte) in bytes[start..start + UUID_LEN].iter().enumerate() {
+        if matches!(offset, 8 | 13 | 18 | 23) {
+            if byte != b'-' {
+                return false;
+            }
+        } else if !byte.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn redact_uuids(input: &str) -> String {
+    const UUID_LEN: usize = 36;
+    let bytes = input.as_bytes();
+    if bytes.len() < UUID_LEN {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if is_uuid_at(bytes, index) {
+            out.push_str("[UUID]");
+            index += UUID_LEN;
+        } else {
+            let ch = input[index..].chars().next().expect("valid UTF-8 boundary");
+            out.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn is_kernel_io_error(line: &str) -> bool {
@@ -904,4 +952,65 @@ fn unescape_mount_field(field: &str) -> String {
         .replace("\\011", "\t")
         .replace("\\012", "\n")
         .replace("\\134", "\\")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggregate_smart_statuses_ranks_blind_spots_ahead_of_available() {
+        assert_eq!(aggregate_smart_statuses(&[]), "not_detected");
+        assert_eq!(aggregate_smart_statuses(&["not_detected"]), "not_detected");
+        assert_eq!(
+            aggregate_smart_statuses(&["available", "not_detected"]),
+            "available"
+        );
+        assert_eq!(
+            aggregate_smart_statuses(&["available", "unavailable"]),
+            "unavailable"
+        );
+        assert_eq!(
+            aggregate_smart_statuses(&["available", "unknown_state"]),
+            "unavailable"
+        );
+        assert_eq!(aggregate_smart_statuses(&["unknown_state"]), "unavailable");
+        assert_eq!(
+            aggregate_smart_statuses(&["tool_missing", "unavailable", "available"]),
+            "tool_missing"
+        );
+        assert_eq!(
+            aggregate_smart_statuses(&["failed", "tool_missing", "available"]),
+            "failed"
+        );
+        assert_eq!(
+            aggregate_smart_statuses(&["timed_out", "failed", "available"]),
+            "timed_out"
+        );
+        assert_eq!(
+            aggregate_smart_statuses(&["permission_denied", "timed_out", "available"]),
+            "permission_denied"
+        );
+        assert_eq!(
+            aggregate_smart_statuses(&["hardware_failure", "permission_denied", "available"]),
+            "hardware_failure"
+        );
+    }
+
+    #[test]
+    fn redact_uuids_masks_hyphenated_uuids_case_insensitively() {
+        assert_eq!(
+            redact_uuids("vg0-luks-12345678-1234-1234-1234-123456789abc"),
+            "vg0-luks-[UUID]"
+        );
+        assert_eq!(
+            redact_uuids("pv-ABCDEF01-2345-6789-ABCD-EF0123456789-data"),
+            "pv-[UUID]-data"
+        );
+        assert_eq!(
+            redact_uuids("a12345678-1234-1234-1234-123456789abc"),
+            "a12345678-1234-1234-1234-123456789abc"
+        );
+        assert_eq!(redact_uuids("vg0-root"), "vg0-root");
+    }
 }

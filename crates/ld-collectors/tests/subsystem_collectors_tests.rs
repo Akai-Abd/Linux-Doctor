@@ -979,3 +979,81 @@ async fn gpu_collector_reports_hybrid_connectors_edid_count_and_probes_without_s
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::CapabilityUnavailable);
 }
+
+fn is_running_as_root() -> bool {
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("Uid:")
+                    .and_then(|rest| rest.split_whitespace().nth(1))
+                    .map(|euid| euid == "0")
+            })
+        })
+        .unwrap_or(false)
+}
+
+#[tokio::test]
+async fn gpu_collector_preserves_sibling_card_and_connectors_on_card_permission_denied() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if is_running_as_root() {
+        return;
+    }
+
+    let root = TempRoot::new("gpu-card-denied");
+    root.write(
+        "sys/class/drm/card0/device/uevent",
+        "DRIVER=i915\nPCI_CLASS=30000\n",
+    );
+    root.write("sys/class/drm/card0/device/vendor", "0x8086\n");
+    root.write("sys/class/drm/card0/device/device", "0x9a49\n");
+    root.write("sys/class/drm/card0/device/class", "0x030000\n");
+    root.write(
+        "sys/class/drm/card1/device/uevent",
+        "DRIVER=nvidia\nPCI_CLASS=30200\n",
+    );
+    root.write("sys/class/drm/card1/device/vendor", "0x10de\n");
+    root.write("sys/class/drm/card1/device/device", "0x25a0\n");
+    root.write("sys/class/drm/card1/device/class", "0x030200\n");
+    root.write("sys/class/drm/card0-eDP-1/status", "connected\n");
+    root.write("sys/class/drm/card0-eDP-1/modes", "1920x1080\n");
+    root.write_bytes("sys/class/drm/card0-eDP-1/edid", &[0x5a; 128]);
+
+    let denied_uevent = root.0.join("sys/class/drm/card1/device/uevent");
+    fs::set_permissions(&denied_uevent, fs::Permissions::from_mode(0o000)).unwrap();
+
+    let evidence = GpuCollector::with_root(&root.0, 64 * 1024)
+        .collect(&req(DiagnosticCategory::GpuDisplay, false), &ctx(false))
+        .await
+        .unwrap();
+
+    let _ = fs::set_permissions(&denied_uevent, fs::Permissions::from_mode(0o644));
+
+    assert_eq!(find_evidence(&evidence, "gpu.device_count").value, 2);
+    assert_eq!(find_evidence(&evidence, "gpu.unbound_card_count").value, 0);
+    assert_eq!(
+        find_evidence(&evidence, "gpu.drivers_bound").value,
+        json!(["i915"])
+    );
+    let devices = find_evidence(&evidence, "gpu.devices")
+        .value
+        .as_array()
+        .unwrap();
+    let card0 = devices.iter().find(|d| d["card"] == "card0").unwrap();
+    let card1 = devices.iter().find(|d| d["card"] == "card1").unwrap();
+    assert_eq!(card0["driver"], "i915");
+    assert_eq!(card0["driver_status"], "available");
+    assert!(card1["driver"].is_null());
+    assert_eq!(card1["driver_status"], "permission_denied");
+    let connectors = find_evidence(&evidence, "display.connectors")
+        .value
+        .as_array()
+        .unwrap();
+    assert_eq!(connectors.len(), 1);
+    assert_eq!(connectors[0]["name"], "card0-eDP-1");
+    assert_eq!(
+        find_evidence(&evidence, "display.edid_present_count").value,
+        1
+    );
+}

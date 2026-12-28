@@ -346,13 +346,18 @@ fn read_drm_sysfs(root: &Path, max_bytes: usize) -> Result<DrmSnapshot, AppError
         if is_drm_card_name(&name) {
             device_count += 1;
             let device_dir = path.join("device");
-            let driver = read_card_driver(&device_dir, max_bytes)?;
-            match &driver {
-                Some(drv) => {
+            let (driver, driver_status) = match read_card_driver(&device_dir, max_bytes) {
+                CardDriverState::Bound(drv) => {
                     drivers.insert(drv.clone());
+                    (Some(drv), "available")
                 }
-                None => unbound_card_count += 1,
-            }
+                CardDriverState::Unbound => {
+                    unbound_card_count += 1;
+                    (None, "unbound")
+                }
+                CardDriverState::PermissionDenied => (None, "permission_denied"),
+                CardDriverState::Failed => (None, "failed"),
+            };
             let vendor_id = read_optional_trimmed(&device_dir.join("vendor"), max_bytes)
                 .ok()
                 .flatten();
@@ -370,35 +375,15 @@ fn read_drm_sysfs(root: &Path, max_bytes: usize) -> Result<DrmSnapshot, AppError
                 "vendor_id": vendor_id,
                 "device_id": device_id,
                 "driver": driver,
+                "driver_status": driver_status,
                 "pci_class": pci_class,
             }));
         } else if is_drm_connector_name(&name) {
-            let status = read_optional_trimmed(&path.join("status"), max_bytes)
-                .ok()
-                .flatten();
-            let modes = read_optional_trimmed(&path.join("modes"), max_bytes)
-                .ok()
-                .flatten()
-                .map(|raw| {
-                    raw.lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .take(MAX_CONNECTOR_MODES)
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            // Inspect EDID file size only; never read or emit raw EDID bytes.
-            if fs::metadata(path.join("edid"))
-                .is_ok_and(|meta| meta.is_file() && meta.len() >= MIN_EDID_BYTES)
-            {
+            let (connector, has_edid) = read_drm_connector(&name, &path, max_bytes);
+            if has_edid {
                 edid_present_count += 1;
             }
-            connectors.push(json!({
-                "name": name,
-                "status": status,
-                "modes": modes,
-            }));
+            connectors.push(connector);
         }
     }
 
@@ -413,17 +398,57 @@ fn read_drm_sysfs(root: &Path, max_bytes: usize) -> Result<DrmSnapshot, AppError
     })
 }
 
-fn read_card_driver(device_dir: &Path, max_bytes: usize) -> Result<Option<String>, AppError> {
+fn read_drm_connector(name: &str, path: &Path, max_bytes: usize) -> (Value, bool) {
+    let status = read_optional_trimmed(&path.join("status"), max_bytes)
+        .ok()
+        .flatten();
+    let modes = read_optional_trimmed(&path.join("modes"), max_bytes)
+        .ok()
+        .flatten()
+        .map(|raw| {
+            raw.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .take(MAX_CONNECTOR_MODES)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    // Inspect EDID file size only; never read or emit raw EDID bytes.
+    let has_edid = fs::metadata(path.join("edid"))
+        .is_ok_and(|meta| meta.is_file() && meta.len() >= MIN_EDID_BYTES);
+    (
+        json!({
+            "name": name,
+            "status": status,
+            "modes": modes,
+        }),
+        has_edid,
+    )
+}
+
+enum CardDriverState {
+    Bound(String),
+    Unbound,
+    PermissionDenied,
+    Failed,
+}
+
+fn read_card_driver(device_dir: &Path, max_bytes: usize) -> CardDriverState {
     match read_bounded_file(&device_dir.join("uevent"), max_bytes) {
-        Ok(uevent) => Ok(uevent
+        Ok(uevent) => match uevent
             .lines()
             .find_map(|l| l.strip_prefix("DRIVER="))
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_owned)),
-        Err(err) if err.code == ErrorCode::PermissionDenied => Err(err),
-        Err(err) if err.code == ErrorCode::NotFound => Ok(None),
-        Err(err) => Err(err),
+            .map(str::to_owned)
+        {
+            Some(name) => CardDriverState::Bound(name),
+            None => CardDriverState::Unbound,
+        },
+        Err(err) if err.code == ErrorCode::PermissionDenied => CardDriverState::PermissionDenied,
+        Err(err) if err.code == ErrorCode::NotFound => CardDriverState::Unbound,
+        Err(_) => CardDriverState::Failed,
     }
 }
 

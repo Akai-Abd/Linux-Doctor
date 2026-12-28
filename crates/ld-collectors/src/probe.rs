@@ -566,6 +566,9 @@ pub(crate) fn run_command_bounded(
 
     let mut child = match Command::new(program)
         .args(args)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env_remove("LANGUAGE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -720,10 +723,51 @@ fn wait_with_timeout(child: &mut Child, started: Instant, timeout: Duration) -> 
 mod tests {
     use super::*;
     use std::fs;
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard(PathBuf);
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run_with_optional_version_retrying_busy(
+        program: &str,
+        args: &[String],
+        timeout: Duration,
+        max_output_bytes: usize,
+        capture_version_args: Option<&[&str]>,
+    ) -> ProbeOutput {
+        const MAX_ATTEMPTS: usize = 5;
+        let mut last = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            let output = run_with_optional_version(
+                program,
+                args,
+                timeout,
+                max_output_bytes,
+                capture_version_args,
+            );
+            let is_busy = output.status == ProbeStatus::Failed
+                && output
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("Text file busy") || r.contains("os error 26"));
+            if !is_busy || attempt + 1 == MAX_ATTEMPTS {
+                return output;
+            }
+            last = Some(output);
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        last.expect("at least one attempt ran")
+    }
 
     fn first_existing(candidates: &[&'static str]) -> &'static str {
         candidates
@@ -814,24 +858,80 @@ mod tests {
     }
 
     #[test]
+    fn run_command_bounded_pins_c_locale_and_removes_language() {
+        if std::env::var_os("LD_TEST_LOCALE_CHILD").is_some() {
+            let env_bin = first_existing(&["/usr/bin/env", "/bin/env"]);
+            let out = run_command_bounded(
+                env_bin,
+                &[],
+                Duration::from_secs(2),
+                DEFAULT_MAX_PROBE_OUTPUT_BYTES,
+            );
+            assert_eq!(out.status, ProbeStatus::Ok);
+            let lines: Vec<&str> = out.stdout.lines().collect();
+            assert!(
+                lines.contains(&"LC_ALL=C"),
+                "expected LC_ALL=C in child env, got: {}",
+                out.stdout
+            );
+            assert!(
+                lines.contains(&"LANG=C"),
+                "expected LANG=C in child env, got: {}",
+                out.stdout
+            );
+            assert!(
+                lines.iter().all(|line| !line.starts_with("LANGUAGE=")),
+                "expected LANGUAGE to be removed in child env, got: {}",
+                out.stdout
+            );
+            return;
+        }
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "probe::tests::run_command_bounded_pins_c_locale_and_removes_language",
+            ])
+            .env("LD_TEST_LOCALE_CHILD", "1")
+            .env("LC_ALL", "fr_FR.UTF-8")
+            .env("LANG", "fr_FR.UTF-8")
+            .env("LANGUAGE", "fr:de")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "locale child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn run_with_optional_version_skips_after_timeout_and_respects_remaining_budget() {
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("ld-probe-ver-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("probe.sh");
-        let count_file = dir.join("count");
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("ld-probe-ver-{}-{seq}", std::process::id())),
+        );
+        fs::create_dir_all(&dir.0).unwrap();
+        let script_tmp = dir.0.join("probe.sh.tmp");
+        let script = dir.0.join("probe.sh");
+        let count_file = dir.0.join("count");
         let body = format!(
             "#!/bin/sh\necho x >> '{}'\nif [ \"$1\" = \"--version\" ]; then\n  exec sleep \"$2\"\nelse\n  exec sleep \"$1\"\nfi\n",
             count_file.display()
         );
-        fs::write(&script, body).unwrap();
-        let mut perms = fs::metadata(&script).unwrap().permissions();
+        let mut file = fs::File::create(&script_tmp).unwrap();
+        file.write_all(body.as_bytes()).unwrap();
+        file.sync_all().unwrap();
+        let mut perms = file.metadata().unwrap().permissions();
         perms.set_mode(0o755);
-        fs::set_permissions(&script, perms).unwrap();
+        file.set_permissions(perms).unwrap();
+        drop(file);
+        fs::rename(&script_tmp, &script).unwrap();
 
         // Primary times out -> version capture must not run at all.
         let started = Instant::now();
-        let timed_out = run_with_optional_version(
+        let timed_out = run_with_optional_version_retrying_busy(
             script.to_str().unwrap(),
             &["2".to_owned()],
             Duration::from_millis(80),
@@ -847,7 +947,7 @@ mod tests {
         // by remaining budget rather than getting a fresh 2s timeout.
         fs::write(&count_file, "").unwrap();
         let started = Instant::now();
-        let capped = run_with_optional_version(
+        let capped = run_with_optional_version_retrying_busy(
             script.to_str().unwrap(),
             &["0.1".to_owned()],
             Duration::from_millis(220),
@@ -855,7 +955,6 @@ mod tests {
             Some(&["--version", "1"]),
         );
         let elapsed = started.elapsed();
-        let _ = fs::remove_dir_all(&dir);
         assert_eq!(capped.status, ProbeStatus::Ok);
         assert_eq!(capped.tool_version, None);
         assert!(

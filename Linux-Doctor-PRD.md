@@ -143,7 +143,7 @@ later capability.
 
 ### 5.3 Hardware Doctor --- P0/P1
 
-> **Phase 2 status (2026-12-28):** Read-only `HardwareCollector` (`system.hardware`) collects allowlisted DMI attributes (excluding serials/UUIDs/asset tags), PCI, USB, power supply, hwmon, and device class summaries from `sysfs`.
+> **Phase 2 status (2026-12-28):** Read-only `HardwareCollector` (`system.hardware`) collects allowlisted DMI attributes (excluding serials/UUIDs/asset tags), PCI (marking unbound devices as `"driver_failure_candidate"`), USB, power supply, hwmon, and device class summaries from `sysfs`.
 
 Inventory and diagnostics for: - CPU, cores, threads, frequency, and
 load - RAM capacity, use, pressure, and available error evidence - GPU
@@ -177,7 +177,7 @@ Provide links to the relevant subsystem diagnostics.
 
 ### 5.5 GPU and graphics diagnostics --- P1
 
-> **Phase 2 status (2026-12-28):** Read-only `GpuCollector` (`system.gpu`) and `GpuDriverRule` (`gpu.driver.status`) collect DRM devices, drivers, hybrid markers, session type, connector/EDID presence, and optional bounded `vulkaninfo`/`glxinfo`/`xrandr` probes while always emitting `gpu.driver_switch_performed = false`.
+> **Phase 2 status (2026-12-28):** Read-only `GpuCollector` (`system.gpu`) and `GpuDriverRule` (`gpu.driver.status`) collect DRM devices (handling per-card `uevent` `PermissionDenied`/read failures non-fatally via `driver_status` without inflating `gpu.unbound_card_count` or dropping sibling cards/connectors), drivers, hybrid markers, session type, connector/EDID presence, and optional bounded `vulkaninfo`/`glxinfo`/`xrandr` probes while always emitting `gpu.driver_switch_performed = false`.
 
 Support common NVIDIA, AMD, and Intel configurations. - Identify GPU and
 active driver. - Inspect kernel module and firmware status. - Check
@@ -212,7 +212,7 @@ guidance.
 
 ### 5.8 Storage Doctor --- P0
 
-> **Phase 2 status (2026-12-28):** Read-only `StorageCollector` (`system.storage`), `check_filesystem_repair_preconditions`, `MountedFilesystemRepairRefusalRule` (`storage.fs.mounted_repair_refused`), and `StorageHealthRule` (`storage.health.summary`) collect mounts, block devices, complex layout markers, optional bounded SMART/journal probes, and refuse online repair guidance on mounted filesystems.
+> **Phase 2 status (2026-12-28):** Read-only `StorageCollector` (`system.storage`), `check_filesystem_repair_preconditions`, `MountedFilesystemRepairRefusalRule` (`storage.fs.mounted_repair_refused`), and `StorageHealthRule` (`storage.health.summary`) collect mounts, block devices, complex layout markers (UUID-redacting `LVM-` `dm/name` values), optional bounded `LC_ALL=C`-pinned SMART/journal probes (ranking blind spots ahead of `"available"` on `storage.smart_status`), and refuse online repair guidance on mounted filesystems.
 
 -   Inventory disks, partitions, filesystems, mounts, and free space.
 -   Report inode exhaustion, read-only mounts, and I/O errors.

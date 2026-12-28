@@ -253,7 +253,7 @@ fn collect_pci(
                 "vendor": vendor,
                 "device": device,
                 "class": class,
-                "status": "driver_failure",
+                "status": "driver_failure_candidate",
             }));
         }
     }

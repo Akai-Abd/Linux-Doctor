@@ -306,7 +306,7 @@ async fn hardware_collector_reads_safe_dmi_and_never_emits_serials_or_uuids() {
         .unwrap();
     assert_eq!(unbound.len(), 1);
     assert_eq!(unbound[0]["slot"], "0000:01:00.0");
-    assert_eq!(unbound[0]["status"], "driver_failure");
+    assert_eq!(unbound[0]["status"], "driver_failure_candidate");
 
     assert_hardware_peripherals(&evidence);
 }
@@ -879,6 +879,26 @@ async fn storage_collector_does_not_classify_non_lvm_dm_as_lvm() {
 }
 
 #[tokio::test]
+async fn storage_collector_redacts_uuids_in_lvm_dm_names() {
+    let root = TempRoot::new("storage-lvm-uuid");
+    root.write("proc/mounts", "/dev/sda1 / ext4 rw 0 0\n");
+    root.write(
+        "sys/block/dm-0/dm/name",
+        "vg0-luks-12345678-1234-1234-1234-123456789abc\n",
+    );
+    root.write("sys/block/dm-0/dm/uuid", "LVM-aaaa1111bbbb2222\n");
+
+    let evidence = StorageCollector::with_root(&root.0, 64 * 1024)
+        .collect(&req(DiagnosticCategory::Storage), &ctx())
+        .await
+        .unwrap();
+    let layouts = &find_ev(&evidence, "storage.complex_layouts").value;
+    assert_eq!(layouts["lvm_devices"], json!(["vg0-luks-[UUID]"]));
+    let serialized = serde_json::to_string(layouts).unwrap();
+    assert!(!serialized.contains("12345678-1234-1234-1234-123456789abc"));
+}
+
+#[tokio::test]
 async fn audio_collector_prefers_max_bluetooth_count_without_double_counting() {
     let root = TempRoot::new("audio-bt-max");
     seed_audio_fixture(&root);
@@ -993,6 +1013,75 @@ async fn storage_collector_handles_smart_ok_permission_denied_and_failure() {
         .unwrap();
     assert_eq!(
         find_ev(&ev_fail, "storage.smart_status").value,
+        "hardware_failure"
+    );
+}
+
+#[tokio::test]
+async fn storage_collector_ranks_smart_blind_spots_over_available() {
+    let root = TempRoot::new("storage-smart-precedence");
+    let _ = seed_storage_fixture(&root);
+    root.write("usr/sbin/smartctl", "");
+    root.write("usr/sbin/nvme", "");
+
+    // Mixed available + permission_denied must surface the blind spot instead of "available".
+    let mixed_denied_runner = Arc::new(MockProbeRunner::new(vec![
+        (
+            "/usr/sbin/smartctl".to_owned(),
+            probe_ok(r#"{"smart_status":{"passed":true}}"#),
+        ),
+        (
+            "/usr/sbin/nvme".to_owned(),
+            probe_status(
+                ProbeStatus::PermissionDenied,
+                None,
+                "Permission denied",
+                "Requires NVMe read access.",
+            ),
+        ),
+    ]));
+    let ev_mixed_denied =
+        StorageCollector::with_probe_runner(&root.0, 64 * 1024, mixed_denied_runner)
+            .collect(&req(DiagnosticCategory::Storage), &ctx())
+            .await
+            .unwrap();
+    assert_eq!(
+        find_ev(&ev_mixed_denied, "storage.smart_status").value,
+        "permission_denied"
+    );
+
+    // hardware_failure still takes precedence over permission_denied and available.
+    let fail_over_denied_runner = Arc::new(MockProbeRunner::new(vec![
+        (
+            "/usr/sbin/smartctl".to_owned(),
+            ProbeOutput {
+                status: ProbeStatus::NonZeroExit,
+                exit_code: Some(8),
+                stdout: r#"{"smart_status":{"passed":false}}"#.to_owned(),
+                stderr: String::new(),
+                truncated: false,
+                duration_ms: 4,
+                tool_version: None,
+                reason: Some("SMART overall-health failed.".to_owned()),
+            },
+        ),
+        (
+            "/usr/sbin/nvme".to_owned(),
+            probe_status(
+                ProbeStatus::PermissionDenied,
+                None,
+                "Permission denied",
+                "Requires NVMe read access.",
+            ),
+        ),
+    ]));
+    let ev_fail_over_denied =
+        StorageCollector::with_probe_runner(&root.0, 64 * 1024, fail_over_denied_runner)
+            .collect(&req(DiagnosticCategory::Storage), &ctx())
+            .await
+            .unwrap();
+    assert_eq!(
+        find_ev(&ev_fail_over_denied, "storage.smart_status").value,
         "hardware_failure"
     );
 }
