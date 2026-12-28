@@ -536,12 +536,18 @@ assert dump_finding_ids == baseline["finding_ids"], (
 print(f"{label}_DB ok: scan_id={baseline['scan_id']} findings={len(dump_finding_ids)}")
 PY
 
+BEFORE_STATE="$(systemctl show -p ActiveState --value linux-doctor-agent.service)"
+test "$BEFORE_STATE" = "inactive"
+
 CALL_OUT="$(sudo -u ldtest busctl --json=short call \
   org.linuxdoctor.Agent1 \
   /org/linuxdoctor/Agent1 \
   org.linuxdoctor.Agent1 \
   GetAgentInfo \
   s "{\"protocol_version\":1,\"request_id\":\"${REQ_ID}\",\"payload\":{}}")"
+
+AFTER_STATE="$(systemctl show -p ActiveState --value linux-doctor-agent.service)"
+test "$AFTER_STATE" = "active"
 
 python3 - "$CALL_OUT" "$REQ_ID" "$LABEL" <<'PY'
 import json, sys
@@ -555,7 +561,7 @@ assert (resp.get("data") or {}).get("protocol_version") == 1, f"{label}: bad pro
 print(f"{label}_DBUS ok: protocol_version=1 agent_version={resp['data'].get('agent_version')}")
 PY
 
-echo "$LABEL PASS version=$EXPECTED_VER db_sha256=$DB_SHA"
+echo "$LABEL PASS version=$EXPECTED_VER before_state=$BEFORE_STATE after_state=$AFTER_STATE db_sha256=$DB_SHA"
 CHECK_STATE
 }
 
@@ -564,7 +570,7 @@ ssh_vm bash -s -- "$AGENT_V2_REMOTE" "$DESKTOP_V2_REMOTE" <<'R4_INSTALL'
 set -euo pipefail
 sudo dpkg -i "$1" "$2"
 # Stop any previously activated instance so GetAgentInfo verifies fresh activation.
-sudo systemctl stop linux-doctor-agent.service >/dev/null 2>&1 || true
+sudo systemctl stop linux-doctor-agent.service
 R4_INSTALL
 verify_db_and_agent "R4" "$VER_AGENT_V2" "vm-release-r4"
 
@@ -572,7 +578,7 @@ echo "==> Running R5: Rollback / downgrade V2 ($VER_AGENT_V2) -> V1 ($VER_AGENT_
 ssh_vm bash -s -- "$AGENT_V1_REMOTE" "$DESKTOP_V1_REMOTE" <<'R5_INSTALL'
 set -euo pipefail
 sudo dpkg -i --force-downgrade "$1" "$2"
-sudo systemctl stop linux-doctor-agent.service >/dev/null 2>&1 || true
+sudo systemctl stop linux-doctor-agent.service
 R5_INSTALL
 verify_db_and_agent "R5" "$VER_AGENT_V1" "vm-release-r5"
 
