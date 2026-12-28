@@ -712,6 +712,90 @@ fn qml_approval_gating_frame_layouts_and_signals_are_honest() {
     );
 }
 
+#[test]
+fn qml_feedback_wiring_non_eager_nav_and_mnemonic_escaping() {
+    let qml_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/qml");
+
+    let main_qml = fs::read_to_string(qml_root.join("Main.qml")).unwrap();
+    for needle in [
+        "bridge.is_scanning",
+        "bridge.status_message",
+        "bridge.search_results_json",
+        "bridge.report_preview_json",
+        "bridge.approval_message",
+        "onError_occurred",
+        "onDismissErrorRequested",
+        "onClearSearchResultsRequested",
+    ] {
+        assert!(
+            main_qml.contains(needle),
+            "Main.qml must bind '{needle}'"
+        );
+    }
+
+    let app_shell = fs::read_to_string(qml_root.join("AppShell.qml")).unwrap();
+    assert!(
+        !app_shell.contains("; shell.navigateRequested(\"finding_detail\")"),
+        "AppShell.qml must not navigate eagerly to finding_detail"
+    );
+    assert!(
+        !app_shell.contains("; shell.navigateRequested(\"repair_progress\")"),
+        "AppShell.qml must not navigate eagerly to repair_progress"
+    );
+    for needle in [
+        "property bool isScanning",
+        "property string statusMessage",
+        "property var searchResults",
+        "property var reportPreview",
+        "property string approvalMessage",
+        "property string errorMessage",
+        "signal dismissErrorRequested()",
+        "signal clearSearchResultsRequested()",
+        "Layout.leftMargin: 16",
+        "Layout.rightMargin: 16",
+        "Layout.topMargin: 12",
+        "Layout.bottomMargin: 12",
+    ] {
+        assert!(
+            app_shell.contains(needle),
+            "AppShell.qml must contain '{needle}'"
+        );
+    }
+
+    let nav_rail = fs::read_to_string(qml_root.join("components/NavigationRail.qml")).unwrap();
+    assert!(
+        nav_rail.contains(".replace(/&/g, \"&&\")"),
+        "NavigationRail.qml must escape '&' mnemonics as '&&'"
+    );
+
+    let header_bar = fs::read_to_string(qml_root.join("components/HeaderBar.qml")).unwrap();
+    assert!(
+        header_bar.contains("Layout.preferredWidth: 320"),
+        "HeaderBar.qml must widen GlobalSearch to 320px"
+    );
+
+    let scan_controls = fs::read_to_string(qml_root.join("components/ScanControls.qml")).unwrap();
+    assert!(scan_controls.contains("property bool isScanning: false"));
+    assert!(scan_controls.contains("enabled: !controls.isScanning"));
+
+    let overview_page = fs::read_to_string(qml_root.join("pages/OverviewPage.qml")).unwrap();
+    assert!(overview_page.contains("property bool isScanning: false"));
+    assert!(overview_page.contains("enabled: !page.isScanning"));
+
+    let diagnostics_page = fs::read_to_string(qml_root.join("pages/DiagnosticsPage.qml")).unwrap();
+    assert!(diagnostics_page.contains("property bool isScanning: false"));
+    assert!(diagnostics_page.contains("readonly property bool scanActive:"));
+
+    let reports_page = fs::read_to_string(qml_root.join("pages/ReportsPage.qml")).unwrap();
+    assert!(reports_page.contains("property var reportPreview"));
+    assert!(reports_page.contains("JSON.stringify(page.reportPreview, null, 2)"));
+
+    let repair_review_page =
+        fs::read_to_string(qml_root.join("pages/RepairReviewPage.qml")).unwrap();
+    assert!(repair_review_page.contains("property string approvalMessage"));
+    assert!(repair_review_page.contains("visible: page.approvalMessage !== \"\""));
+}
+
 fn collect_qml_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = fs::read_dir(dir)
         .unwrap()

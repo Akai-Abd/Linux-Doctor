@@ -6,6 +6,7 @@ import "../components"
 ScrollView {
     id: page
     property var viewModel: ({})
+    property bool isScanning: false
     signal runScanClicked()
     signal findingSelected(string findingId)
 
@@ -41,7 +42,8 @@ ScrollView {
         }
 
         Button {
-            text: qsTr("Run diagnostic scan")
+            text: page.isScanning ? qsTr("Scan running…") : qsTr("Run diagnostic scan")
+            enabled: !page.isScanning
             activeFocusOnTab: true
             onClicked: page.runScanClicked()
             Accessible.name: qsTr("Run diagnostic scan")

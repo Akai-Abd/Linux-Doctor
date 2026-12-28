@@ -9,6 +9,12 @@ ToolBar {
     signal notificationsClicked()
     signal settingsClicked()
 
+    onSearchQueryChanged: {
+        if (searchInput.text !== bar.searchQuery) {
+            searchInput.text = bar.searchQuery
+        }
+    }
+
     Accessible.role: Accessible.ToolBar
     Accessible.name: qsTr("Header toolbar")
     Accessible.description: qsTr("Application title, search field, notifications, and settings")
@@ -30,7 +36,8 @@ ToolBar {
         Item { Layout.fillWidth: true }
 
         GlobalSearch {
-            Layout.preferredWidth: 260
+            id: searchInput
+            Layout.preferredWidth: 320
             text: bar.searchQuery
             onQueryChanged: function(q) { bar.searchTextChanged(q) }
         }

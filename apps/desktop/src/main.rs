@@ -13,6 +13,10 @@ use std::process::ExitCode;
 
 enum Command {
     Help,
+    Gui {
+        db_path: Option<PathBuf>,
+        root: Option<PathBuf>,
+    },
     ScanOnce {
         db_path: Option<PathBuf>,
         root: Option<PathBuf>,
@@ -59,6 +63,7 @@ where
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
+            "--gui" => mode = Some("gui"),
             "--scan-once" => mode = Some("scan"),
             "--dump-snapshot" => mode = Some("dump"),
             "--correlate" => mode = Some("correlate"),
@@ -113,6 +118,7 @@ where
     }
 
     match mode {
+        Some("gui") => Ok(Command::Gui { db_path, root }),
         Some("scan") => Ok(Command::ScanOnce {
             db_path,
             root,
@@ -127,7 +133,16 @@ where
             db_path,
             root,
         }),
-        _ => Ok(Command::Help),
+        _ => {
+            #[cfg(feature = "qt")]
+            {
+                Ok(Command::Gui { db_path, root })
+            }
+            #[cfg(not(feature = "qt"))]
+            {
+                Ok(Command::Help)
+            }
+        }
     }
 }
 
@@ -147,6 +162,7 @@ fn print_usage() {
     println!("linux-doctor-desktop — unprivileged Linux Doctor desktop vertical slice");
     println!();
     println!("Usage:");
+    println!("  linux-doctor-desktop [--gui] [--db <path>] [--root <path>]");
     println!(
         "  linux-doctor-desktop --scan-once [--db <path>] [--root <path>] [--scope vertical-slice|all] [--json]"
     );
@@ -158,10 +174,8 @@ fn print_usage() {
     );
     println!("  linux-doctor-desktop --help");
     println!();
-    println!("Note: Declarative Qt 6/QML tree lives under apps/desktop/qml/, but native Qt 6/QML");
-    println!(
-        "linking and live rendering are not compiled on hosts lacking qt6-base-dev and qt6-declarative-dev."
-    );
+    println!("Note: Native Qt 6/QML GUI launch requires building ld-desktop with --features qt");
+    println!("(qt6-base-dev and qt6-declarative-dev installed).");
 }
 
 fn emit_json<T: serde::Serialize>(value: &T) -> ExitCode {
@@ -193,6 +207,21 @@ fn main() -> ExitCode {
         eprintln!(
             "Warning: linux-doctor-desktop must run unprivileged; privileged actions remain disabled."
         );
+    }
+
+    if let Command::Gui { db_path, root } = cmd {
+        #[cfg(feature = "qt")]
+        {
+            return ld_desktop::qt_bridge::run_qt_gui(db_path, root);
+        }
+        #[cfg(not(feature = "qt"))]
+        {
+            let _ = (db_path, root);
+            eprintln!(
+                "GUI mode requires building ld-desktop with --features qt (with qt6-base-dev and qt6-declarative-dev)."
+            );
+            return ExitCode::FAILURE;
+        }
     }
 
     let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -230,7 +259,7 @@ fn emit_service_result<T: serde::Serialize>(
 
 async fn run_command(cmd: Command) -> ExitCode {
     match cmd {
-        Command::Help => ExitCode::SUCCESS,
+        Command::Help | Command::Gui { .. } => ExitCode::SUCCESS,
         Command::ScanOnce {
             db_path,
             root,

@@ -6,6 +6,7 @@ import "../components"
 ScrollView {
     id: page
     property var viewModel: ({})
+    property string approvalMessage: ""
     signal proceedToProgress(bool acknowledged, string typedPhrase)
 
     Accessible.role: Accessible.Pane
@@ -34,6 +35,21 @@ ScrollView {
             requiresSeparateStep: true
             onApprovalSubmitted: function(acknowledged, typedPhrase) {
                 page.proceedToProgress(acknowledged, typedPhrase)
+            }
+        }
+
+        Frame {
+            visible: page.approvalMessage !== ""
+            Layout.fillWidth: true
+            Accessible.role: Accessible.AlertMessage
+            Accessible.name: qsTr("Repair approval feedback")
+            Accessible.description: page.approvalMessage
+            contentItem: Label {
+                text: page.approvalMessage
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+                Accessible.role: Accessible.StaticText
+                Accessible.name: page.approvalMessage
             }
         }
     }

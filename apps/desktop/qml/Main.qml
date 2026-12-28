@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import org.linuxdoctor.desktop 1.0
 
 ApplicationWindow {
     id: root
@@ -10,20 +11,65 @@ ApplicationWindow {
     minimumHeight: 640
     title: qsTr("Linux Doctor")
 
-    // Provided by the future cxx-qt bridge backed exclusively by ld-app-service DTOs.
-    property var shellViewModel: ({})
-    property string currentPage: "overview"
+    function parseJsonObject(rawJson) {
+        if (!rawJson || typeof rawJson !== "string") {
+            return ({})
+        }
+        try {
+            var parsed = JSON.parse(rawJson)
+            return (parsed && typeof parsed === "object" && !Array.isArray(parsed)) ? parsed : ({})
+        } catch (err) {
+            return ({})
+        }
+    }
 
-    Accessible.role: Accessible.Window
-    Accessible.name: qsTr("Linux Doctor Desktop")
-    Accessible.description: qsTr("Evidence-led Linux diagnostics and guided repair desktop shell")
+    property string lastErrorMessage: ""
+
+    LinuxDoctorBridge {
+        id: bridge
+        onError_occurred: function(message) {
+            root.lastErrorMessage = message
+        }
+    }
+
+    // Backed by the cxx-qt LinuxDoctorBridge over ld-app-service DTOs.
+    property var shellViewModel: root.parseJsonObject(bridge.shell_json)
+    property string currentPage: bridge.current_page
+
+    Component.onCompleted: bridge.refresh_snapshot()
 
     AppShell {
         anchors.fill: parent
         shellViewModel: root.shellViewModel
         currentPage: root.currentPage
+        isScanning: bridge.is_scanning
+        statusMessage: bridge.status_message
+        searchResults: root.parseJsonObject(bridge.search_results_json)
+        reportPreview: root.parseJsonObject(bridge.report_preview_json)
+        approvalMessage: bridge.approval_message
+        errorMessage: root.lastErrorMessage
+
+        Accessible.role: Accessible.Window
+        Accessible.name: qsTr("Linux Doctor Desktop")
+        Accessible.description: qsTr("Evidence-led Linux diagnostics and guided repair desktop shell")
+
         onNavigateRequested: function(pageId) {
-            root.currentPage = pageId
+            bridge.navigate(pageId)
         }
+        onFindingSelected: function(findingId) {
+            bridge.select_finding(findingId)
+        }
+        onRepairApprovalSubmitted: function(acknowledged, typedPhrase) {
+            bridge.submit_repair_approval(acknowledged, typedPhrase)
+        }
+        onRunScanRequested: function(categories) {
+            var csv = Array.isArray(categories) ? categories.join(",") : ""
+            bridge.run_scan(csv)
+        }
+        onCancelScanRequested: bridge.cancel_scan()
+        onExportReportRequested: bridge.export_report_preview()
+        onSearchQueryChanged: bridge.search_knowledge(searchQuery)
+        onDismissErrorRequested: root.lastErrorMessage = ""
+        onClearSearchResultsRequested: bridge.search_knowledge("")
     }
 }
