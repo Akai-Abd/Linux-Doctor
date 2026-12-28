@@ -272,7 +272,7 @@ Exact TDD §1.4 & Appendix A layout:
   Expected: FAIL.
 - [x] **Step 3: Implement `ld-knowledge`, packaging specs, SBOM, and release workflow** *(Offline-first `ld-knowledge` with pure-Rust `Ed25519SignatureVerifier`, `SqliteStorage` `KnowledgeCacheStore`, split `packaging/distro/`, and `.github/workflows/release.yml` done; live TLS HTTP client and release signing keys remain pending.)*
 - [ ] **Step 4: Run full workspace verification & release acceptance checklist (TDD §12.3, §15)**
-  Run: `cargo test --workspace && cargo test --test knowledge_and_packaging_tests` *(Passing — `163/163` tests; agent Polkit VM `T1`–`T7` PASS. Remaining: distro package install/upgrade/uninstall/rollback/offline startup VM matrix.)*
+  Run: `cargo test --workspace --all-targets && cargo test -p ld-knowledge -p privileged-agent --test knowledge_and_packaging_tests && ./scripts/build-release-bundles.sh && ./scripts/build-deb-packages.sh && ./tests/vm/run_release_vm_tests.sh && ./tests/vm/run_polkit_vm_tests.sh` *(Verified: `165/165` workspace tests across `46` targets, `knowledge_and_packaging_tests` `11/11`, byte-for-byte reproducible release bundles/CycloneDX 1.5 SBOMs & split `.deb`s, Ubuntu 24.04 LTS `.deb` VM release acceptance `R1`–`R6` PASS in `46s`, and `ed25519-dalek 3.0.0` Polkit VM `T1`–`T7` + hardening PASS in `41s`. Remaining external items: native Qt 6/QML linking & `cxx-qt` bridge pinning, live TLS HTTP client crate approval, offline Flatpak Cargo vendoring, real release GPG signing keys, and native RPM/Arch VM runs.)*
 - [x] **Step 5: Commit**
   `git add crates/ld-knowledge packaging .github tests/integration && git commit -m "build(tdd-016,tdd-018): add knowledge client, distro packaging, and signed release"`
 
