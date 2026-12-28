@@ -149,7 +149,8 @@ impl Collector for AudioCollector {
         let pactl_state = self
             .collect_pactl(scan_id, observed_at, started, ctx.timeout_ms, &mut records)
             .await;
-        let bluetooth_card_count = alsa_bt_count.saturating_add(pactl_state.bluetooth_cards);
+        // Avoid double-counting Bluetooth devices exposed in both ALSA and pactl.
+        let bluetooth_card_count = alsa_bt_count.max(pactl_state.bluetooth_cards);
         let pipewire_available = self
             .collect_pw_cli(
                 pactl_state.server_is_pipewire,

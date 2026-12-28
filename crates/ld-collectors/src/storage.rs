@@ -65,6 +65,13 @@ pub fn check_filesystem_repair_preconditions(
             reason: "Target mountpoint is empty or not an absolute path.".to_owned(),
         };
     }
+    if has_relative_path_segment(trimmed) {
+        return FilesystemRepairPrecondition::Unknown {
+            reason:
+                "Target mountpoint contains '.' or '..' segments; mount state could not be verified safely."
+                    .to_owned(),
+        };
+    }
     if mounts_content.trim().is_empty() {
         return FilesystemRepairPrecondition::Unknown {
             reason: "Mount table contents were empty; mount state could not be verified."
@@ -79,6 +86,7 @@ pub fn check_filesystem_repair_preconditions(
         format!("{target}/")
     };
 
+    let mut parsed_entries = 0usize;
     for line in mounts_content.lines() {
         let mut parts = line.split_whitespace();
         let (Some(_source), Some(raw_mount), Some(fstype)) =
@@ -86,6 +94,7 @@ pub fn check_filesystem_repair_preconditions(
         else {
             continue;
         };
+        parsed_entries += 1;
         let mounted = normalize_mount_path(&unescape_mount_field(raw_mount));
         if mounted == target || (target != "/" && mounted.starts_with(&nested_prefix)) {
             return FilesystemRepairPrecondition::RefusedMounted {
@@ -94,6 +103,13 @@ pub fn check_filesystem_repair_preconditions(
                 guidance: "Online filesystem repair is refused while mounted. Create a verified backup or read-only disk image first, then unmount or boot a live recovery environment before running an offline read-only check.".to_owned(),
             };
         }
+    }
+
+    if parsed_entries == 0 {
+        return FilesystemRepairPrecondition::Unknown {
+            reason: "Mount table contained no valid entries; mount state could not be verified."
+                .to_owned(),
+        };
     }
 
     FilesystemRepairPrecondition::NotMounted {
@@ -454,18 +470,20 @@ fn read_block_devices(root: &Path, max_bytes: usize) -> BlockDeviceInfo {
             .map(|m| redact_text(&m).0);
 
         if name.starts_with("dm-") {
-            let dm_name = read_optional_trimmed(&path.join("dm/name"), max_bytes)
+            // Inspect dm/uuid prefixes only; never emit raw dm/uuid values.
+            if let Some(uuid) = read_optional_trimmed(&path.join("dm/uuid"), max_bytes)
                 .ok()
                 .flatten()
-                .map_or_else(|| name.clone(), |raw| redact_text(&raw).0);
-            lvm_devices.push(dm_name);
-            // Inspect CRYPT- prefix only; never emit raw dm/uuid values.
-            if read_optional_trimmed(&path.join("dm/uuid"), max_bytes)
-                .ok()
-                .flatten()
-                .is_some_and(|uuid| uuid.starts_with("CRYPT-"))
             {
-                luks_detected = true;
+                if uuid.starts_with("LVM-") {
+                    let dm_name = read_optional_trimmed(&path.join("dm/name"), max_bytes)
+                        .ok()
+                        .flatten()
+                        .map_or_else(|| name.clone(), |raw| redact_text(&raw).0);
+                    lvm_devices.push(dm_name);
+                } else if uuid.starts_with("CRYPT-") {
+                    luks_detected = true;
+                }
             }
         } else if !name.starts_with("zram") && is_safe_device_name(&name) {
             physical_names.push(name.clone());
@@ -863,16 +881,20 @@ fn is_safe_device_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
+fn has_relative_path_segment(path: &str) -> bool {
+    path.split('/').any(|segment| matches!(segment, "." | ".."))
+}
+
 fn normalize_mount_path(path: &str) -> String {
-    if path == "/" {
+    let mut normalized = String::new();
+    for segment in path.split('/').filter(|seg| !seg.is_empty()) {
+        normalized.push('/');
+        normalized.push_str(segment);
+    }
+    if normalized.is_empty() {
         "/".to_owned()
     } else {
-        let trimmed = path.trim_end_matches('/');
-        if trimmed.is_empty() {
-            "/".to_owned()
-        } else {
-            trimmed.to_owned()
-        }
+        normalized
     }
 }
 

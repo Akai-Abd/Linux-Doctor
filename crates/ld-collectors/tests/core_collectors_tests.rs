@@ -615,7 +615,7 @@ async fn audio_collector_combines_alsa_and_optional_probes_non_fatally() {
         find_ev(&evidence, "audio.default_source_muted").value,
         false
     );
-    assert_eq!(find_ev(&evidence, "audio.bluetooth_card_count").value, 2);
+    assert_eq!(find_ev(&evidence, "audio.bluetooth_card_count").value, 1);
     assert_eq!(
         find_ev(&evidence, "audio.user_service_states").value,
         json!({
@@ -698,7 +698,9 @@ proc /proc proc rw,nosuid 0 0\n";
     root.write("sys/block/nvme0n1/size", "4194304\n");
     root.write("sys/block/nvme0n1/nvme0n1p2/partition", "2\n");
     root.write("sys/block/dm-0/dm/name", "vg0-root\n");
-    root.write("sys/block/dm-0/dm/uuid", "CRYPT-LUKS2-1111222233334444\n");
+    root.write("sys/block/dm-0/dm/uuid", "LVM-aaaa1111bbbb2222\n");
+    root.write("sys/block/dm-1/dm/name", "cryptroot\n");
+    root.write("sys/block/dm-1/dm/uuid", "CRYPT-LUKS2-1111222233334444\n");
     root.mkdir("sys/block/loop0");
     root.mkdir("sys/block/ram0");
 
@@ -755,6 +757,7 @@ async fn storage_collector_parses_devices_layouts_and_refuses_mounted_repair() {
 
     let layouts = &find_ev(&ev_no_tools, "storage.complex_layouts").value;
     assert_eq!(layouts["lvm_detected"], true);
+    assert_eq!(layouts["lvm_devices"], json!(["vg0-root"]));
     assert_eq!(layouts["raid_detected"], true);
     assert_eq!(layouts["btrfs_detected"], true);
     assert_eq!(layouts["btrfs_fs_count"], 1);
@@ -763,6 +766,11 @@ async fn storage_collector_parses_devices_layouts_and_refuses_mounted_repair() {
         !serde_json::to_string(layouts)
             .unwrap()
             .contains("aaaa-bbbb-cccc")
+    );
+    assert!(
+        !serde_json::to_string(layouts)
+            .unwrap()
+            .contains("aaaa1111bbbb2222")
     );
     assert!(
         !serde_json::to_string(layouts)
@@ -801,6 +809,100 @@ async fn storage_collector_parses_devices_layouts_and_refuses_mounted_repair() {
         check_filesystem_repair_preconditions("", mounts),
         FilesystemRepairPrecondition::Unknown { .. }
     ));
+}
+
+#[test]
+fn filesystem_repair_preconditions_fail_closed_and_normalize_paths() {
+    let mounts = "\
+/dev/sda1 /mnt/data ext4 ro,relatime 0 0\n\
+/dev/sdb1 /mnt/my\\040data ext4 rw,relatime 0 0\n";
+
+    // Malformed non-empty mount table must return Unknown, never NotMounted.
+    assert!(matches!(
+        check_filesystem_repair_preconditions("/mnt/data", "corrupted\ntwo fields\n"),
+        FilesystemRepairPrecondition::Unknown { .. }
+    ));
+
+    // Relative '.' and '..' segments must fail closed to Unknown.
+    for rel_path in ["/mnt/./data", "/mnt/foo/../data", "/./mnt/data", "/.."] {
+        assert!(
+            matches!(
+                check_filesystem_repair_preconditions(rel_path, mounts),
+                FilesystemRepairPrecondition::Unknown { .. }
+            ),
+            "expected Unknown for {rel_path}"
+        );
+    }
+
+    // Repeated and trailing slashes normalize cleanly.
+    for alias in ["/mnt//data", "/mnt/data/", "/mnt///data//"] {
+        match check_filesystem_repair_preconditions(alias, mounts) {
+            FilesystemRepairPrecondition::RefusedMounted { mountpoint, .. } => {
+                assert_eq!(mountpoint, "/mnt/data");
+            }
+            other => panic!("expected RefusedMounted for {alias}, got {other:?}"),
+        }
+    }
+
+    // Escaped spaces (\040) match unescaped target paths.
+    for spaced in ["/mnt/my data", "/mnt//my data/"] {
+        match check_filesystem_repair_preconditions(spaced, mounts) {
+            FilesystemRepairPrecondition::RefusedMounted { mountpoint, .. } => {
+                assert_eq!(mountpoint, "/mnt/my data");
+            }
+            other => panic!("expected RefusedMounted for {spaced}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn storage_collector_does_not_classify_non_lvm_dm_as_lvm() {
+    let root = TempRoot::new("storage-dm");
+    root.write("proc/mounts", "/dev/sda1 / ext4 rw 0 0\n");
+    root.write("sys/block/dm-0/dm/name", "cryptroot\n");
+    root.write("sys/block/dm-0/dm/uuid", "CRYPT-LUKS2-9999888877776666\n");
+    root.write("sys/block/dm-1/dm/name", "mpatha\n");
+    root.write("sys/block/dm-1/dm/uuid", "mpath-5555444433332222\n");
+    root.write("sys/block/dm-2/dm/name", "unknown-dm\n");
+
+    let evidence = StorageCollector::with_root(&root.0, 64 * 1024)
+        .collect(&req(DiagnosticCategory::Storage), &ctx())
+        .await
+        .unwrap();
+    let layouts = &find_ev(&evidence, "storage.complex_layouts").value;
+    assert_eq!(layouts["lvm_detected"], false);
+    assert_eq!(layouts["lvm_devices"], json!([]));
+    assert_eq!(layouts["luks_detected"], true);
+    let serialized = serde_json::to_string(layouts).unwrap();
+    assert!(!serialized.contains("9999888877776666"));
+    assert!(!serialized.contains("5555444433332222"));
+}
+
+#[tokio::test]
+async fn audio_collector_prefers_max_bluetooth_count_without_double_counting() {
+    let root = TempRoot::new("audio-bt-max");
+    seed_audio_fixture(&root);
+
+    let runner = Arc::new(MockProbeRunner::new(vec![
+        (
+            "/usr/bin/pactl info".to_owned(),
+            probe_ok("Server Name: PulseAudio (on PipeWire 1.0.5)\n"),
+        ),
+        (
+            "/usr/bin/pactl list cards short".to_owned(),
+            probe_ok(
+                "42\tbluez_card.11_22_33_44_55_66\tmodule-bluez5-device.c\n\
+                 43\tbluez_card.AA_BB_CC_DD_EE_FF\tmodule-bluez5-device.c\n",
+            ),
+        ),
+    ]));
+
+    let evidence = AudioCollector::with_probe_runner(&root.0, 64 * 1024, runner)
+        .collect(&req(DiagnosticCategory::Audio), &ctx())
+        .await
+        .unwrap();
+    // 1 ALSA BT entry + 2 pactl bluez entries -> max(1, 2) = 2 (never 3).
+    assert_eq!(find_ev(&evidence, "audio.bluetooth_card_count").value, 2);
 }
 
 #[tokio::test]
