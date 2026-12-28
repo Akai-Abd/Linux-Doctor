@@ -45,6 +45,12 @@ pub const READ_ONLY_ALLOWED_BINARIES: &[&str] = &[
     "/usr/bin/apt-cache",
     "/usr/bin/apt-config",
     "/usr/bin/apt-get",
+    "/usr/bin/dkms",
+    "/usr/bin/bootctl",
+    "/usr/bin/efibootmgr",
+    "/usr/bin/mokutil",
+    "/usr/sbin/ldconfig",
+    "/usr/bin/ldconfig",
 ];
 
 /// Outcome classification of a read-only probe execution.
@@ -194,7 +200,7 @@ impl ProbeRunner for NoopProbeRunner {
 /// # Errors
 ///
 /// Returns a human-readable rejection reason when the binary is not allowlisted,
-/// any argument contains NUL or control characters, or package-tool read-only guards fail.
+/// any argument contains NUL or control characters, or tool read-only guards fail.
 pub fn validate_probe_request(request: &ProbeRequest) -> Result<(), String> {
     if !READ_ONLY_ALLOWED_BINARIES.contains(&request.program) {
         return Err("Binary is not in the read-only probe allowlist.".to_owned());
@@ -214,11 +220,20 @@ pub fn validate_probe_request(request: &ProbeRequest) -> Result<(), String> {
                 );
             }
         }
-        if matches!(request.program, "/usr/bin/apt-get" | "/usr/bin/dpkg")
-            && version_args != ["--version"]
+        if matches!(
+            request.program,
+            "/usr/bin/apt-get"
+                | "/usr/bin/dpkg"
+                | "/usr/bin/dkms"
+                | "/usr/bin/bootctl"
+                | "/usr/bin/efibootmgr"
+                | "/usr/bin/mokutil"
+                | "/usr/sbin/ldconfig"
+                | "/usr/bin/ldconfig"
+        ) && version_args != ["--version"]
         {
             return Err(
-                "Only [\"--version\"] is allowed for package-tool version capture.".to_owned(),
+                "Only [\"--version\"] is allowed for guarded-tool version capture.".to_owned(),
             );
         }
     }
@@ -226,6 +241,11 @@ pub fn validate_probe_request(request: &ProbeRequest) -> Result<(), String> {
     match request.program {
         "/usr/bin/apt-get" => validate_apt_get_args(&request.args)?,
         "/usr/bin/dpkg" => validate_dpkg_args(&request.args)?,
+        "/usr/bin/dkms" => validate_dkms_args(&request.args)?,
+        "/usr/bin/bootctl" => validate_bootctl_args(&request.args)?,
+        "/usr/bin/efibootmgr" => validate_efibootmgr_args(&request.args)?,
+        "/usr/bin/mokutil" => validate_mokutil_args(&request.args)?,
+        "/usr/sbin/ldconfig" | "/usr/bin/ldconfig" => validate_ldconfig_args(&request.args)?,
         _ => {}
     }
 
@@ -434,6 +454,49 @@ fn validate_dpkg_args(args: &[String]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn validate_dkms_args(args: &[String]) -> Result<(), String> {
+    if args == ["status"] {
+        Ok(())
+    } else {
+        Err("dkms probes only allow [\"status\"].".to_owned())
+    }
+}
+
+fn validate_bootctl_args(args: &[String]) -> Result<(), String> {
+    if args == ["status", "--no-pager"] || args == ["list", "--no-pager"] {
+        Ok(())
+    } else {
+        Err(
+            "bootctl probes only allow [\"status\", \"--no-pager\"] or [\"list\", \"--no-pager\"]."
+                .to_owned(),
+        )
+    }
+}
+
+fn validate_efibootmgr_args(args: &[String]) -> Result<(), String> {
+    if args.is_empty() || args == ["-v"] {
+        Ok(())
+    } else {
+        Err("efibootmgr probes only allow [] or [\"-v\"].".to_owned())
+    }
+}
+
+fn validate_mokutil_args(args: &[String]) -> Result<(), String> {
+    if args == ["--sb-state"] {
+        Ok(())
+    } else {
+        Err("mokutil probes only allow [\"--sb-state\"].".to_owned())
+    }
+}
+
+fn validate_ldconfig_args(args: &[String]) -> Result<(), String> {
+    if args == ["-p"] {
+        Ok(())
+    } else {
+        Err("ldconfig probes only allow [\"-p\"].".to_owned())
+    }
 }
 
 fn first_non_empty_line(text: &str) -> Option<String> {
