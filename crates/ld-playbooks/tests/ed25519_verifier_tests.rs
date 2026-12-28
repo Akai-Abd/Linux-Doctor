@@ -68,7 +68,12 @@ fn signing_key(seed_byte: u8) -> SigningKey {
     SigningKey::from_bytes(&[seed_byte; 32])
 }
 
-fn trusted_key(key_id: &str, key: &SigningKey, revoked: bool, expires_at: UnixMillis) -> TrustedKey {
+fn trusted_key(
+    key_id: &str,
+    key: &SigningKey,
+    revoked: bool,
+    expires_at: UnixMillis,
+) -> TrustedKey {
     TrustedKey {
         key_id: key_id.to_owned(),
         algorithm: "ed25519".to_owned(),

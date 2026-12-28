@@ -228,11 +228,9 @@ impl SignatureVerifier for Ed25519SignatureVerifier {
                 "Ed25519 verifier only accepts algorithm \"ed25519\".",
             ));
         }
-        let pk_bytes: [u8; 32] = key
-            .public_key_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| playbook_invalid("Trusted Ed25519 public key must be exactly 32 bytes."))?;
+        let pk_bytes: [u8; 32] = key.public_key_bytes.as_slice().try_into().map_err(|_| {
+            playbook_invalid("Trusted Ed25519 public key must be exactly 32 bytes.")
+        })?;
         let sig_vec = decode_base64_strict(&signature.signature_b64)
             .ok_or_else(|| playbook_invalid("Content signature is not strict RFC 4648 base64."))?;
         let sig_bytes: [u8; 64] = sig_vec

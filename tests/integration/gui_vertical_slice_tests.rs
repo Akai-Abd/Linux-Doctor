@@ -1174,7 +1174,10 @@ async fn execute_playbook_repair_succeeds_end_to_end_with_ed25519_playbook_and_f
 
     let calls = fake_agent.recorded_calls();
     assert!(calls.iter().any(|c| c.starts_with("authorize:")));
-    let auth_idx = calls.iter().position(|c| c.starts_with("authorize:")).unwrap();
+    let auth_idx = calls
+        .iter()
+        .position(|c| c.starts_with("authorize:"))
+        .unwrap();
     let backup_idx = calls
         .iter()
         .position(|c| c == "execute:file.backup_config")
