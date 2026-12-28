@@ -274,11 +274,11 @@ FocusScope {
                 spacing: 10
 
                 BusyIndicator {
-                    running: shell.isScanning
-                    visible: shell.isScanning
+                    running: shell.isScanning || shell.isRepairing
+                    visible: shell.isScanning || shell.isRepairing
                     implicitWidth: 16
                     implicitHeight: 16
-                    Accessible.name: qsTr("Scan in progress")
+                    Accessible.name: shell.isRepairing ? qsTr("Repair in progress") : qsTr("Scan in progress")
                 }
 
                 Label {
@@ -287,6 +287,14 @@ FocusScope {
                     Layout.fillWidth: true
                     Accessible.role: Accessible.StaticText
                     Accessible.name: qsTr("Status: %1").arg(shell.statusMessage || qsTr("Ready"))
+                }
+
+                Button {
+                    visible: shell.isRepairing
+                    text: qsTr("Cancel repair")
+                    activeFocusOnTab: true
+                    onClicked: shell.cancelRepairRequested()
+                    Accessible.name: qsTr("Cancel active repair")
                 }
 
                 Button {

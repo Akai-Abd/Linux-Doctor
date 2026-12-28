@@ -505,10 +505,152 @@ pub(crate) fn evaluate_bridge_approval(
     })
 }
 
+pub(crate) struct RepairCompletionUpdate {
+    pub(crate) shell_update: Option<(DesktopShellViewModel, String)>,
+    pub(crate) status_message: String,
+    pub(crate) approval_message: Option<String>,
+    pub(crate) error_message: Option<String>,
+}
+
+fn apply_terminal_progress(
+    target: &mut Option<(DesktopShellViewModel, String)>,
+    preserve_tx: bool,
+    banner: &str,
+    label: &str,
+) {
+    let base = target.as_ref().map(|(shell, _)| shell);
+    let existing = if preserve_tx {
+        base.map(|shell| &shell.repair_progress)
+    } else {
+        None
+    };
+    let progress = terminal_repair_progress_dto(existing, banner, label);
+    if let Ok(updated) = apply_repair_progress(base, progress) {
+        *target = Some(updated);
+    }
+}
+
+fn needs_terminal_override(
+    shell: Option<&(DesktopShellViewModel, String)>,
+    had_progress: bool,
+) -> bool {
+    !had_progress
+        || shell.is_some_and(|(s, _)| {
+            matches!(s.repair_progress.banner_status.as_str(), "idle" | "loading")
+        })
+}
+
+/// Reconciles a completed repair result with the reloaded snapshot without letting stale
+/// historical rows mask a pre-transaction failure or cancellation.
+pub(crate) fn resolve_repair_completion(
+    cached_shell: Option<&DesktopShellViewModel>,
+    result: AsyncActionState<ld_app_service::RepairTransactionDto>,
+    snapshot_result: Result<(DesktopShellViewModel, String), String>,
+    had_progress: bool,
+) -> RepairCompletionUpdate {
+    let (mut active_shell, snapshot_err) = match snapshot_result {
+        Ok((shell, json)) => (Some((shell, json)), None),
+        Err(err_msg) => (
+            cached_shell.and_then(|shell| {
+                serde_json::to_string(shell)
+                    .ok()
+                    .map(|json| (shell.clone(), json))
+            }),
+            Some(err_msg),
+        ),
+    };
+
+    match result {
+        AsyncActionState::Success { data } => {
+            let msg = data.outcome_label;
+            let Some(err_msg) = snapshot_err else {
+                return RepairCompletionUpdate {
+                    shell_update: active_shell,
+                    status_message: msg,
+                    approval_message: None,
+                    error_message: None,
+                };
+            };
+            let banner = if msg == "Repaired and verified" {
+                "success"
+            } else {
+                "failure"
+            };
+            apply_terminal_progress(
+                &mut active_shell,
+                true,
+                banner,
+                &format!("{msg} ({err_msg})"),
+            );
+            RepairCompletionUpdate {
+                shell_update: active_shell,
+                status_message: err_msg.clone(),
+                approval_message: None,
+                error_message: Some(err_msg),
+            }
+        }
+        AsyncActionState::Cancelled { message } => {
+            let Some(err_msg) = snapshot_err else {
+                if needs_terminal_override(active_shell.as_ref(), had_progress) {
+                    apply_terminal_progress(&mut active_shell, had_progress, "cancelled", &message);
+                }
+                return RepairCompletionUpdate {
+                    shell_update: active_shell,
+                    status_message: message,
+                    approval_message: None,
+                    error_message: None,
+                };
+            };
+            apply_terminal_progress(
+                &mut active_shell,
+                had_progress,
+                "cancelled",
+                &format!("{message} ({err_msg})"),
+            );
+            RepairCompletionUpdate {
+                shell_update: active_shell,
+                status_message: err_msg.clone(),
+                approval_message: None,
+                error_message: Some(err_msg),
+            }
+        }
+        AsyncActionState::Failure { error } => {
+            let mut msg = format_safe_error(&error);
+            if let Some(err_msg) = snapshot_err {
+                msg = format!("{msg} (snapshot reload failed: {err_msg})");
+                apply_terminal_progress(&mut active_shell, had_progress, "failure", &msg);
+            } else if needs_terminal_override(active_shell.as_ref(), had_progress) {
+                apply_terminal_progress(&mut active_shell, had_progress, "failure", &msg);
+            }
+            RepairCompletionUpdate {
+                shell_update: active_shell,
+                status_message: msg.clone(),
+                approval_message: Some(msg.clone()),
+                error_message: Some(msg),
+            }
+        }
+        AsyncActionState::Idle | AsyncActionState::Loading { .. } => {
+            let has_err = snapshot_err.is_some();
+            let msg =
+                snapshot_err.unwrap_or_else(|| "Repair ended without a final result.".to_owned());
+            if has_err || needs_terminal_override(active_shell.as_ref(), had_progress) {
+                apply_terminal_progress(&mut active_shell, had_progress, "failure", &msg);
+            }
+            RepairCompletionUpdate {
+                shell_update: active_shell,
+                status_message: msg.clone(),
+                approval_message: Some(msg.clone()),
+                error_message: Some(msg),
+            }
+        }
+    }
+}
+
 fn apply_repair_completion_on_qobject(
     mut qobject: Pin<&mut ffi::LinuxDoctorBridge>,
     result: AsyncActionState<ld_app_service::RepairTransactionDto>,
     snapshot_result: Result<(DesktopShellViewModel, String), String>,
+    had_progress: bool,
 ) {
     let _ = qobject.rust().requests.begin_snapshot();
     qobject.rust().requests.invalidate_finding();
@@ -517,73 +659,31 @@ fn apply_repair_completion_on_qobject(
     qobject.as_mut().rust_mut().active_repair_cancel = None;
     qobject.as_mut().set_is_repairing(false);
 
-    let snapshot_err = match snapshot_result {
-        Ok((shell, json)) => {
-            qobject.as_mut().rust_mut().cached_shell = Some(shell);
-            qobject
-                .as_mut()
-                .set_shell_json(QString::from(json.as_str()));
-            None
-        }
-        Err(err_msg) => Some(err_msg),
-    };
+    let update = resolve_repair_completion(
+        qobject.rust().cached_shell.as_ref(),
+        result,
+        snapshot_result,
+        had_progress,
+    );
 
-    match result {
-        AsyncActionState::Success { data } => {
-            let msg = data.outcome_label;
-            if let Some(err_msg) = snapshot_err {
-                let banner = if msg == "Repaired and verified" {
-                    "success"
-                } else {
-                    "failure"
-                };
-                let combined = format!("{msg} ({err_msg})");
-                apply_terminal_repair_progress_on_qobject(qobject.as_mut(), banner, &combined);
-                let qerr = QString::from(err_msg.as_str());
-                qobject.as_mut().set_status_message(qerr.clone());
-                qobject.as_mut().error_occurred(qerr);
-            } else {
-                qobject
-                    .as_mut()
-                    .set_status_message(QString::from(msg.as_str()));
-            }
-        }
-        AsyncActionState::Cancelled { message } => {
-            if let Some(err_msg) = snapshot_err {
-                let combined = format!("{message} ({err_msg})");
-                apply_terminal_repair_progress_on_qobject(qobject.as_mut(), "cancelled", &combined);
-                let qerr = QString::from(err_msg.as_str());
-                qobject.as_mut().set_status_message(qerr.clone());
-                qobject.as_mut().error_occurred(qerr);
-            } else {
-                qobject
-                    .as_mut()
-                    .set_status_message(QString::from(message.as_str()));
-            }
-        }
-        AsyncActionState::Failure { error } => {
-            let mut msg = format_safe_error(&error);
-            if let Some(err_msg) = snapshot_err {
-                msg = format!("{msg} (snapshot reload failed: {err_msg})");
-                apply_terminal_repair_progress_on_qobject(qobject.as_mut(), "failure", &msg);
-            }
-            let qmsg = QString::from(msg.as_str());
-            qobject.as_mut().set_approval_message(qmsg.clone());
-            qobject.as_mut().set_status_message(qmsg.clone());
-            qobject.as_mut().error_occurred(qmsg);
-        }
-        AsyncActionState::Idle | AsyncActionState::Loading { .. } => {
-            let had_snapshot_err = snapshot_err.is_some();
-            let msg =
-                snapshot_err.unwrap_or_else(|| "Repair ended without a final result.".to_owned());
-            if had_snapshot_err {
-                apply_terminal_repair_progress_on_qobject(qobject.as_mut(), "failure", &msg);
-            }
-            let qmsg = QString::from(msg.as_str());
-            qobject.as_mut().set_approval_message(qmsg.clone());
-            qobject.as_mut().set_status_message(qmsg.clone());
-            qobject.as_mut().error_occurred(qmsg);
-        }
+    if let Some((shell, json)) = update.shell_update {
+        qobject.as_mut().rust_mut().cached_shell = Some(shell);
+        qobject
+            .as_mut()
+            .set_shell_json(QString::from(json.as_str()));
+    }
+    if let Some(approval_msg) = update.approval_message {
+        qobject
+            .as_mut()
+            .set_approval_message(QString::from(approval_msg.as_str()));
+    }
+    qobject
+        .as_mut()
+        .set_status_message(QString::from(update.status_message.as_str()));
+    if let Some(err_msg) = update.error_message {
+        qobject
+            .as_mut()
+            .error_occurred(QString::from(err_msg.as_str()));
     }
 }
 
@@ -602,9 +702,12 @@ async fn run_repair_background(
     };
 
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<RepairProgressScreenDto>();
+    let had_progress = Arc::new(AtomicBool::new(false));
+    let had_progress_fwd = Arc::clone(&had_progress);
     let forward_qt_thread = qt_thread.clone();
     let forward_handle = tokio::spawn(async move {
         while let Some(progress_dto) = progress_rx.recv().await {
+            had_progress_fwd.store(true, Ordering::SeqCst);
             let _ = forward_qt_thread.queue(move |mut qobject| {
                 if !qobject.rust().is_repairing {
                     return;
@@ -633,6 +736,7 @@ async fn run_repair_background(
     // Await the progress forwarder after `progress_tx` is dropped so every progress event is
     // queued on the Qt event loop strictly before the final snapshot reload.
     let _ = forward_handle.await;
+    let saw_progress = had_progress.load(Ordering::SeqCst);
 
     let snapshot_result = match service.load_snapshot().await {
         Ok(snapshot) => {
@@ -645,13 +749,19 @@ async fn run_repair_background(
     };
 
     let _ = qt_thread.queue(move |qobject| {
-        apply_repair_completion_on_qobject(qobject, result, snapshot_result);
+        apply_repair_completion_on_qobject(qobject, result, snapshot_result, saw_progress);
     });
 }
 
 impl ffi::LinuxDoctorBridge {
     /// Loads the latest persisted snapshot from `ld-app-service` on the background worker.
     pub fn refresh_snapshot(mut self: Pin<&mut Self>) {
+        if self.rust().is_repairing {
+            self.as_mut().set_status_message(QString::from(
+                "Cannot refresh snapshot while a repair is running.",
+            ));
+            return;
+        }
         let req_id = self.rust().requests.begin_snapshot();
         self.as_mut()
             .set_status_message(QString::from("Loading diagnostic snapshot…"));
@@ -683,7 +793,9 @@ impl ffi::LinuxDoctorBridge {
                     };
                     let findings_total = shell.overview.findings_total;
                     let _ = qt_thread.queue(move |mut qobject| {
-                        if !qobject.rust().requests.is_latest_snapshot(req_id) {
+                        if !qobject.rust().requests.is_latest_snapshot(req_id)
+                            || qobject.rust().is_repairing
+                        {
                             return;
                         }
                         // Prevent any in-flight finding or repair review lookup from an earlier
@@ -835,6 +947,12 @@ impl ffi::LinuxDoctorBridge {
 
     /// Starts a read-only diagnostic scan for the given comma-separated category IDs.
     pub fn run_scan(mut self: Pin<&mut Self>, categories_csv: &QString) {
+        if self.rust().is_repairing {
+            self.as_mut().set_status_message(QString::from(
+                "Cannot start a diagnostic scan while a repair is running.",
+            ));
+            return;
+        }
         if self.rust().is_scanning {
             self.as_mut()
                 .set_status_message(QString::from("A diagnostic scan is already running."));
@@ -873,6 +991,11 @@ impl ffi::LinuxDoctorBridge {
                         };
                         let findings_count = data.findings.len();
                         let _ = qt_thread.queue(move |mut qobject| {
+                            if qobject.rust().is_repairing {
+                                qobject.as_mut().rust_mut().active_cancel = None;
+                                qobject.as_mut().set_is_scanning(false);
+                                return;
+                            }
                             // Advance snapshot sequence and invalidate dependent lookups so older
                             // refresh_snapshot, select_finding, or select_repair_playbook work
                             // cannot corrupt post-scan state.
@@ -1135,6 +1258,7 @@ impl ffi::LinuxDoctorBridge {
         };
 
         let cancel = CancellationHandle::new();
+        let _ = self.rust().requests.begin_snapshot();
         self.rust().requests.invalidate_finding();
         self.rust().requests.invalidate_repair_review();
         self.as_mut().rust_mut().active_repair_cancel = Some(cancel.clone());
@@ -1781,5 +1905,168 @@ mod tests {
 
         let shell = shell_from_snapshot(&snapshot);
         assert_eq!(shell.settings.ui_runtime_status, QT_RUNTIME_STATUS);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn resolve_repair_completion_prevents_stale_banner_and_handles_all_outcomes() {
+        use ld_app_service::{ProgressState, RepairProgressScreenDto, RepairTransactionDto};
+
+        let root = TempRoot::new();
+        root.write("etc/os-release", "ID=ubuntu\nNAME=\"Ubuntu\"\n");
+        root.write("proc/sys/kernel/osrelease", "6.8.0\n");
+
+        let service = AppService::open_in_memory(root.0.clone(), "x86_64").unwrap();
+        let base_snapshot = service.load_snapshot().await.unwrap();
+        let base_shell = shell_from_snapshot(&base_snapshot);
+
+        let mk_tx = |state: &str, outcome_label: &str| -> RepairTransactionDto {
+            serde_json::from_value(serde_json::json!({
+                "id": "tx-prev",
+                "plan_id": "plan-prev",
+                "playbook_id": "audio.restart_pipewire_user_service",
+                "risk": {
+                    "label": "Low",
+                    "icon": "shield-check",
+                    "requires_separate_step": true,
+                    "requires_typed_confirmation": false
+                },
+                "state": state,
+                "outcome_label": outcome_label,
+                "created_at": 1_000,
+                "updated_at": 1_500,
+                "steps": [],
+                "audit_correlation_id": "corr-prev",
+                "rollback_status": "No backup recorded"
+            }))
+            .expect("sample RepairTransactionDto")
+        };
+
+        let mk_err = |msg: &str| -> SafeUiError {
+            serde_json::from_value(serde_json::json!({
+                "code": "PLAYBOOK_INVALID",
+                "message": msg,
+                "retryable": false,
+                "user_action": null,
+                "correlation_id": "corr-err"
+            }))
+            .expect("sample SafeUiError")
+        };
+
+        let mk_shell_with = |banner: &str, tx: RepairTransactionDto| {
+            let mut shell = base_shell.clone();
+            shell.repair_progress = RepairProgressScreenDto {
+                active_transaction: Some(tx),
+                banner_status: banner.to_owned(),
+                progress: ProgressState::Indeterminate {
+                    label: banner.to_owned(),
+                },
+                can_cancel: false,
+                backend_status: banner.to_owned(),
+            };
+            let json = serde_json::to_string(&shell).unwrap();
+            (shell, json)
+        };
+
+        // 1. Pre-transaction Failure must NOT show previous repair's green success banner.
+        let prev_success = mk_shell_with("success", mk_tx("succeeded", "Repaired and verified"));
+        let update = resolve_repair_completion(
+            Some(&base_shell),
+            AsyncActionState::Failure {
+                error: mk_err("Signature invalid"),
+            },
+            Ok(prev_success.clone()),
+            false,
+        );
+        let (shell, json) = update.shell_update.expect("shell update expected");
+        assert_eq!(shell.repair_progress.banner_status, "failure");
+        assert!(!shell.repair_progress.can_cancel);
+        assert!(shell.repair_progress.active_transaction.is_none());
+        assert!(
+            update
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Signature invalid"))
+        );
+        assert_eq!(update.approval_message, update.error_message);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["repair_progress"]["banner_status"], "failure");
+
+        // 2. Pre-transaction Cancelled must NOT show previous repair's success banner.
+        let update = resolve_repair_completion(
+            Some(&base_shell),
+            AsyncActionState::Cancelled {
+                message: "Cancelled before start".to_owned(),
+            },
+            Ok(prev_success),
+            false,
+        );
+        let (shell, _) = update.shell_update.expect("shell update expected");
+        assert_eq!(shell.repair_progress.banner_status, "cancelled");
+        assert!(!shell.repair_progress.can_cancel);
+        assert!(shell.repair_progress.active_transaction.is_none());
+        assert!(update.error_message.is_none());
+        assert_eq!(update.status_message, "Cancelled before start");
+
+        // 3. Mid-flight Failure with non-terminal DB row turns loading into failure, keeping tx.
+        let stuck_loading = mk_shell_with("loading", mk_tx("executing", "Executing"));
+        let update = resolve_repair_completion(
+            Some(&stuck_loading.0),
+            AsyncActionState::Failure {
+                error: mk_err("Agent restarted"),
+            },
+            Ok(stuck_loading.clone()),
+            true,
+        );
+        let (shell, _) = update.shell_update.expect("shell update expected");
+        assert_eq!(shell.repair_progress.banner_status, "failure");
+        assert!(!shell.repair_progress.can_cancel);
+        assert!(shell.repair_progress.active_transaction.is_some());
+
+        // 4. Failure with snapshot reload error keeps cached tx and combines error text.
+        let update = resolve_repair_completion(
+            Some(&stuck_loading.0),
+            AsyncActionState::Failure {
+                error: mk_err("Execution failed"),
+            },
+            Err("DB locked".to_owned()),
+            true,
+        );
+        let (shell, _) = update.shell_update.expect("shell update expected");
+        assert_eq!(shell.repair_progress.banner_status, "failure");
+        assert!(shell.repair_progress.active_transaction.is_some());
+        assert!(update.status_message.contains("DB locked"));
+
+        // 5. Success with reloaded snapshot keeps snapshot and clears error/approval messages.
+        let tx_ok = mk_tx("succeeded", "Repaired and verified");
+        let fresh_ok = mk_shell_with("success", tx_ok.clone());
+        let update = resolve_repair_completion(
+            Some(&stuck_loading.0),
+            AsyncActionState::Success {
+                data: tx_ok.clone(),
+            },
+            Ok(fresh_ok),
+            true,
+        );
+        let (shell, _) = update.shell_update.expect("shell update expected");
+        assert_eq!(shell.repair_progress.banner_status, "success");
+        assert!(update.error_message.is_none());
+        assert!(update.approval_message.is_none());
+        assert_eq!(update.status_message, "Repaired and verified");
+
+        // 6. Success with snapshot reload failure reports error and terminal banner.
+        let update = resolve_repair_completion(
+            Some(&stuck_loading.0),
+            AsyncActionState::Success { data: tx_ok },
+            Err("Snapshot unavailable".to_owned()),
+            true,
+        );
+        let (shell, _) = update.shell_update.expect("shell update expected");
+        assert_eq!(shell.repair_progress.banner_status, "success");
+        assert!(!shell.repair_progress.can_cancel);
+        assert_eq!(
+            update.error_message.as_deref(),
+            Some("Snapshot unavailable")
+        );
     }
 }

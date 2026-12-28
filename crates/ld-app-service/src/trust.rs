@@ -116,16 +116,6 @@ impl Default for RepairPathsConfig {
     }
 }
 
-/// Playbook loaded from the local catalog together with its raw YAML source.
-#[derive(Debug)]
-pub(crate) struct LoadedPlaybook {
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) playbook_id: String,
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) raw_yaml: String,
-    pub(crate) playbook: Playbook,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RevokedKeysFile {
@@ -428,10 +418,7 @@ pub(crate) fn validate_playbook_id(playbook_id: &str) -> Result<&str, SafeUiErro
 /// Symlinks are ignored and never followed. Missing directories or missing matches return
 /// [`ErrorCode::NotFound`]. Invalid IDs, duplicate IDs, oversized files, or malformed YAML return
 /// [`ErrorCode::PlaybookInvalid`].
-pub(crate) fn load_playbook_by_id(
-    dir: &Path,
-    playbook_id: &str,
-) -> Result<LoadedPlaybook, SafeUiError> {
+pub(crate) fn load_playbook_by_id(dir: &Path, playbook_id: &str) -> Result<Playbook, SafeUiError> {
     let target_id = validate_playbook_id(playbook_id)?;
 
     let entries = match fs::read_dir(dir) {
@@ -469,7 +456,7 @@ pub(crate) fn load_playbook_by_id(
     }
 
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-    let mut matched: Option<LoadedPlaybook> = None;
+    let mut matched: Option<Playbook> = None;
 
     for path in yaml_paths {
         let sym_meta = fs::symlink_metadata(&path)
@@ -488,11 +475,7 @@ pub(crate) fn load_playbook_by_id(
             ));
         }
         if playbook.id == target_id {
-            matched = Some(LoadedPlaybook {
-                playbook_id: playbook.id.clone(),
-                raw_yaml,
-                playbook,
-            });
+            matched = Some(playbook);
         }
     }
 
@@ -748,9 +731,7 @@ operations:
         symlink(&ext_file, &sym_link).expect("create yaml symlink");
 
         let loaded = load_playbook_by_id(&dir, "audio.test_valid").expect("load valid playbook");
-        assert_eq!(loaded.playbook_id, "audio.test_valid");
-        assert_eq!(loaded.playbook.id, "audio.test_valid");
-        assert!(loaded.raw_yaml.contains("audio.test_valid"));
+        assert_eq!(loaded.id, "audio.test_valid");
 
         let sym_err = load_playbook_by_id(&dir, "audio.symlink_only")
             .expect_err("symlinked playbook must be ignored");

@@ -743,24 +743,38 @@ impl AppService {
         &self,
         playbook_id: &str,
     ) -> Result<RepairReviewDto, SafeUiError> {
-        let loaded = load_playbook_by_id(&self.repair_paths.playbooks_dir, playbook_id)?;
+        let playbook = load_playbook_by_id(&self.repair_paths.playbooks_dir, playbook_id)?;
         let trust_keys_result = load_trusted_keys(&self.repair_paths.trust);
         let platform = self.load_platform_target().await;
         let now = now_unix_millis();
+        let registry = build_app_operation_registry();
+        let (effective_risk, step_risks, has_unknown_op) =
+            inspect_playbook_risk(&playbook, &registry);
 
-        match evaluate_playbook_availability(&loaded.playbook, &trust_keys_result, &platform, now) {
+        match evaluate_playbook_availability(
+            &playbook,
+            effective_risk,
+            has_unknown_op,
+            &trust_keys_result,
+            &platform,
+            now,
+        ) {
             PlaybookAvailability::Ready {
                 mode_label,
                 message,
                 ..
             } => Ok(playbook_to_review_dto(
-                &loaded.playbook,
+                &playbook,
+                effective_risk,
+                &step_risks,
                 true,
                 mode_label,
                 message,
             )),
             PlaybookAvailability::Blocked { message, .. } => Ok(playbook_to_review_dto(
-                &loaded.playbook,
+                &playbook,
+                effective_risk,
+                &step_risks,
                 false,
                 "Blocked",
                 &message,
@@ -777,16 +791,21 @@ impl AppService {
         cancel: Option<&CancellationHandle>,
         progress_tx: tokio::sync::mpsc::UnboundedSender<RepairProgressScreenDto>,
     ) -> AsyncActionState<RepairTransactionDto> {
-        let loaded = match load_playbook_by_id(&self.repair_paths.playbooks_dir, playbook_id) {
-            Ok(loaded) => loaded,
+        let playbook = match load_playbook_by_id(&self.repair_paths.playbooks_dir, playbook_id) {
+            Ok(playbook) => playbook,
             Err(error) => return AsyncActionState::Failure { error },
         };
         let trust_keys_result = load_trusted_keys(&self.repair_paths.trust);
         let platform = self.load_platform_target().await;
         let now = now_unix_millis();
 
+        let registry = Arc::new(build_app_operation_registry());
+        let (effective_risk, _, has_unknown_op) = inspect_playbook_risk(&playbook, &registry);
+
         let (trust_store, needs_root_agent) = match evaluate_playbook_availability(
-            &loaded.playbook,
+            &playbook,
+            effective_risk,
+            has_unknown_op,
             &trust_keys_result,
             &platform,
             now,
@@ -813,56 +832,23 @@ impl AppService {
             };
         }
 
-        let agent = match self.resolve_agent_client(needs_root_agent).await {
-            Ok(client) => client,
-            Err(error) => return AsyncActionState::Failure { error },
-        };
-
         let progress_sink: RepairProgressSink = Arc::new(move |event| {
             let dto = progress_event_to_screen_dto(&event);
             let _ = progress_tx.send(dto);
         });
 
-        let registry = Arc::new(build_app_operation_registry());
-        let repository: Arc<dyn ld_storage::RepairRepository> = self.storage.clone();
-        let engine = RepairEngine::new_local_user_session(
-            registry,
-            repository,
-            agent,
-            Arc::new(Ed25519SignatureVerifier),
+        self.run_verified_playbook(
+            &playbook,
             trust_store,
-            Arc::new(NoopFaultInjector),
-            RiskPolicy::default(),
-        );
-        let approval_input = RepairApprovalInput {
-            approved_step_ids: approval.approved_step_ids,
-            typed_confirmation: trim_confirmation(approval.typed_confirmation),
-            impact_disclosed: approval.impact_disclosed,
-            recovery_guidance: approval.recovery_guidance,
-            is_fix_all: approval.is_fix_all,
-            actor: approval.actor,
-        };
-
-        let outcome = match engine
-            .execute_playbook_with_progress(
-                &loaded.playbook,
-                &platform,
-                &approval_input,
-                now,
-                cancel.map(CancellationHandle::raw_flag),
-                Some(progress_sink),
-            )
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                return AsyncActionState::Failure {
-                    error: SafeUiError::from_app_error(err),
-                };
-            }
-        };
-
-        self.outcome_to_action_state(&outcome).await
+            registry,
+            needs_root_agent,
+            &platform,
+            approval,
+            now,
+            cancel,
+            Some(progress_sink),
+        )
+        .await
     }
 
     /// Validates an Ed25519-signed declarative playbook and executes it across the
@@ -891,16 +877,41 @@ impl AppService {
             return AsyncActionState::Failure { error };
         }
 
-        let agent = match self
-            .resolve_agent_client(playbook_needs_root_agent(&playbook))
-            .await
-        {
+        let platform = self.load_platform_target().await;
+        let registry = Arc::new(build_app_operation_registry());
+        let needs_root_agent = playbook_needs_root_agent(&playbook);
+        self.run_verified_playbook(
+            &playbook,
+            trust_store,
+            registry,
+            needs_root_agent,
+            &platform,
+            approval,
+            now,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_verified_playbook(
+        &self,
+        playbook: &Playbook,
+        trust_store: TrustStore,
+        registry: Arc<OperationRegistry>,
+        needs_root_agent: bool,
+        platform: &PlatformTarget,
+        approval: RepairApprovalDto,
+        now: UnixMillis,
+        cancel: Option<&CancellationHandle>,
+        progress_sink: Option<RepairProgressSink>,
+    ) -> AsyncActionState<RepairTransactionDto> {
+        let agent = match self.resolve_agent_client(needs_root_agent).await {
             Ok(client) => client,
             Err(error) => return AsyncActionState::Failure { error },
         };
 
-        let platform = self.load_platform_target().await;
-        let registry = Arc::new(build_app_operation_registry());
         let repository: Arc<dyn ld_storage::RepairRepository> = self.storage.clone();
         let engine = RepairEngine::new_local_user_session(
             registry,
@@ -921,7 +932,14 @@ impl AppService {
         };
 
         let outcome = match engine
-            .execute_playbook(&playbook, &platform, &approval_input, now)
+            .execute_playbook_with_progress(
+                playbook,
+                platform,
+                &approval_input,
+                now,
+                cancel.map(CancellationHandle::raw_flag),
+                progress_sink,
+            )
             .await
         {
             Ok(outcome) => outcome,
@@ -1331,16 +1349,40 @@ fn is_platform_compatible(req: &PlaybookPlatforms, host: &PlatformTarget) -> boo
     true
 }
 
-/// Evaluates playbook execution availability in the exact Spec §5.3 fail-closed priority order:
+fn inspect_playbook_risk(
+    playbook: &Playbook,
+    registry: &OperationRegistry,
+) -> (RepairRisk, Vec<RepairRisk>, bool) {
+    let mut effective = playbook.risk;
+    let mut has_unknown_op = false;
+    let mut step_risks = Vec::with_capacity(playbook.operations.len());
+    for step in &playbook.operations {
+        if let Ok(op) = registry.get(&step.operation_id) {
+            let step_risk = playbook.risk.max(op.metadata().risk);
+            effective = effective.max(step_risk);
+            step_risks.push(step_risk);
+        } else {
+            has_unknown_op = true;
+            step_risks.push(playbook.risk);
+        }
+    }
+    (effective, step_risks, has_unknown_op)
+}
+
+/// Evaluates playbook execution availability in fail-closed priority order:
 /// 1. Deferred package operations
-/// 2. `Critical` risk
-/// 3. `High` risk
-/// 4. Platform compatibility
-/// 5. Trust store load error or empty store
-/// 6. Missing, invalid, expired, or revoked Ed25519 signature
-/// 7. Ready (unprivileged user session vs privileged root agent)
+/// 2. Unregistered operation IDs
+/// 3. `Critical` effective risk
+/// 4. `High` effective risk
+/// 5. Platform compatibility
+/// 6. Trust store load error or empty store
+/// 7. Missing, invalid, expired, or revoked Ed25519 signature
+/// 8. Ready (unprivileged user session vs privileged root agent)
+#[allow(clippy::too_many_lines)]
 fn evaluate_playbook_availability(
     playbook: &Playbook,
+    effective_risk: RepairRisk,
+    has_unknown_op: bool,
     trust_keys_result: &Result<Vec<TrustedKeyDto>, SafeUiError>,
     platform: &PlatformTarget,
     now: UnixMillis,
@@ -1353,7 +1395,16 @@ fn evaluate_playbook_availability(
         };
     }
 
-    if playbook.risk == RepairRisk::Critical {
+    if has_unknown_op {
+        return PlaybookAvailability::Blocked {
+            code: ErrorCode::UnsafeOperation,
+            message: "Blocked: playbook references an unregistered operation (fail-closed)."
+                .to_owned(),
+            user_action: Some("Use only playbooks built from registered operations."),
+        };
+    }
+
+    if effective_risk == RepairRisk::Critical {
         return PlaybookAvailability::Blocked {
             code: ErrorCode::UnsafeOperation,
             message: "Blocked: critical-risk repairs are disabled in this build.".to_owned(),
@@ -1361,7 +1412,7 @@ fn evaluate_playbook_availability(
         };
     }
 
-    if playbook.risk == RepairRisk::High {
+    if effective_risk == RepairRisk::High {
         return PlaybookAvailability::Blocked {
             code: ErrorCode::PreconditionFailed,
             message: "Blocked: high-risk repairs require operator recovery guidance review, which is not yet exposed in the desktop UI.".to_owned(),
@@ -2346,6 +2397,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn prepare_repair_review_blocks_high_risk_critical_deferred_and_platform_mismatch() {
         let root = ubuntu_fixture("review-gates");
         let (sk, trusted_key) = test_ed25519_keypair(12);
@@ -2407,6 +2459,25 @@ mod tests {
                     Some((&sk, key_id)),
                 ),
             ),
+            (
+                "05-understated-risk.yaml",
+                build_test_playbook(
+                    "boot.understated_risk",
+                    ld_domain::RepairRisk::Low,
+                    vec!["ubuntu"],
+                    vec![ld_playbooks::PlaybookStep {
+                        id: "rebuild".to_owned(),
+                        operation_id: "boot.initramfs.rebuild".to_owned(),
+                        arguments: json!({}),
+                        timeout_seconds: 120,
+                        preconditions: Vec::new(),
+                        backup: BackupRequirement::None,
+                        verify: None,
+                        rollback: None,
+                    }],
+                    Some((&sk, key_id)),
+                ),
+            ),
         ];
         for (name, yaml) in fixtures {
             root.write(&format!("playbooks/{name}"), &yaml);
@@ -2423,6 +2494,7 @@ mod tests {
             ("pkg.deferred_refresh", "Blocked: package metadata"),
             ("sys.critical_test", "Blocked: critical-risk"),
             ("sys.high_test", "Blocked: high-risk"),
+            ("boot.understated_risk", "Blocked: high-risk"),
             (
                 "sys.platform_mismatch",
                 "Blocked: this playbook does not support",
@@ -2439,6 +2511,15 @@ mod tests {
                 "unexpected availability for {id}: {}",
                 review.execution_availability
             );
+            if id == "boot.understated_risk" {
+                assert_eq!(review.risk.label, "High");
+                assert_eq!(review.steps[0].risk.label, "High");
+                assert!(!review.bulk_fix_all_allowed);
+                assert_eq!(
+                    review.required_confirmation_phrase.as_deref(),
+                    Some(crate::labels::REQUIRED_HIGH_RISK_PHRASE)
+                );
+            }
         }
     }
 

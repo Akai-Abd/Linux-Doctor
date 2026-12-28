@@ -24,8 +24,8 @@ use ld_config::{AppConfig, redact_text};
 use ld_diagnostics::{CorrelationReport, CorrelationRole, correlate_findings};
 use ld_domain::{
     Device, DiagnosticCategory, Evidence, EvidenceSource, Finding, InitSystem, OsInfo,
-    PackageManagerKind, RedactionLevel, RepairPlan, ResultStatus, ScanStatus, ScanSummary,
-    Severity,
+    PackageManagerKind, RedactionLevel, RepairPlan, RepairRisk, ResultStatus, ScanStatus,
+    ScanSummary, Severity,
 };
 use ld_playbooks::Playbook;
 use ld_repair::RepairProgressEvent;
@@ -154,22 +154,25 @@ pub(crate) fn plan_to_review_dto(plan: &RepairPlan) -> RepairReviewDto {
     }
 }
 
-/// Converts a declarative [`Playbook`] into a review screen DTO.
+/// Converts a declarative [`Playbook`] into a review screen DTO using computed effective risk.
 pub(crate) fn playbook_to_review_dto(
     playbook: &Playbook,
+    effective_risk: RepairRisk,
+    step_risks: &[RepairRisk],
     can_execute: bool,
     execution_mode_label: &str,
     availability: &str,
 ) -> RepairReviewDto {
-    let risk = risk_display(playbook.risk);
+    let risk = risk_display(effective_risk);
     let steps = playbook
         .operations
         .iter()
-        .map(|step| RepairStepDisplayDto {
+        .enumerate()
+        .map(|(idx, step)| RepairStepDisplayDto {
             step_id: step.id.clone(),
             operation_id: step.operation_id.clone(),
             title: step.operation_id.clone(),
-            risk: risk.clone(),
+            risk: risk_display(step_risks.get(idx).copied().unwrap_or(effective_risk)),
             reversible: step.rollback.is_some(),
             state_label: "Pending review".to_owned(),
             output_summary: None,
@@ -186,7 +189,7 @@ pub(crate) fn playbook_to_review_dto(
         risk: risk.clone(),
         steps,
         requires_reboot: playbook.requires_reboot,
-        required_confirmation_phrase: required_confirmation_phrase(playbook.risk, &playbook.id),
+        required_confirmation_phrase: required_confirmation_phrase(effective_risk, &playbook.id),
         bulk_fix_all_allowed: !risk.requires_typed_confirmation,
         backup_notice: BACKUP_NOTICE.to_owned(),
         execution_availability: availability.to_owned(),
@@ -1980,7 +1983,14 @@ mod tests {
             signature: None,
         };
 
-        let dto = playbook_to_review_dto(&playbook, false, "Blocked", "High risk blocked");
+        let dto = playbook_to_review_dto(
+            &playbook,
+            RepairRisk::High,
+            &[RepairRisk::High],
+            false,
+            "Blocked",
+            "High risk blocked",
+        );
         assert_eq!(dto.plan_id, "preview-storage.offline_check");
         assert_eq!(dto.playbook_id, "storage.offline_check");
         assert_eq!(dto.playbook_version, "1.2.0");

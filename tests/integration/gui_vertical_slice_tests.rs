@@ -636,7 +636,10 @@ fn qml_approval_gating_frame_layouts_and_signals_are_honest() {
     );
     assert!(approval_footer.contains("text: footer.typedPhrase"));
     assert!(approval_footer.contains("id: phraseField"));
-    assert!(approval_footer.contains("phraseField.clear()"));
+    assert!(
+        approval_footer
+            .contains("phraseField.text = Qt.binding(function() { return footer.typedPhrase })")
+    );
     assert!(approval_footer.contains("onPlanIdChanged: resetConfirmation()"));
     assert!(approval_footer.contains("onRequiredPhraseChanged: resetConfirmation()"));
 

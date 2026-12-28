@@ -27,7 +27,7 @@ Frame {
             ackCheckBox.checked = Qt.binding(function() { return footer.acknowledged })
         }
         if (phraseField) {
-            phraseField.clear()
+            phraseField.text = Qt.binding(function() { return footer.typedPhrase })
         }
     }
 
