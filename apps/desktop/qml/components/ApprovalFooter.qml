@@ -23,6 +23,9 @@ Frame {
     function resetConfirmation() {
         acknowledged = false
         typedPhrase = ""
+        if (ackCheckBox) {
+            ackCheckBox.checked = Qt.binding(function() { return footer.acknowledged })
+        }
         if (phraseField) {
             phraseField.clear()
         }
@@ -39,11 +42,12 @@ Frame {
         spacing: 8
 
         CheckBox {
+            id: ackCheckBox
             text: qsTr("I have reviewed the exact steps, risk, and backup limitations.")
             checked: footer.acknowledged
             enabled: footer.canExecute
             activeFocusOnTab: true
-            onToggled: footer.acknowledged = checked
+            onCheckedChanged: footer.acknowledged = checked
             Accessible.name: qsTr("Acknowledge repair plan review")
         }
 

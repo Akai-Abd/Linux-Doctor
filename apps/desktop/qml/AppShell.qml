@@ -32,31 +32,35 @@ FocusScope {
     Accessible.name: qsTr("Application shell")
     Accessible.description: qsTr("Main navigation, header toolbar, and active diagnostic screen")
 
-    Keys.onEscapePressed: shell.cancelScanRequested()
+    Keys.onEscapePressed: if (shell.isScanning) shell.cancelScanRequested()
 
-    function pageForId(pageId) {
+    function componentForId(pageId) {
         switch (pageId) {
-        case "overview": return overviewPage
-        case "diagnostics": return diagnosticsPage
-        case "finding_detail": return findingDetailPage
-        case "hardware": return hardwarePage
-        case "cpu_memory": return cpuMemoryPage
-        case "gpu_display": return gpuDisplayPage
-        case "audio": return audioPage
-        case "storage": return storagePage
-        case "network": return networkPage
-        case "packages": return packagesPage
-        case "boot_kernel": return bootKernelPage
-        case "repair_review": return repairReviewPage
-        case "repair_progress": return repairProgressPage
-        case "repair_history": return repairHistoryPage
-        case "reports": return reportsPage
-        case "settings": return settingsPage
-        default: return overviewPage
+        case "overview": return overviewPageComponent
+        case "diagnostics": return diagnosticsPageComponent
+        case "finding_detail": return findingDetailPageComponent
+        case "hardware": return hardwarePageComponent
+        case "cpu_memory": return cpuMemoryPageComponent
+        case "gpu_display": return gpuDisplayPageComponent
+        case "audio": return audioPageComponent
+        case "storage": return storagePageComponent
+        case "network": return networkPageComponent
+        case "packages": return packagesPageComponent
+        case "boot_kernel": return bootKernelPageComponent
+        case "repair_review": return repairReviewPageComponent
+        case "repair_progress": return repairProgressPageComponent
+        case "repair_history": return repairHistoryPageComponent
+        case "reports": return reportsPageComponent
+        case "settings": return settingsPageComponent
+        default: return overviewPageComponent
         }
     }
 
-    onCurrentPageChanged: stackView.replace(pageForId(currentPage))
+    onCurrentPageChanged: {
+        if (stackView.depth > 0) {
+            stackView.replace(null, componentForId(currentPage), {}, StackView.Immediate)
+        }
+    }
 
     ColumnLayout {
         anchors.fill: parent
@@ -250,7 +254,7 @@ FocusScope {
                 Layout.rightMargin: 16
                 Layout.topMargin: 12
                 Layout.bottomMargin: 12
-                initialItem: overviewPage
+                initialItem: shell.componentForId(shell.currentPage)
                 clip: true
 
                 Accessible.role: Accessible.Pane
@@ -296,20 +300,93 @@ FocusScope {
         }
     }
 
-    OverviewPage { id: overviewPage; visible: false; viewModel: shell.shellViewModel.overview || ({}); isScanning: shell.isScanning; onRunScanClicked: shell.runScanRequested([]); onFindingSelected: function(findingId) { shell.findingSelected(findingId) } }
-    DiagnosticsPage { id: diagnosticsPage; visible: false; viewModel: shell.shellViewModel.diagnostics || ({}); isScanning: shell.isScanning; onStartScanClicked: function(cats) { shell.runScanRequested(cats) }; onCancelScanClicked: shell.cancelScanRequested() }
-    FindingDetailPage { id: findingDetailPage; visible: false; viewModel: shell.shellViewModel.finding_detail || ({}); onReviewRepairClicked: function(playbookId) { shell.reviewRepairRequested(playbookId) } }
-    HardwarePage { id: hardwarePage; visible: false; viewModel: shell.shellViewModel.hardware || ({}) }
-    CpuMemoryPage { id: cpuMemoryPage; visible: false; viewModel: shell.shellViewModel.cpu_memory || ({}) }
-    GpuDisplayPage { id: gpuDisplayPage; visible: false; viewModel: shell.shellViewModel.gpu_display || ({}) }
-    AudioPage { id: audioPage; visible: false; viewModel: shell.shellViewModel.audio || ({}) }
-    StoragePage { id: storagePage; visible: false; viewModel: shell.shellViewModel.storage || ({}) }
-    NetworkPage { id: networkPage; visible: false; viewModel: shell.shellViewModel.network || ({}) }
-    PackagesPage { id: packagesPage; visible: false; viewModel: shell.shellViewModel.packages || ({}) }
-    BootKernelPage { id: bootKernelPage; visible: false; viewModel: shell.shellViewModel.boot_kernel || ({}) }
-    RepairReviewPage { id: repairReviewPage; visible: false; viewModel: shell.shellViewModel.repair_review || ({}); approvalMessage: shell.approvalMessage; onProceedToProgress: function(acknowledged, typedPhrase) { shell.repairApprovalSubmitted(acknowledged, typedPhrase) } }
-    RepairProgressPage { id: repairProgressPage; visible: false; viewModel: shell.shellViewModel.repair_progress || ({}); isRepairing: shell.isRepairing; onCancelRepairClicked: shell.cancelRepairRequested() }
-    RepairHistoryPage { id: repairHistoryPage; visible: false; viewModel: shell.shellViewModel.repair_history || ({}) }
-    ReportsPage { id: reportsPage; visible: false; viewModel: shell.shellViewModel.reports || ({}); reportPreview: shell.reportPreview; onExportClicked: shell.exportReportRequested() }
-    SettingsPage { id: settingsPage; visible: false; viewModel: shell.shellViewModel.settings || ({}) }
+    Component {
+        id: overviewPageComponent
+        OverviewPage {
+            viewModel: shell.shellViewModel.overview || ({})
+            isScanning: shell.isScanning
+            onRunScanClicked: shell.runScanRequested([])
+            onFindingSelected: function(findingId) { shell.findingSelected(findingId) }
+        }
+    }
+    Component {
+        id: diagnosticsPageComponent
+        DiagnosticsPage {
+            viewModel: shell.shellViewModel.diagnostics || ({})
+            isScanning: shell.isScanning
+            onStartScanClicked: function(cats) { shell.runScanRequested(cats) }
+            onCancelScanClicked: shell.cancelScanRequested()
+        }
+    }
+    Component {
+        id: findingDetailPageComponent
+        FindingDetailPage {
+            viewModel: shell.shellViewModel.finding_detail || ({})
+            onReviewRepairClicked: function(playbookId) { shell.reviewRepairRequested(playbookId) }
+        }
+    }
+    Component {
+        id: hardwarePageComponent
+        HardwarePage { viewModel: shell.shellViewModel.hardware || ({}) }
+    }
+    Component {
+        id: cpuMemoryPageComponent
+        CpuMemoryPage { viewModel: shell.shellViewModel.cpu_memory || ({}) }
+    }
+    Component {
+        id: gpuDisplayPageComponent
+        GpuDisplayPage { viewModel: shell.shellViewModel.gpu_display || ({}) }
+    }
+    Component {
+        id: audioPageComponent
+        AudioPage { viewModel: shell.shellViewModel.audio || ({}) }
+    }
+    Component {
+        id: storagePageComponent
+        StoragePage { viewModel: shell.shellViewModel.storage || ({}) }
+    }
+    Component {
+        id: networkPageComponent
+        NetworkPage { viewModel: shell.shellViewModel.network || ({}) }
+    }
+    Component {
+        id: packagesPageComponent
+        PackagesPage { viewModel: shell.shellViewModel.packages || ({}) }
+    }
+    Component {
+        id: bootKernelPageComponent
+        BootKernelPage { viewModel: shell.shellViewModel.boot_kernel || ({}) }
+    }
+    Component {
+        id: repairReviewPageComponent
+        RepairReviewPage {
+            viewModel: shell.shellViewModel.repair_review || ({})
+            approvalMessage: shell.approvalMessage
+            onProceedToProgress: function(acknowledged, typedPhrase) { shell.repairApprovalSubmitted(acknowledged, typedPhrase) }
+        }
+    }
+    Component {
+        id: repairProgressPageComponent
+        RepairProgressPage {
+            viewModel: shell.shellViewModel.repair_progress || ({})
+            isRepairing: shell.isRepairing
+            onCancelRepairClicked: shell.cancelRepairRequested()
+        }
+    }
+    Component {
+        id: repairHistoryPageComponent
+        RepairHistoryPage { viewModel: shell.shellViewModel.repair_history || ({}) }
+    }
+    Component {
+        id: reportsPageComponent
+        ReportsPage {
+            viewModel: shell.shellViewModel.reports || ({})
+            reportPreview: shell.reportPreview
+            onExportClicked: shell.exportReportRequested()
+        }
+    }
+    Component {
+        id: settingsPageComponent
+        SettingsPage { viewModel: shell.shellViewModel.settings || ({}) }
+    }
 }
