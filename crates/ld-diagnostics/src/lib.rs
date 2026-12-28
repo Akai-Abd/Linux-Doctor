@@ -1,5 +1,12 @@
 //! Bounded async diagnostic scan orchestrator and coverage tracking (TDD §7.1–§7.7).
 
+pub mod correlation;
+
+pub use correlation::{
+    CAUSATION_DISCLAIMER, CORRELATION_ENGINE_MODE, CorrelationChain, CorrelationReport,
+    CorrelationRole, CorrelationStep, correlate_findings,
+};
+
 use ld_collectors::{Collector, CollectorContext};
 use ld_domain::{
     AppError, ErrorCode, Evidence, Finding, ScanCoverage, ScanId, ScanRequest, ScanStatus,
