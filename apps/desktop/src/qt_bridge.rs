@@ -14,7 +14,7 @@ use ld_app_service::{
 use std::future::Future;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc;
 
@@ -76,6 +76,62 @@ mod ffi {
     impl cxx_qt::Threading for LinuxDoctorBridge {}
 }
 
+/// Monotonic per-operation request counters preventing stale async completions from overwriting
+/// newer UI state on the Qt event loop.
+#[derive(Default)]
+pub(crate) struct RequestCounters {
+    snapshot: AtomicU64,
+    finding: AtomicU64,
+    search: AtomicU64,
+    report: AtomicU64,
+}
+
+impl RequestCounters {
+    fn begin(counter: &AtomicU64) -> u64 {
+        counter.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn is_latest(counter: &AtomicU64, id: u64) -> bool {
+        counter.load(Ordering::SeqCst) == id
+    }
+
+    pub(crate) fn begin_snapshot(&self) -> u64 {
+        Self::begin(&self.snapshot)
+    }
+
+    pub(crate) fn is_latest_snapshot(&self, id: u64) -> bool {
+        Self::is_latest(&self.snapshot, id)
+    }
+
+    pub(crate) fn begin_finding(&self) -> u64 {
+        Self::begin(&self.finding)
+    }
+
+    pub(crate) fn is_latest_finding(&self, id: u64) -> bool {
+        Self::is_latest(&self.finding, id)
+    }
+
+    pub(crate) fn invalidate_finding(&self) {
+        let _ = self.begin_finding();
+    }
+
+    pub(crate) fn begin_search(&self) -> u64 {
+        Self::begin(&self.search)
+    }
+
+    pub(crate) fn is_latest_search(&self, id: u64) -> bool {
+        Self::is_latest(&self.search, id)
+    }
+
+    pub(crate) fn begin_report(&self) -> u64 {
+        Self::begin(&self.report)
+    }
+
+    pub(crate) fn is_latest_report(&self, id: u64) -> bool {
+        Self::is_latest(&self.report, id)
+    }
+}
+
 /// Inner Rust state backing `LinuxDoctorBridge`.
 pub struct LinuxDoctorBridgeRust {
     shell_json: QString,
@@ -87,6 +143,7 @@ pub struct LinuxDoctorBridgeRust {
     approval_message: QString,
     active_cancel: Option<CancellationHandle>,
     cached_shell: Option<DesktopShellViewModel>,
+    requests: RequestCounters,
 }
 
 impl Default for LinuxDoctorBridgeRust {
@@ -101,6 +158,7 @@ impl Default for LinuxDoctorBridgeRust {
             approval_message: QString::default(),
             active_cancel: None,
             cached_shell: None,
+            requests: RequestCounters::default(),
         }
     }
 }
@@ -173,8 +231,16 @@ fn format_safe_error(err: &SafeUiError) -> String {
     format!("{:?}: {}", err.code, err.message)
 }
 
-fn queue_error(qt_thread: &cxx_qt::CxxQtThread<ffi::LinuxDoctorBridge>, message: String) {
+fn queue_error_if_latest(
+    qt_thread: &cxx_qt::CxxQtThread<ffi::LinuxDoctorBridge>,
+    req_id: u64,
+    is_latest: fn(&RequestCounters, u64) -> bool,
+    message: String,
+) {
     let _ = qt_thread.queue(move |mut qobject| {
+        if !is_latest(&qobject.rust().requests, req_id) {
+            return;
+        }
         let qmsg = QString::from(message.as_str());
         qobject.as_mut().set_status_message(qmsg.clone());
         qobject.as_mut().error_occurred(qmsg);
@@ -294,6 +360,7 @@ pub(crate) fn format_approval_outcome(
 impl ffi::LinuxDoctorBridge {
     /// Loads the latest persisted snapshot from `ld-app-service` on the background worker.
     pub fn refresh_snapshot(mut self: Pin<&mut Self>) {
+        let req_id = self.rust().requests.begin_snapshot();
         self.as_mut()
             .set_status_message(QString::from("Loading diagnostic snapshot…"));
         let qt_thread = self.qt_thread();
@@ -301,7 +368,12 @@ impl ffi::LinuxDoctorBridge {
             let service = match open_bridge_service() {
                 Ok(svc) => svc,
                 Err(msg) => {
-                    queue_error(&qt_thread, msg);
+                    queue_error_if_latest(
+                        &qt_thread,
+                        req_id,
+                        RequestCounters::is_latest_snapshot,
+                        msg,
+                    );
                     return;
                 }
             };
@@ -309,14 +381,19 @@ impl ffi::LinuxDoctorBridge {
                 Ok(snapshot) => {
                     let shell = DesktopShellViewModel::from_snapshot(&snapshot);
                     let Ok(json) = serde_json::to_string(&shell) else {
-                        queue_error(
+                        queue_error_if_latest(
                             &qt_thread,
+                            req_id,
+                            RequestCounters::is_latest_snapshot,
                             "Failed to serialize desktop shell snapshot.".to_owned(),
                         );
                         return;
                     };
                     let findings_total = shell.overview.findings_total;
                     let _ = qt_thread.queue(move |mut qobject| {
+                        if !qobject.rust().requests.is_latest_snapshot(req_id) {
+                            return;
+                        }
                         qobject.as_mut().rust_mut().cached_shell = Some(shell);
                         qobject
                             .as_mut()
@@ -326,7 +403,12 @@ impl ffi::LinuxDoctorBridge {
                         ));
                     });
                 }
-                Err(err) => queue_error(&qt_thread, format_safe_error(&err)),
+                Err(err) => queue_error_if_latest(
+                    &qt_thread,
+                    req_id,
+                    RequestCounters::is_latest_snapshot,
+                    format_safe_error(&err),
+                ),
             }
         });
         if !spawned {
@@ -340,6 +422,9 @@ impl ffi::LinuxDoctorBridge {
     pub fn navigate(mut self: Pin<&mut Self>, page_id: &QString) {
         let raw = page_id.to_string();
         if let Some(valid) = validate_page_id(&raw) {
+            if valid != "finding_detail" {
+                self.rust().requests.invalidate_finding();
+            }
             self.as_mut().set_current_page(QString::from(valid));
             let title = ScreenId::ALL
                 .into_iter()
@@ -358,6 +443,7 @@ impl ffi::LinuxDoctorBridge {
 
     /// Loads full finding details for `finding_id` from the latest scan without blocking the GUI.
     pub fn select_finding(mut self: Pin<&mut Self>, finding_id: &QString) {
+        let req_id = self.rust().requests.begin_finding();
         let id = finding_id.to_string();
         let trimmed = id.trim().to_owned();
         if trimmed.is_empty() {
@@ -385,13 +471,21 @@ impl ffi::LinuxDoctorBridge {
             let service = match open_bridge_service() {
                 Ok(svc) => svc,
                 Err(msg) => {
-                    queue_error(&qt_thread, msg);
+                    queue_error_if_latest(
+                        &qt_thread,
+                        req_id,
+                        RequestCounters::is_latest_finding,
+                        msg,
+                    );
                     return;
                 }
             };
             match service.load_finding_detail(&trimmed).await {
                 Ok(Some(detail)) => {
                     let _ = qt_thread.queue(move |mut qobject| {
+                        if !qobject.rust().requests.is_latest_finding(req_id) {
+                            return;
+                        }
                         let title = detail.header.title.clone();
                         match apply_and_serialize_finding(
                             qobject.rust().cached_shell.as_ref(),
@@ -417,11 +511,18 @@ impl ffi::LinuxDoctorBridge {
                         }
                     });
                 }
-                Ok(None) => queue_error(
+                Ok(None) => queue_error_if_latest(
                     &qt_thread,
+                    req_id,
+                    RequestCounters::is_latest_finding,
                     format!("Finding '{trimmed}' was not found in the latest scan."),
                 ),
-                Err(err) => queue_error(&qt_thread, format_safe_error(&err)),
+                Err(err) => queue_error_if_latest(
+                    &qt_thread,
+                    req_id,
+                    RequestCounters::is_latest_finding,
+                    format_safe_error(&err),
+                ),
             }
         });
         if !spawned {
@@ -471,6 +572,9 @@ impl ffi::LinuxDoctorBridge {
                         };
                         let findings_count = data.findings.len();
                         let _ = qt_thread.queue(move |mut qobject| {
+                            // Advance snapshot sequence so any in-flight refresh_snapshot started
+                            // before this scan completed cannot overwrite the fresh post-scan state.
+                            let _ = qobject.rust().requests.begin_snapshot();
                             qobject.as_mut().rust_mut().active_cancel = None;
                             qobject.as_mut().rust_mut().cached_shell = Some(shell);
                             qobject.as_mut().set_is_scanning(false);
@@ -527,13 +631,26 @@ impl ffi::LinuxDoctorBridge {
 
     /// Searches bundled and local offline knowledge sources on the background worker.
     pub fn search_knowledge(mut self: Pin<&mut Self>, query: &QString) {
+        let req_id = self.rust().requests.begin_search();
         let query_text = query.to_string();
+        if query_text.trim().is_empty() {
+            self.as_mut().set_search_results_json(QString::default());
+            self.as_mut()
+                .set_status_message(QString::from("Cleared offline knowledge search."));
+            return;
+        }
+
         let qt_thread = self.qt_thread();
         let spawned = spawn_background(async move {
             let service = match open_bridge_service() {
                 Ok(svc) => svc,
                 Err(msg) => {
-                    queue_error(&qt_thread, msg);
+                    queue_error_if_latest(
+                        &qt_thread,
+                        req_id,
+                        RequestCounters::is_latest_search,
+                        msg,
+                    );
                     return;
                 }
             };
@@ -543,14 +660,19 @@ impl ffi::LinuxDoctorBridge {
             {
                 Ok(response) => {
                     let Ok(json) = serde_json::to_string(&response) else {
-                        queue_error(
+                        queue_error_if_latest(
                             &qt_thread,
+                            req_id,
+                            RequestCounters::is_latest_search,
                             "Failed to serialize offline search results.".to_owned(),
                         );
                         return;
                     };
                     let total = response.total_matches;
                     let _ = qt_thread.queue(move |mut qobject| {
+                        if !qobject.rust().requests.is_latest_search(req_id) {
+                            return;
+                        }
                         qobject
                             .as_mut()
                             .set_search_results_json(QString::from(json.as_str()));
@@ -559,7 +681,12 @@ impl ffi::LinuxDoctorBridge {
                         ));
                     });
                 }
-                Err(err) => queue_error(&qt_thread, format_safe_error(&err)),
+                Err(err) => queue_error_if_latest(
+                    &qt_thread,
+                    req_id,
+                    RequestCounters::is_latest_search,
+                    format_safe_error(&err),
+                ),
             }
         });
         if !spawned {
@@ -594,6 +721,7 @@ impl ffi::LinuxDoctorBridge {
 
     /// Generates a redacted report preview JSON payload on the background worker.
     pub fn export_report_preview(mut self: Pin<&mut Self>) {
+        let req_id = self.rust().requests.begin_report();
         self.as_mut()
             .set_status_message(QString::from("Generating redacted report preview…"));
         let qt_thread = self.qt_thread();
@@ -601,21 +729,31 @@ impl ffi::LinuxDoctorBridge {
             let service = match open_bridge_service() {
                 Ok(svc) => svc,
                 Err(msg) => {
-                    queue_error(&qt_thread, msg);
+                    queue_error_if_latest(
+                        &qt_thread,
+                        req_id,
+                        RequestCounters::is_latest_report,
+                        msg,
+                    );
                     return;
                 }
             };
             match service.build_report_preview(None).await {
                 Ok(preview) => {
                     let Ok(json) = serde_json::to_string(&preview) else {
-                        queue_error(
+                        queue_error_if_latest(
                             &qt_thread,
+                            req_id,
+                            RequestCounters::is_latest_report,
                             "Failed to serialize redacted report preview.".to_owned(),
                         );
                         return;
                     };
                     let excluded = preview.excluded_evidence_count;
                     let _ = qt_thread.queue(move |mut qobject| {
+                        if !qobject.rust().requests.is_latest_report(req_id) {
+                            return;
+                        }
                         qobject
                             .as_mut()
                             .set_report_preview_json(QString::from(json.as_str()));
@@ -627,7 +765,12 @@ impl ffi::LinuxDoctorBridge {
                         ));
                     });
                 }
-                Err(err) => queue_error(&qt_thread, format_safe_error(&err)),
+                Err(err) => queue_error_if_latest(
+                    &qt_thread,
+                    req_id,
+                    RequestCounters::is_latest_report,
+                    format_safe_error(&err),
+                ),
             }
         });
         if !spawned {
@@ -866,5 +1009,77 @@ mod tests {
         let (ok, msg) = format_approval_outcome(Some(&low), true, "");
         assert!(!ok);
         assert!(msg.contains("Polkit authorization"));
+    }
+
+    #[test]
+    fn request_counters_keep_only_latest_id_per_lane() {
+        let counters = RequestCounters::default();
+
+        let s1 = counters.begin_snapshot();
+        let s2 = counters.begin_snapshot();
+        assert!(!counters.is_latest_snapshot(s1));
+        assert!(counters.is_latest_snapshot(s2));
+
+        let f1 = counters.begin_finding();
+        let f2 = counters.begin_finding();
+        assert!(!counters.is_latest_finding(f1));
+        assert!(counters.is_latest_finding(f2));
+
+        let q1 = counters.begin_search();
+        let q2 = counters.begin_search();
+        assert!(!counters.is_latest_search(q1));
+        assert!(counters.is_latest_search(q2));
+
+        let r1 = counters.begin_report();
+        let r2 = counters.begin_report();
+        assert!(!counters.is_latest_report(r1));
+        assert!(counters.is_latest_report(r2));
+    }
+
+    #[test]
+    fn request_counters_invalidate_finding_makes_pending_id_stale() {
+        let counters = RequestCounters::default();
+        let pending = counters.begin_finding();
+        assert!(counters.is_latest_finding(pending));
+
+        counters.invalidate_finding();
+        assert!(!counters.is_latest_finding(pending));
+
+        let next = counters.begin_finding();
+        assert!(next > pending);
+        assert!(counters.is_latest_finding(next));
+    }
+
+    #[test]
+    fn request_counters_lanes_are_independent() {
+        let counters = RequestCounters::default();
+        let snap = counters.begin_snapshot();
+        let finding = counters.begin_finding();
+        let search = counters.begin_search();
+        let report = counters.begin_report();
+
+        let _ = counters.begin_search();
+        assert!(counters.is_latest_snapshot(snap));
+        assert!(counters.is_latest_finding(finding));
+        assert!(!counters.is_latest_search(search));
+        assert!(counters.is_latest_report(report));
+
+        counters.invalidate_finding();
+        assert!(counters.is_latest_snapshot(snap));
+        assert!(!counters.is_latest_finding(finding));
+        assert!(counters.is_latest_report(report));
+    }
+
+    #[test]
+    fn request_counters_scan_completion_bump_invalidates_prior_snapshot() {
+        let counters = RequestCounters::default();
+        let in_flight_refresh = counters.begin_snapshot();
+        assert!(counters.is_latest_snapshot(in_flight_refresh));
+
+        // Simulates run_scan completion advancing the snapshot counter before applying fresh state.
+        let post_scan = counters.begin_snapshot();
+        assert!(post_scan > in_flight_refresh);
+        assert!(!counters.is_latest_snapshot(in_flight_refresh));
+        assert!(counters.is_latest_snapshot(post_scan));
     }
 }
