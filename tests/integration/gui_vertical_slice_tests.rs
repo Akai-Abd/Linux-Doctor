@@ -18,17 +18,18 @@ use ld_app_service::{
     transaction_outcome_label,
 };
 use ld_domain::{
-    AppError, DiagnosticCategory, ErrorCode, FindingId, InitSystem, RepairPlan, RepairPlanId,
-    RepairRisk, RepairStepId, RepairStepPreview, RepairStepResult, RepairStepState,
-    RepairTransaction, RepairTransactionId, RepairTransactionState, ResultStatus, ReviewStatus,
-    ScanRequest, ScanScope, Severity, UnixMillis,
+    AppError, Confidence, DiagnosticCategory, ErrorCode, Finding, FindingId, FindingStatus,
+    InitSystem, RepairPlan, RepairPlanId, RepairRisk, RepairStepId, RepairStepPreview,
+    RepairStepResult, RepairStepState, RepairTransaction, RepairTransactionId,
+    RepairTransactionState, ResultStatus, ReviewStatus, ScanId, ScanRequest, ScanScope, Severity,
+    UnixMillis,
 };
 use ld_knowledge::{KnowledgeCacheEntry, KnowledgeCacheStore, offline_articles};
 use ld_playbooks::{
     BackupRequirement, Playbook, PlaybookPlatforms, PlaybookSignature, PlaybookStep,
     canonical_playbook_payload,
 };
-use ld_storage::SqliteStorage;
+use ld_storage::{ScanRepository, SqliteStorage};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1751,13 +1752,38 @@ async fn seed_offline_search_cache(db_path: &Path) {
     assert_eq!(round_tripped, expected_entry);
 }
 
+async fn seed_sensitive_finding(db_path: &Path, scan_id: ScanId) {
+    let storage = SqliteStorage::open(db_path).expect("open sqlite storage for finding");
+    let now = UnixMillis(1_700_000_000_000);
+    let finding = Finding {
+        id: FindingId::new(),
+        scan_id,
+        rule_id: "offline.redaction.check".to_owned(),
+        rule_version: "1.0.0".to_owned(),
+        title: "Redactioncheck finding for /home/testuser/profile".to_owned(),
+        summary: "Found token=sk-secret9876543210 on host 10.20.30.40".to_owned(),
+        explanation: "Observed /home/testuser/app token=sk-secret9876543210 at 10.20.30.40"
+            .to_owned(),
+        severity: Severity::Medium,
+        confidence: Confidence::High,
+        status: FindingStatus::Open,
+        result: ResultStatus::Detected,
+        evidence_ids: Vec::new(),
+        remediation_ids: Vec::new(),
+        detected_at: now,
+        updated_at: now,
+        deduplication_key: "offline.redaction.check:synthetic".to_owned(),
+        limitations: Vec::new(),
+    };
+    storage
+        .save_findings(&[finding])
+        .await
+        .expect("persist synthetic finding with redactable tokens");
+}
+
 #[tokio::test]
 async fn offline_knowledge_search_covers_all_four_sources_redacts_and_skips_expired_cache() {
     let root = phase_2_ubuntu_fixture("offline-kb-search");
-    root.write(
-        "proc/cpuinfo",
-        "processor\t: 0\nmodel name\t: /home/testuser token=sk-secret9876543210 CPU\n",
-    );
     root.write(
         "proc/meminfo",
         "MemTotal:       1000000 kB\nMemAvailable:     50000 kB\nSwapTotal:            0 kB\n",
@@ -1771,13 +1797,14 @@ async fn offline_knowledge_search_covers_all_four_sources_redacts_and_skips_expi
     seed_offline_search_cache(&db_path).await;
 
     let service = AppService::open(&db_path, root.0.clone(), "x86_64").expect("open app service");
-    match service
+    let scan_dto = match service
         .run_profile_scan(ScanProfile::FullReadOnly, 5_000, None)
         .await
     {
-        AsyncActionState::Success { .. } => {}
+        AsyncActionState::Success { data } => data,
         other => panic!("expected FullReadOnly scan success, got {other:?}"),
-    }
+    };
+    seed_sensitive_finding(&db_path, scan_dto.scan_id).await;
 
     // 1. BundledGuide hit.
     let guide_res = service
@@ -1807,19 +1834,31 @@ async fn offline_knowledge_search_covers_all_four_sources_redacts_and_skips_expi
                 && item.id == "kb.system.files_integrity")
     );
 
-    // 3. LocalFinding hit (redacted).
+    // 3. LocalFinding hit (persisted finding containing real path/secret/IP, redacted on output).
     let finding_res = service
-        .search_offline_knowledge("system.memory.low_available", 10)
+        .search_offline_knowledge("offline.redaction.check", 10)
         .await
         .expect("search local finding");
     let finding_hit = finding_res
         .results
         .iter()
-        .find(|item| item.source == KnowledgeSourceKind::LocalFinding)
-        .expect("expected LocalFinding hit");
+        .find(|item| {
+            item.source == KnowledgeSourceKind::LocalFinding
+                && item.rule_ids == vec!["offline.redaction.check".to_owned()]
+        })
+        .expect("expected synthetic LocalFinding hit");
     assert!(!finding_hit.title.contains("testuser"));
+    assert!(finding_hit.title.contains("[HOME_PATH]"));
     assert!(!finding_hit.summary.contains("sk-secret9876543210"));
+    assert!(!finding_hit.summary.contains("10.20.30.40"));
+    assert!(finding_hit.summary.contains("[REDACTED]"));
+    assert!(finding_hit.summary.contains("[IP]"));
+    assert!(!finding_hit.body_or_steps.contains("testuser"));
     assert!(!finding_hit.body_or_steps.contains("sk-secret9876543210"));
+    assert!(!finding_hit.body_or_steps.contains("10.20.30.40"));
+    assert!(finding_hit.body_or_steps.contains("[HOME_PATH]"));
+    assert!(finding_hit.body_or_steps.contains("[REDACTED]"));
+    assert!(finding_hit.body_or_steps.contains("[IP]"));
 
     // 4. LocalCache hit (unexpired, redacted) and expired entry excluded.
     let cache_res = service
@@ -1852,6 +1891,7 @@ async fn assert_search_redaction_and_wildcards(service: &AppService) {
     for sensitive_probe in [
         "testuser",
         "sk-secret9876543210",
+        "10.20.30.40",
         "cacheuser",
         "cachesecret1234567890",
         "192.168.10.20",
