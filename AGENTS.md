@@ -265,4 +265,5 @@ Verification:
 
 # Project Notes
 
+- **Current target distributions (decided 2026-12-28):** For now, target **Ubuntu and Debian only** (`x86_64`, `systemd`, APT/dpkg, `.deb` packaging). All other distributions (Fedora, Rocky Linux, AlmaLinux, openSUSE, Arch Linux, NixOS, Gentoo, Alpine, Kali, Raspberry Pi OS, etc.) and their package/initramfs/packaging work (`dracut`, `mkinitcpio`, `dnf`, `zypper`, `pacman`, `.rpm`, `PKGBUILD`) are deferred as future plans; do not treat them as current v1.0 scope or blockers.
 - Always end responses with a concise Recommended next steps section only when necessary. Include clear, prioritized options and mark the best option as (Recommended), with a brief rationale or trade-off. If no meaningful next step is needed, omit the section entirely.
