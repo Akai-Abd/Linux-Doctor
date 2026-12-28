@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "../components"
 
 ScrollView {
     id: page
@@ -26,8 +27,12 @@ ScrollView {
             model: page.viewModel.transactions || []
             Frame {
                 Layout.fillWidth: true
-                ColumnLayout {
-                    Label { text: modelData.outcome_label || qsTr("Unknown"); font.bold: true }
+                contentItem: ColumnLayout {
+                    RiskBadge {
+                        labelText: (modelData.risk && modelData.risk.label) ? modelData.risk.label : qsTr("Unavailable")
+                        iconToken: (modelData.risk && modelData.risk.icon) ? modelData.risk.icon : "info-circle"
+                    }
+                    Label { text: qsTr("%1 • %2").arg(modelData.playbook_id || qsTr("Unavailable")).arg(modelData.outcome_label || qsTr("Unknown")); font.bold: true }
                     Label { text: modelData.rollback_status || "" }
                     Label { text: qsTr("Correlation ID: %1").arg(modelData.audit_correlation_id || "") }
                 }

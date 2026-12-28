@@ -15,8 +15,7 @@ Frame {
     Accessible.name: qsTr("Action status: %1").arg(banner.status)
     Accessible.description: banner.message || (banner.progress ? banner.progress.label : "")
 
-    ColumnLayout {
-        Layout.fillWidth: true
+    contentItem: ColumnLayout {
         spacing: 6
 
         RowLayout {

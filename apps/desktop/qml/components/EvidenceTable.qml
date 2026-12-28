@@ -20,8 +20,7 @@ ColumnLayout {
         model: table.evidence || []
         Frame {
             Layout.fillWidth: true
-            RowLayout {
-                anchors.fill: parent
+            contentItem: RowLayout {
                 spacing: 12
                 Label { text: modelData.key || ""; font.bold: true; Layout.preferredWidth: 220; wrapMode: Text.WordWrap }
                 Label { text: modelData.value_display || qsTr("Unavailable"); Layout.fillWidth: true; wrapMode: Text.WordWrap }

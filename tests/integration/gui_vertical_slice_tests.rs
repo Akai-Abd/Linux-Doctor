@@ -468,6 +468,21 @@ async fn settings_reject_invalid_retention_and_persist_valid_updates() {
         .unwrap_err();
     assert_eq!(unknown.code, ErrorCode::InvalidArgument);
 
+    let overflow_audit = service
+        .save_setting("audit_retention_days", serde_json::json!(5_000_000_000u64))
+        .await
+        .unwrap_err();
+    assert_eq!(overflow_audit.code, ErrorCode::InvalidArgument);
+
+    let overflow_raw = service
+        .save_setting(
+            "raw_evidence_retention_days",
+            serde_json::json!(5_000_000_000u64),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(overflow_raw.code, ErrorCode::InvalidArgument);
+
     service
         .save_setting("audit_retention_days", serde_json::json!(240))
         .await
@@ -476,6 +491,12 @@ async fn settings_reject_invalid_retention_and_persist_valid_updates() {
         .save_setting("raw_evidence_retention_days", serde_json::json!(14))
         .await
         .unwrap();
+    let overflow_after_valid = service
+        .save_setting("audit_retention_days", serde_json::json!(5_000_000_000u64))
+        .await
+        .unwrap_err();
+    assert_eq!(overflow_after_valid.code, ErrorCode::InvalidArgument);
+
     let snapshot = service.load_snapshot().await.unwrap();
     assert_eq!(snapshot.settings.audit_retention_days, 240);
     assert_eq!(snapshot.settings.raw_evidence_retention_days, 14);
@@ -552,4 +573,79 @@ fn qml_tree_matches_tdd_6_2_and_6_3_with_accessibility_and_no_privileged_leaks()
             );
         }
     }
+}
+
+#[test]
+fn qml_approval_gating_frame_layouts_and_signals_are_honest() {
+    let qml_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/desktop/qml");
+
+    // Finding #4: ApprovalFooter fails closed on empty requiredPhrase and resets on planId/requiredPhrase change.
+    let approval_footer =
+        fs::read_to_string(qml_root.join("components/ApprovalFooter.qml")).unwrap();
+    assert!(approval_footer.contains("property bool requiresTypedConfirmation"));
+    assert!(
+        approval_footer
+            .contains("requiredPhrase !== \"\" && typedPhrase.trim() === requiredPhrase")
+    );
+    assert!(approval_footer.contains("text: footer.typedPhrase"));
+    assert!(approval_footer.contains("onPlanIdChanged: resetConfirmation()"));
+    assert!(approval_footer.contains("onRequiredPhraseChanged: resetConfirmation()"));
+
+    let review_page = fs::read_to_string(qml_root.join("pages/RepairReviewPage.qml")).unwrap();
+    assert!(review_page.contains("requiresTypedConfirmation:"));
+    assert!(review_page.contains("planId: page.viewModel.plan_id"));
+    assert!(
+        review_page.contains("signal proceedToProgress(bool acknowledged, string typedPhrase)")
+    );
+    assert!(review_page.contains("page.proceedToProgress(acknowledged, typedPhrase)"));
+
+    // Finding #5: Frame components use contentItem instead of anchors.fill or top-level Layout.fillWidth.
+    for rel in [
+        "components/MetricCard.qml",
+        "components/FindingList.qml",
+        "components/EvidenceTable.qml",
+        "components/RepairStepList.qml",
+        "components/ApprovalFooter.qml",
+        "components/AsyncStateBanner.qml",
+        "components/ExplanationPanel.qml",
+        "components/PlanSummary.qml",
+        "components/RiskDisclosure.qml",
+        "components/VerificationSummary.qml",
+    ] {
+        let content = fs::read_to_string(qml_root.join(rel)).unwrap();
+        assert!(
+            content.contains("contentItem:"),
+            "QML Frame component {rel} must assign child layout via contentItem:"
+        );
+        assert!(
+            !content.contains("anchors.fill: parent"),
+            "QML Frame component {rel} must not use anchors.fill: parent"
+        );
+    }
+
+    // Finding #6: Signals propagated and AsyncStateBanner status bound dynamically.
+    let app_shell = fs::read_to_string(qml_root.join("AppShell.qml")).unwrap();
+    assert!(app_shell.contains("signal findingSelected(string findingId)"));
+    assert!(
+        app_shell.contains("signal repairApprovalSubmitted(bool acknowledged, string typedPhrase)")
+    );
+    assert!(app_shell.contains("shell.findingSelected(findingId)"));
+    assert!(app_shell.contains("shell.repairApprovalSubmitted(acknowledged, typedPhrase)"));
+
+    let category_grid = fs::read_to_string(qml_root.join("components/CategoryGrid.qml")).unwrap();
+    assert!(category_grid.contains("signal categoryToggled(string category, bool enabled)"));
+    assert!(category_grid.contains("onToggled: grid.categoryToggled"));
+    assert!(!category_grid.contains("checked: true"));
+
+    let diagnostics_page = fs::read_to_string(qml_root.join("pages/DiagnosticsPage.qml")).unwrap();
+    assert!(diagnostics_page.contains("onCategoryToggled:"));
+    assert!(
+        diagnostics_page
+            .contains("onStartRequested: page.startScanClicked(page.selectedCategories)")
+    );
+
+    let progress_page = fs::read_to_string(qml_root.join("pages/RepairProgressPage.qml")).unwrap();
+    assert!(!progress_page.contains("status: \"idle\""));
+    assert!(progress_page.contains("status: page.derivedBannerStatus()"));
+    assert!(progress_page.contains("tx.outcome_label === \"Repaired and verified\""));
 }

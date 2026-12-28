@@ -10,8 +10,7 @@ Frame {
     Accessible.name: qsTr("Repair plan summary")
     Accessible.description: qsTr("Displays playbook title, version, description, and reboot requirement")
 
-    ColumnLayout {
-        Layout.fillWidth: true
+    contentItem: ColumnLayout {
         spacing: 6
         Label { text: summary.plan.title || qsTr("No repair plan selected"); font.bold: true; font.pixelSize: 18 }
         Label { text: summary.plan.description || qsTr("Select a compatible playbook from Finding detail to inspect steps."); wrapMode: Text.WordWrap; Layout.fillWidth: true }

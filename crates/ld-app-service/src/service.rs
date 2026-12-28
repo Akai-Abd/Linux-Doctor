@@ -15,7 +15,7 @@ use ld_collectors::{
     ServicesCollector, StorageCollector,
 };
 use ld_config::{AppConfig, MIN_AUDIT_RETENTION_DAYS};
-use ld_diagnostics::run_scan;
+use ld_diagnostics::run_scan_cancellable;
 use ld_domain::{
     DiagnosticCategory, ErrorCode, RepairPlan, ScanId, ScanRequest, ScanScope, UnixMillis,
 };
@@ -194,22 +194,23 @@ impl AppService {
             Err(error) => return AsyncActionState::Failure { error },
         };
 
-        let output = match cancel {
-            Some(handle) => {
-                tokio::select! {
-                    () = handle.cancelled() => {
-                        return AsyncActionState::Cancelled {
-                            message: "Scan cancelled safely before completion.".to_owned(),
-                        };
-                    }
-                    result = run_scan(request, &collectors, &rules, &self.storage, &platform_id) => result,
-                }
-            }
-            None => run_scan(request, &collectors, &rules, &self.storage, &platform_id).await,
-        };
-
-        let output = match output {
+        let scan_cancel = cancel.map(CancellationHandle::as_scan_cancellation);
+        let output = match run_scan_cancellable(
+            request,
+            &collectors,
+            &rules,
+            &self.storage,
+            &platform_id,
+            scan_cancel,
+        )
+        .await
+        {
             Ok(output) => output,
+            Err(err) if err.code == ErrorCode::OperationCancelled => {
+                return AsyncActionState::Cancelled {
+                    message: err.message,
+                };
+            }
             Err(err) => {
                 return AsyncActionState::Failure {
                     error: SafeUiError::from_app_error(err),
@@ -278,7 +279,7 @@ impl AppService {
 
         let transactions = self
             .storage
-            .list_repair_transactions_readonly(MAX_LIST_ITEMS)
+            .list_repair_transaction_summaries(MAX_LIST_ITEMS)
             .await
             .map_err(SafeUiError::from_app_error)?;
         let notifications = self
@@ -375,11 +376,14 @@ impl AppService {
                 }
             }
             "raw_evidence_retention_days" => {
-                let valid = value.as_u64().is_some_and(|days| days >= 1);
+                let valid = value
+                    .as_u64()
+                    .and_then(|days| u32::try_from(days).ok())
+                    .is_some_and(|days| days >= 1);
                 if !valid {
                     return Err(SafeUiError::new(
                         ErrorCode::InvalidArgument,
-                        "Raw evidence retention must be at least 1 day.",
+                        "Raw evidence retention must be an integer between 1 and 4294967295 days.",
                         false,
                         None::<&str>,
                         "ld-app-service",
@@ -389,12 +393,13 @@ impl AppService {
             "audit_retention_days" => {
                 let valid = value
                     .as_u64()
-                    .is_some_and(|days| days >= u64::from(MIN_AUDIT_RETENTION_DAYS));
+                    .and_then(|days| u32::try_from(days).ok())
+                    .is_some_and(|days| days >= MIN_AUDIT_RETENTION_DAYS);
                 if !valid {
                     return Err(SafeUiError::new(
                         ErrorCode::InvalidArgument,
                         format!(
-                            "Audit retention must be at least {MIN_AUDIT_RETENTION_DAYS} days."
+                            "Audit retention must be an integer between {MIN_AUDIT_RETENTION_DAYS} and 4294967295 days."
                         ),
                         false,
                         None::<&str>,

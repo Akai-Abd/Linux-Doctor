@@ -11,8 +11,7 @@ Frame {
     Accessible.name: qsTr("Explanation and limitations")
     Accessible.description: qsTr("Distinguishes confirmed facts from uncertainty and incomplete checks")
 
-    ColumnLayout {
-        Layout.fillWidth: true
+    contentItem: ColumnLayout {
         spacing: 6
         Label { text: qsTr("Explanation"); font.bold: true }
         Label { text: panel.explanation || qsTr("No explanation available."); wrapMode: Text.WordWrap; Layout.fillWidth: true }

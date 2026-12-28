@@ -3,24 +3,35 @@ import QtQuick.Controls
 import QtQuick.Layouts
 
 // Enforces separate confirmation step and exact typed phrase for High/Critical plans.
-// Never offers bulk "fix all" for destructive actions.
+// Fails closed if requiresTypedConfirmation is true and requiredPhrase is empty.
+// Resets state whenever planId or requiredPhrase changes. Never offers bulk "fix all".
 Frame {
     id: footer
+    property string planId: ""
+    property bool requiresTypedConfirmation: false
     property string requiredPhrase: ""
     property bool requiresSeparateStep: true
     property bool acknowledged: false
     property string typedPhrase: ""
     signal approvalSubmitted(bool acknowledged, string typedPhrase)
 
-    readonly property bool phraseSatisfied: requiredPhrase === "" || typedPhrase.trim() === requiredPhrase
+    readonly property bool needsPhrase: requiresTypedConfirmation || requiredPhrase !== ""
+    readonly property bool phraseSatisfied: !needsPhrase || (requiredPhrase !== "" && typedPhrase.trim() === requiredPhrase)
     readonly property bool canApprove: (!requiresSeparateStep || acknowledged) && phraseSatisfied
+
+    function resetConfirmation() {
+        acknowledged = false
+        typedPhrase = ""
+    }
+
+    onPlanIdChanged: resetConfirmation()
+    onRequiredPhraseChanged: resetConfirmation()
 
     Accessible.role: Accessible.Grouping
     Accessible.name: qsTr("Repair approval controls")
     Accessible.description: qsTr("Separate confirmation and exact typed phrase required for high or critical risk repairs")
 
-    ColumnLayout {
-        Layout.fillWidth: true
+    contentItem: ColumnLayout {
         spacing: 8
 
         CheckBox {
@@ -32,14 +43,25 @@ Frame {
         }
 
         Label {
+            visible: footer.requiresTypedConfirmation && footer.requiredPhrase === ""
+            text: qsTr("Approval blocked: required confirmation phrase is unavailable for this high/critical plan.")
+            font.bold: true
+            wrapMode: Text.WordWrap
+            Layout.fillWidth: true
+        }
+
+        Label {
             visible: footer.requiredPhrase !== ""
             text: qsTr("Type exactly to confirm: %1").arg(footer.requiredPhrase)
             font.bold: true
             wrapMode: Text.WordWrap
+            Layout.fillWidth: true
         }
 
         TextField {
-            visible: footer.requiredPhrase !== ""
+            visible: footer.needsPhrase
+            enabled: footer.requiredPhrase !== ""
+            text: footer.typedPhrase
             placeholderText: footer.requiredPhrase
             activeFocusOnTab: true
             Layout.fillWidth: true

@@ -2,11 +2,9 @@
 
 use crate::labels::{required_confirmation_phrase, risk_display};
 use ld_config::redact_text;
+use ld_diagnostics::ScanCancellation;
 use ld_domain::{AppError, ErrorCode, RepairPlan};
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::Notify;
 
 /// Safe, redacted error DTO exposed to desktop view models (never contains raw SQLite/stderr).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -149,8 +147,7 @@ pub enum AsyncActionState<T> {
 /// Cooperative cancellation handle shared between the GUI thread and async tasks.
 #[derive(Debug, Clone, Default)]
 pub struct CancellationHandle {
-    cancelled: Arc<AtomicBool>,
-    notify: Arc<Notify>,
+    inner: ScanCancellation,
 }
 
 impl CancellationHandle {
@@ -161,21 +158,21 @@ impl CancellationHandle {
 
     /// Signals cooperative cancellation.
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.notify.notify_waiters();
+        self.inner.cancel();
     }
 
     /// Returns `true` once cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+        self.inner.is_cancelled()
     }
 
     /// Resolves when cancellation is requested.
     pub async fn cancelled(&self) {
-        if self.is_cancelled() {
-            return;
-        }
-        self.notify.notified().await;
+        self.inner.cancelled().await;
+    }
+
+    pub(crate) fn as_scan_cancellation(&self) -> &ScanCancellation {
+        &self.inner
     }
 }
 

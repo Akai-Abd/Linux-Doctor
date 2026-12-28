@@ -15,9 +15,8 @@ Frame {
     Accessible.name: qsTr("%1: %2").arg(card.metricTitle).arg(card.primaryText)
     Accessible.description: card.secondaryText
 
-    ColumnLayout {
+    contentItem: ColumnLayout {
         spacing: 4
-        anchors.fill: parent
         Label {
             text: card.metricTitle
             font.bold: true

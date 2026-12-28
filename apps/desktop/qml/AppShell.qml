@@ -11,6 +11,8 @@ FocusScope {
     property string searchQuery: ""
 
     signal navigateRequested(string pageId)
+    signal findingSelected(string findingId)
+    signal repairApprovalSubmitted(bool acknowledged, string typedPhrase)
     signal runScanRequested(var categories)
     signal cancelScanRequested()
     signal exportReportRequested()
@@ -84,7 +86,7 @@ FocusScope {
         }
     }
 
-    OverviewPage { id: overviewPage; visible: false; viewModel: shell.shellViewModel.overview || ({}); onRunScanClicked: shell.runScanRequested([]); onFindingSelected: function() { shell.navigateRequested("finding_detail") } }
+    OverviewPage { id: overviewPage; visible: false; viewModel: shell.shellViewModel.overview || ({}); onRunScanClicked: shell.runScanRequested([]); onFindingSelected: function(findingId) { shell.findingSelected(findingId); shell.navigateRequested("finding_detail") } }
     DiagnosticsPage { id: diagnosticsPage; visible: false; viewModel: shell.shellViewModel.diagnostics || ({}); onStartScanClicked: function(cats) { shell.runScanRequested(cats) }; onCancelScanClicked: shell.cancelScanRequested() }
     FindingDetailPage { id: findingDetailPage; visible: false; viewModel: shell.shellViewModel.finding_detail || ({}); onReviewRepairClicked: shell.navigateRequested("repair_review") }
     HardwarePage { id: hardwarePage; visible: false; viewModel: shell.shellViewModel.hardware || ({}) }
@@ -95,7 +97,7 @@ FocusScope {
     NetworkPage { id: networkPage; visible: false; viewModel: shell.shellViewModel.network || ({}) }
     PackagesPage { id: packagesPage; visible: false; viewModel: shell.shellViewModel.packages || ({}) }
     BootKernelPage { id: bootKernelPage; visible: false; viewModel: shell.shellViewModel.boot_kernel || ({}) }
-    RepairReviewPage { id: repairReviewPage; visible: false; viewModel: shell.shellViewModel.repair_review || ({}); onProceedToProgress: shell.navigateRequested("repair_progress") }
+    RepairReviewPage { id: repairReviewPage; visible: false; viewModel: shell.shellViewModel.repair_review || ({}); onProceedToProgress: function(acknowledged, typedPhrase) { shell.repairApprovalSubmitted(acknowledged, typedPhrase); shell.navigateRequested("repair_progress") } }
     RepairProgressPage { id: repairProgressPage; visible: false; viewModel: shell.shellViewModel.repair_progress || ({}) }
     RepairHistoryPage { id: repairHistoryPage; visible: false; viewModel: shell.shellViewModel.repair_history || ({}) }
     ReportsPage { id: reportsPage; visible: false; viewModel: shell.shellViewModel.reports || ({}); onExportClicked: shell.exportReportRequested() }

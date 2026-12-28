@@ -9,19 +9,19 @@ use crate::dto::{
     ScanHistoryItemDto, SettingsScreenDto, StorageScreenDto,
 };
 use crate::labels::{
-    MetricDisplay, SamplingMode, confidence_label, finding_status_label,
-    required_confirmation_phrase, result_status_label, risk_display, severity_display,
-    step_state_label, transaction_outcome_label,
+    MetricDisplay, RiskDisplay, SamplingMode, UNAVAILABLE_LABEL, confidence_label,
+    finding_status_label, repair_outcome_label, required_confirmation_phrase, result_status_label,
+    risk_display, severity_display, step_state_label,
 };
 use crate::state::ProgressState;
 use ld_config::{AppConfig, redact_text};
 use ld_domain::{
     Device, DiagnosticCategory, Evidence, EvidenceSource, Finding, InitSystem, OsInfo,
-    PackageManagerKind, RedactionLevel, RepairPlan, RepairRisk, RepairTransaction, ResultStatus,
-    ScanStatus, ScanSummary, Severity,
+    PackageManagerKind, RedactionLevel, RepairPlan, ResultStatus, ScanStatus, ScanSummary,
+    Severity,
 };
 use ld_reporting::ReportPreview;
-use ld_storage::NotificationRecord;
+use ld_storage::{NotificationRecord, RepairTransactionSummaryRecord};
 use std::collections::HashMap;
 
 /// UI runtime disclosure explaining current Qt 6/QML build status (`ADR-006`).
@@ -43,7 +43,7 @@ pub(crate) struct SnapshotInput {
     pub scans: Vec<ScanSummary>,
     pub latest_evidence: Vec<Evidence>,
     pub latest_findings: Vec<Finding>,
-    pub transactions: Vec<RepairTransaction>,
+    pub transactions: Vec<RepairTransactionSummaryRecord>,
     pub notifications: Vec<NotificationRecord>,
     pub config: AppConfig,
     pub report_preview: Option<ReportPreview>,
@@ -485,10 +485,13 @@ fn build_boot_kernel(os_info: Option<&OsInfo>) -> BootKernelScreenDto {
 }
 
 fn build_repair_screens(
-    transactions: &[RepairTransaction],
+    transactions: &[RepairTransactionSummaryRecord],
 ) -> (RepairProgressScreenDto, RepairHistoryScreenDto) {
     let tx_dtos: Vec<RepairTransactionDto> = transactions.iter().map(transaction_to_dto).collect();
     let active_tx = tx_dtos.first().cloned();
+    let banner_status = active_tx.as_ref().map_or("idle", |tx| {
+        repair_banner_status(tx.state, tx.outcome_label.as_str())
+    });
     let progress = ProgressState::Indeterminate {
         label: active_tx.as_ref().map_or_else(
             || "No repair transaction active".to_owned(),
@@ -498,6 +501,7 @@ fn build_repair_screens(
     (
         RepairProgressScreenDto {
             active_transaction: active_tx,
+            banner_status: banner_status.to_owned(),
             progress,
             can_cancel: false,
             backend_status: REPAIR_BACKEND_STATUS.to_owned(),
@@ -507,6 +511,31 @@ fn build_repair_screens(
             notice: "Read-only audit history. Live privileged repairs are unavailable until Task 7 and Polkit VM gates complete.".to_owned(),
         },
     )
+}
+
+fn repair_banner_status(
+    state: ld_domain::RepairTransactionState,
+    outcome_label: &str,
+) -> &'static str {
+    use ld_domain::RepairTransactionState;
+    match state {
+        RepairTransactionState::Preflight
+        | RepairTransactionState::Executing
+        | RepairTransactionState::Verifying
+        | RepairTransactionState::RollingBack => "loading",
+        RepairTransactionState::Succeeded if outcome_label == "Repaired and verified" => "success",
+        RepairTransactionState::Succeeded
+        | RepairTransactionState::PartiallySucceeded
+        | RepairTransactionState::Failed
+        | RepairTransactionState::RolledBack
+        | RepairTransactionState::RollbackFailed
+        | RepairTransactionState::NeedsManualIntervention
+        | RepairTransactionState::NeedsRecovery => "failure",
+        RepairTransactionState::Cancelled => "cancelled",
+        RepairTransactionState::Planned
+        | RepairTransactionState::AwaitingApproval
+        | RepairTransactionState::Approved => "idle",
+    }
 }
 
 fn build_reports(preview: Option<&ReportPreview>) -> ReportsScreenDto {
@@ -545,8 +574,16 @@ fn build_settings(config: &AppConfig, running_as_root: bool) -> SettingsScreenDt
     }
 }
 
-fn transaction_to_dto(tx: &RepairTransaction) -> RepairTransactionDto {
-    let outcome_label = transaction_outcome_label(tx).to_owned();
+fn transaction_to_dto(tx: &RepairTransactionSummaryRecord) -> RepairTransactionDto {
+    let all_required_verified = !tx.steps.is_empty()
+        && tx
+            .steps
+            .iter()
+            .all(|step| step.verification_passed == Some(true));
+    let outcome_label = repair_outcome_label(tx.state, all_required_verified).to_owned();
+    let risk = tx
+        .risk_level
+        .map_or_else(unavailable_risk_display, risk_display);
     let rollback_status = if tx.steps.iter().any(|s| s.backup_id.is_some()) {
         "Backup recorded (not a rollback guarantee)".to_owned()
     } else {
@@ -555,21 +592,34 @@ fn transaction_to_dto(tx: &RepairTransaction) -> RepairTransactionDto {
     let steps = tx
         .steps
         .iter()
-        .map(|s| RepairStepDisplayDto {
-            step_id: s.step_id.to_string(),
-            operation_id: "recorded_step".to_owned(),
-            title: "Persisted repair step".to_owned(),
-            risk: risk_display(RepairRisk::Informational),
-            reversible: s.backup_id.is_some(),
-            state_label: step_state_label(s.state).to_owned(),
-            output_summary: s.output_summary.as_deref().map(|msg| redact_text(msg).0),
-            verification_passed: s.verification_passed,
+        .map(|s| {
+            let op_id = if s.operation_id.trim().is_empty() {
+                UNAVAILABLE_LABEL.to_owned()
+            } else {
+                s.operation_id.clone()
+            };
+            RepairStepDisplayDto {
+                step_id: s.step_id.to_string(),
+                operation_id: op_id.clone(),
+                title: op_id,
+                risk: risk.clone(),
+                reversible: s.backup_id.is_some(),
+                state_label: step_state_label(s.state).to_owned(),
+                output_summary: s.output_summary.as_deref().map(|msg| redact_text(msg).0),
+                verification_passed: s.verification_passed,
+            }
         })
         .collect();
 
     RepairTransactionDto {
         id: tx.id.to_string(),
         plan_id: tx.plan_id.to_string(),
+        playbook_id: if tx.playbook_id.trim().is_empty() {
+            UNAVAILABLE_LABEL.to_owned()
+        } else {
+            tx.playbook_id.clone()
+        },
+        risk,
         state: tx.state,
         outcome_label,
         created_at: tx.created_at,
@@ -577,6 +627,15 @@ fn transaction_to_dto(tx: &RepairTransaction) -> RepairTransactionDto {
         steps,
         audit_correlation_id: tx.audit_correlation_id.clone(),
         rollback_status,
+    }
+}
+
+fn unavailable_risk_display() -> RiskDisplay {
+    RiskDisplay {
+        label: UNAVAILABLE_LABEL.to_owned(),
+        icon: "info-circle".to_owned(),
+        requires_separate_step: true,
+        requires_typed_confirmation: true,
     }
 }
 
@@ -716,5 +775,65 @@ fn package_manager_label(pm: PackageManagerKind) -> &'static str {
         PackageManagerKind::Snap => "Snap",
         PackageManagerKind::AppImage => "AppImage",
         PackageManagerKind::Unknown => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ld_domain::{
+        RepairPlanId, RepairRisk, RepairStepId, RepairStepState, RepairTransactionId,
+        RepairTransactionState, UnixMillis,
+    };
+    use ld_storage::RepairStepSummaryRecord;
+
+    #[test]
+    fn transaction_to_dto_preserves_persisted_risk_operation_id_and_handles_unknown() {
+        let now = UnixMillis(1_760_000_000_000);
+        let high_tx = RepairTransactionSummaryRecord {
+            id: RepairTransactionId::new(),
+            plan_id: RepairPlanId::new(),
+            playbook_id: "boot.rebuild_initramfs".to_owned(),
+            playbook_version: "1.0.0".to_owned(),
+            state: RepairTransactionState::Succeeded,
+            risk_level: Some(RepairRisk::High),
+            created_at: now,
+            updated_at: now,
+            audit_correlation_id: "corr-high".to_owned(),
+            steps: vec![RepairStepSummaryRecord {
+                step_id: RepairStepId::new(),
+                operation_id: "initramfs.rebuild".to_owned(),
+                state: RepairStepState::Succeeded,
+                started_at: Some(now),
+                completed_at: Some(now),
+                output_summary: Some("done".to_owned()),
+                error_code: None,
+                verification_passed: Some(true),
+                backup_id: None,
+            }],
+        };
+        let high_dto = transaction_to_dto(&high_tx);
+        assert_eq!(high_dto.risk.label, "High");
+        assert_eq!(high_dto.playbook_id, "boot.rebuild_initramfs");
+        assert_eq!(high_dto.steps[0].risk.label, "High");
+        assert_eq!(high_dto.steps[0].operation_id, "initramfs.rebuild");
+        assert_eq!(high_dto.outcome_label, "Repaired and verified");
+
+        let unknown_tx = RepairTransactionSummaryRecord {
+            risk_level: None,
+            playbook_id: String::new(),
+            steps: vec![RepairStepSummaryRecord {
+                operation_id: String::new(),
+                verification_passed: None,
+                ..high_tx.steps[0].clone()
+            }],
+            ..high_tx
+        };
+        let unknown_dto = transaction_to_dto(&unknown_tx);
+        assert_eq!(unknown_dto.risk.label, "Unavailable");
+        assert_eq!(unknown_dto.steps[0].risk.label, "Unavailable");
+        assert_eq!(unknown_dto.steps[0].operation_id, "Unavailable");
+        assert_eq!(unknown_dto.playbook_id, "Unavailable");
+        assert_eq!(unknown_dto.outcome_label, "Repair attempted, not verified");
     }
 }

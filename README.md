@@ -33,7 +33,7 @@
 ---
 
 > [!NOTE]
-> **Project Status:** TDD Plan Tasks 1–6 and Task 8 (`ld-app-service`, `apps/desktop` view models & declarative Qt 6/QML tree) are implemented on `feat/tdd-task-8-gui` — 16 workspace members (`82/82` tests passing across `33` targets), migrations `0001`–`0003`, 10 diagnostic rules, redacted report previews, the **zero-mutation** `org.linuxdoctor.Agent1` D-Bus/Polkit foundation (`zbus 6.9.0`, resolving `RUSTSEC-2026-0724`), and the non-root `linux-doctor-desktop` headless vertical-slice binary. Native Qt 6/QML linking, `cxx-qt` bridge pinning, and live Wayland/X11/high-DPI/AT-SPI runtime rendering are **not yet compiled or visually verified** on this host (requires `qt6-base-dev` and `qt6-declarative-dev`). Live privileged repair execution remains `Unavailable` pending Task 7 (`ld-operation-registry` / playbooks / repair engine) and Polkit VM verification.
+> **Project Status:** TDD Plan Tasks 1–6 and Task 8 (`ld-app-service`, `apps/desktop` view models & declarative Qt 6/QML tree) are implemented on `feat/tdd-task-8-gui` — 16 workspace members (`85/85` tests passing across `33` targets), migrations `0001`–`0003`, 10 diagnostic rules, redacted report previews, the **zero-mutation** `org.linuxdoctor.Agent1` D-Bus/Polkit foundation (`zbus 6.9.0`, resolving `RUSTSEC-2026-0724`), and the non-root `linux-doctor-desktop` headless vertical-slice binary. Native Qt 6/QML linking, `cxx-qt` bridge pinning, and live Wayland/X11/high-DPI/AT-SPI runtime rendering are **not yet compiled or visually verified** on this host (requires `qt6-base-dev` and `qt6-declarative-dev`). Live privileged repair execution remains `Unavailable` pending Task 7 (`ld-operation-registry` / playbooks / repair engine) and Polkit VM verification.
 
 > [!IMPORTANT]
 > **Operating Principle:** *Detect with evidence. Explain uncertainty. Repair only within verified boundaries. Preserve user data. Verify every result. Recover safely when a repair fails.*
@@ -217,7 +217,7 @@ All canonical specifications and coverage-verified implementation plans live dir
 | Phase | Milestone | Focus | Status |
 | :---: | :--- | :--- | :---: |
 | **0** | Specs &amp; Plans | PRD, SAD, SRS, TDD baseline + 4 coverage-verified plans + MIT license | ✅ Done |
-| **1** | Foundation | TDD Tasks 1–5 backend crates, migrations `0001`–`0003`, 10 rules, redacted reporting, `ld-app-service`, `apps/desktop` view models & declarative Qt 6/QML tree done (`82/82` tests); native Qt 6/QML linking & live rendering pending dev headers | 🚧 In Progress |
+| **1** | Foundation | TDD Tasks 1–5 backend crates, migrations `0001`–`0003`, 10 rules, redacted reporting, `ld-app-service`, `apps/desktop` view models & declarative Qt 6/QML tree done (`85/85` tests); native Qt 6/QML linking & live rendering pending dev headers | 🚧 In Progress |
 | **2** | Core Diagnostics | CPU/memory, hardware, audio, storage, network, packages, services/logs, initial GPU/display | ⏳ Planned |
 | **3** | Safe Repair | D-Bus/Polkit agent foundation (`Task 6`, zero mutating ops, security-hardened) merged; operation registry, playbooks, backup/rollback pending | 🚧 In Progress |
 | **4** | Advanced Recovery | System files, kernel/boot workflows, driver recovery, package downgrades, offline recovery guides | ⏳ Planned |

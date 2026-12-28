@@ -15,11 +15,10 @@ ColumnLayout {
         model: stepsRoot.steps || []
         Frame {
             Layout.fillWidth: true
-            RowLayout {
-                anchors.fill: parent
+            contentItem: RowLayout {
                 spacing: 10
                 RiskBadge {
-                    labelText: modelData.risk ? modelData.risk.label : qsTr("Informational")
+                    labelText: modelData.risk ? modelData.risk.label : qsTr("Unavailable")
                     iconToken: modelData.risk ? modelData.risk.icon : "info-circle"
                 }
                 ColumnLayout {

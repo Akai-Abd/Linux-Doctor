@@ -438,6 +438,10 @@ pub struct RepairTransactionDto {
     pub id: String,
     /// Plan ID string.
     pub plan_id: String,
+    /// Persisted playbook ID (`"Unavailable"` if absent).
+    pub playbook_id: String,
+    /// Persisted transaction risk display (`"Unavailable"` if unrecognized — never defaults to `Informational`).
+    pub risk: RiskDisplay,
     /// Underlying lifecycle state.
     pub state: RepairTransactionState,
     /// Canonical `TDD §1.1` honesty label.
@@ -459,6 +463,8 @@ pub struct RepairTransactionDto {
 pub struct RepairProgressScreenDto {
     /// Active or most recent transaction, if any.
     pub active_transaction: Option<RepairTransactionDto>,
+    /// Derived lifecycle banner status (`"idle"`, `"loading"`, `"success"`, `"failure"`, `"cancelled"`).
+    pub banner_status: String,
     /// Progress indicator (indeterminate when step count/percent unknown).
     pub progress: ProgressState,
     /// Whether safe cancellation is currently allowed.

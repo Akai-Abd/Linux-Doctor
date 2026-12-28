@@ -11,8 +11,7 @@ Frame {
     Accessible.name: qsTr("Verification summary: %1").arg(summary.outcomeLabel)
     Accessible.description: summary.rollbackStatus
 
-    ColumnLayout {
-        Layout.fillWidth: true
+    contentItem: ColumnLayout {
         spacing: 4
         Label { text: qsTr("Outcome"); font.bold: true }
         Label { text: summary.outcomeLabel; font.pixelSize: 18 }

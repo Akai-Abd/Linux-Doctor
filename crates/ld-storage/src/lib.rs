@@ -23,7 +23,10 @@ pub const MIGRATION_0002_SQL: &str = include_str!("../../../migrations/0002_know
 pub const MIGRATION_0003_SQL: &str = include_str!("../../../migrations/0003_repair_integrity.sql");
 
 pub mod queries;
-pub use queries::{AppReadRepository, NotificationRecord, SettingRecord};
+pub use queries::{
+    AppReadRepository, NotificationRecord, RepairStepSummaryRecord, RepairTransactionSummaryRecord,
+    SettingRecord,
+};
 
 const MIGRATIONS: &[(i64, &str)] = &[
     (1, MIGRATION_0001_SQL),

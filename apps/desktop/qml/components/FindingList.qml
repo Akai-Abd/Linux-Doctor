@@ -25,8 +25,7 @@ ColumnLayout {
             activeFocusOnTab: true
             Keys.onReturnPressed: listRoot.findingClicked(modelData.id)
 
-            RowLayout {
-                anchors.fill: parent
+            contentItem: RowLayout {
                 spacing: 12
 
                 RiskBadge {

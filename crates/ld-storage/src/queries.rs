@@ -7,8 +7,8 @@ use crate::{SqliteStorage, deserialize_enum, map_db_error, parse_uuid, storage_e
 use async_trait::async_trait;
 use ld_domain::{
     AppError, BackupId, Confidence, ErrorCode, Evidence, EvidenceId, EvidenceSource, Finding,
-    FindingId, FindingStatus, NotificationId, RedactionLevel, RepairPlanId, RepairStepId,
-    RepairStepResult, RepairStepState, RepairTransaction, RepairTransactionId,
+    FindingId, FindingStatus, NotificationId, RedactionLevel, RepairPlanId, RepairRisk,
+    RepairStepId, RepairStepResult, RepairStepState, RepairTransaction, RepairTransactionId,
     RepairTransactionState, ResultStatus, ScanId, ScanStatus, ScanSummary, Severity, UnixMillis,
 };
 use rusqlite::{OptionalExtension, params};
@@ -47,6 +47,54 @@ pub struct SettingRecord {
     pub updated_at: UnixMillis,
 }
 
+/// Read-only repair step metadata including persisted `operation_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairStepSummaryRecord {
+    /// Opaque step identifier.
+    pub step_id: RepairStepId,
+    /// Compiled operation ID recorded in `repair_steps.operation_id`.
+    pub operation_id: String,
+    /// Persisted step lifecycle state.
+    pub state: RepairStepState,
+    /// Step start timestamp, if recorded.
+    pub started_at: Option<UnixMillis>,
+    /// Step completion timestamp, if recorded.
+    pub completed_at: Option<UnixMillis>,
+    /// Redacted output summary, if recorded.
+    pub output_summary: Option<String>,
+    /// Stable error code, if recorded.
+    pub error_code: Option<String>,
+    /// Postcondition verification flag (`None` when unverified).
+    pub verification_passed: Option<bool>,
+    /// Associated backup ID, if recorded.
+    pub backup_id: Option<BackupId>,
+}
+
+/// Read-only repair transaction summary including persisted `risk_level` and playbook metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairTransactionSummaryRecord {
+    /// Opaque transaction identifier.
+    pub id: RepairTransactionId,
+    /// Associated repair plan identifier.
+    pub plan_id: RepairPlanId,
+    /// Playbook identifier recorded in `repair_transactions.playbook_id`.
+    pub playbook_id: String,
+    /// Playbook version recorded in `repair_transactions.playbook_version`.
+    pub playbook_version: String,
+    /// Persisted transaction lifecycle state.
+    pub state: RepairTransactionState,
+    /// Persisted risk level (`None` if missing or unrecognized — never silently `Informational`).
+    pub risk_level: Option<RepairRisk>,
+    /// Creation timestamp (UTC Unix milliseconds).
+    pub created_at: UnixMillis,
+    /// Last updated timestamp (UTC Unix milliseconds).
+    pub updated_at: UnixMillis,
+    /// Audit correlation ID.
+    pub audit_correlation_id: String,
+    /// Ordered step summaries with real `operation_id` values.
+    pub steps: Vec<RepairStepSummaryRecord>,
+}
+
 /// Additive query trait consumed by `ld-app-service` without altering [`crate::ScanRepository`].
 #[async_trait]
 pub trait AppReadRepository: Send + Sync {
@@ -61,6 +109,12 @@ pub trait AppReadRepository: Send + Sync {
         &self,
         limit: u32,
     ) -> Result<Vec<RepairTransaction>, AppError>;
+    /// Lists persisted repair transaction summaries including `risk_level`, `playbook_id`,
+    /// and per-step `operation_id` up to `limit` (clamped to `500`).
+    async fn list_repair_transaction_summaries(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<RepairTransactionSummaryRecord>, AppError>;
     /// Lists most recent user notifications up to `limit` (clamped to `500`).
     async fn list_notifications(&self, limit: u32) -> Result<Vec<NotificationRecord>, AppError>;
     /// Reads a single setting by key.
@@ -394,6 +448,78 @@ impl AppReadRepository for SqliteStorage {
         Ok(transactions)
     }
 
+    async fn list_repair_transaction_summaries(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<RepairTransactionSummaryRecord>, AppError> {
+        let bounded = i64::from(limit.min(MAX_LIST_LIMIT));
+        let conn = self.lock_conn()?;
+        let mut tx_stmt = conn
+            .prepare(
+                "SELECT id, plan_id, playbook_id, playbook_version, state, risk_level,
+                        created_at, updated_at, audit_correlation_id
+                 FROM repair_transactions
+                 ORDER BY created_at DESC, id DESC
+                 LIMIT ?1",
+            )
+            .map_err(map_db_error)?;
+        let tx_rows = tx_stmt
+            .query_map(params![bounded], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, String>(8)?,
+                ))
+            })
+            .map_err(map_db_error)?;
+
+        let mut step_stmt = conn
+            .prepare(
+                "SELECT id, operation_id, state, started_at, completed_at, output_summary,
+                        error_code, verification_passed, backup_id
+                 FROM repair_steps
+                 WHERE transaction_id = ?1
+                 ORDER BY ordinal ASC",
+            )
+            .map_err(map_db_error)?;
+
+        let mut summaries = Vec::new();
+        for row in tx_rows {
+            let (
+                raw_id,
+                raw_plan_id,
+                playbook_id,
+                playbook_version,
+                raw_state,
+                raw_risk,
+                created_at,
+                updated_at,
+                audit_correlation_id,
+            ) = row.map_err(map_db_error)?;
+            let steps = load_repair_step_summaries(&mut step_stmt, &raw_id)?;
+
+            summaries.push(RepairTransactionSummaryRecord {
+                id: RepairTransactionId(parse_uuid(&raw_id)?),
+                plan_id: RepairPlanId(parse_uuid(&raw_plan_id)?),
+                playbook_id,
+                playbook_version,
+                state: deserialize_enum::<RepairTransactionState>(&raw_state)?,
+                risk_level: deserialize_enum::<RepairRisk>(&raw_risk).ok(),
+                created_at: UnixMillis(created_at),
+                updated_at: UnixMillis(updated_at),
+                audit_correlation_id,
+                steps,
+            });
+        }
+        Ok(summaries)
+    }
+
     async fn list_notifications(&self, limit: u32) -> Result<Vec<NotificationRecord>, AppError> {
         let bounded = i64::from(limit.min(MAX_LIST_LIMIT));
         let conn = self.lock_conn()?;
@@ -508,6 +634,58 @@ impl AppReadRepository for SqliteStorage {
     }
 }
 
+fn load_repair_step_summaries(
+    step_stmt: &mut rusqlite::Statement<'_>,
+    transaction_id: &str,
+) -> Result<Vec<RepairStepSummaryRecord>, AppError> {
+    let step_rows = step_stmt
+        .query_map(params![transaction_id], |srow| {
+            Ok((
+                srow.get::<_, String>(0)?,
+                srow.get::<_, String>(1)?,
+                srow.get::<_, String>(2)?,
+                srow.get::<_, Option<i64>>(3)?,
+                srow.get::<_, Option<i64>>(4)?,
+                srow.get::<_, Option<String>>(5)?,
+                srow.get::<_, Option<String>>(6)?,
+                srow.get::<_, Option<i64>>(7)?,
+                srow.get::<_, Option<String>>(8)?,
+            ))
+        })
+        .map_err(map_db_error)?;
+
+    let mut steps = Vec::new();
+    for srow in step_rows {
+        let (
+            raw_step_id,
+            operation_id,
+            raw_step_state,
+            started_at,
+            completed_at,
+            output_summary,
+            error_code,
+            verification_passed,
+            raw_backup_id,
+        ) = srow.map_err(map_db_error)?;
+        let backup_id = match raw_backup_id {
+            Some(raw) => Some(BackupId(parse_uuid(&raw)?)),
+            None => None,
+        };
+        steps.push(RepairStepSummaryRecord {
+            step_id: RepairStepId(parse_uuid(&raw_step_id)?),
+            operation_id,
+            state: deserialize_enum::<RepairStepState>(&raw_step_state)?,
+            started_at: started_at.map(UnixMillis),
+            completed_at: completed_at.map(UnixMillis),
+            output_summary,
+            error_code,
+            verification_passed: verification_passed.map(|v| v != 0),
+            backup_id,
+        });
+    }
+    Ok(steps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,6 +710,7 @@ mod tests {
         assert!(storage.get_setting("missing_key").await.unwrap().is_none());
 
         let tx_id = RepairTransactionId::new();
+        let unknown_tx_id = RepairTransactionId::new();
         let plan_id = RepairPlanId::new();
         let step_id = RepairStepId::new();
         let notif_id = NotificationId::new();
@@ -541,14 +720,22 @@ mod tests {
                 "INSERT INTO repair_transactions (
                     id, plan_id, playbook_id, playbook_version, state, risk_level,
                     created_at, updated_at, audit_correlation_id
-                 ) VALUES (?1, ?2, 'pb.test', '1.0.0', 'succeeded', 'low', ?3, ?3, 'corr-1')",
+                 ) VALUES (?1, ?2, 'pb.boot', '1.0.0', 'succeeded', 'high', ?3, ?3, 'corr-1')",
                 params![tx_id.to_string(), plan_id.to_string(), now.0],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO repair_transactions (
+                    id, plan_id, playbook_id, playbook_version, state, risk_level,
+                    created_at, updated_at, audit_correlation_id
+                 ) VALUES (?1, ?2, 'pb.legacy', '1.0.0', 'failed', 'unrecognized_risk', ?3, ?3, 'corr-2')",
+                params![unknown_tx_id.to_string(), plan_id.to_string(), now.0 - 10],
             )
             .unwrap();
             conn.execute(
                 "INSERT INTO repair_steps (
                     id, transaction_id, ordinal, operation_id, state, verification_passed
-                 ) VALUES (?1, ?2, 0, 'op.test', 'succeeded', NULL)",
+                 ) VALUES (?1, ?2, 0, 'boot.rebuild_initramfs', 'succeeded', NULL)",
                 params![step_id.to_string(), tx_id.to_string()],
             )
             .unwrap();
@@ -561,10 +748,17 @@ mod tests {
         }
 
         let txs = storage.list_repair_transactions_readonly(10).await.unwrap();
-        assert_eq!(txs.len(), 1);
+        assert_eq!(txs.len(), 2);
         assert_eq!(txs[0].id, tx_id);
         assert_eq!(txs[0].steps.len(), 1);
         assert_eq!(txs[0].steps[0].verification_passed, None);
+
+        let summaries = storage.list_repair_transaction_summaries(10).await.unwrap();
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0].risk_level, Some(RepairRisk::High));
+        assert_eq!(summaries[0].playbook_id, "pb.boot");
+        assert_eq!(summaries[0].steps[0].operation_id, "boot.rebuild_initramfs");
+        assert_eq!(summaries[1].risk_level, None);
 
         let notifications = storage.list_notifications(10).await.unwrap();
         assert_eq!(notifications.len(), 1);

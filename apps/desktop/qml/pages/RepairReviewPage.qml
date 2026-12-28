@@ -6,7 +6,7 @@ import "../components"
 ScrollView {
     id: page
     property var viewModel: ({})
-    signal proceedToProgress()
+    signal proceedToProgress(bool acknowledged, string typedPhrase)
 
     Accessible.role: Accessible.Pane
     Accessible.name: qsTr("Repair review")
@@ -28,9 +28,13 @@ ScrollView {
         RepairStepList { Layout.fillWidth: true; steps: page.viewModel.steps || [] }
         ApprovalFooter {
             Layout.fillWidth: true
+            planId: page.viewModel.plan_id || ""
+            requiresTypedConfirmation: Boolean(page.viewModel.risk && page.viewModel.risk.requires_typed_confirmation)
             requiredPhrase: page.viewModel.required_confirmation_phrase || ""
             requiresSeparateStep: true
-            onApprovalSubmitted: page.proceedToProgress()
+            onApprovalSubmitted: function(acknowledged, typedPhrase) {
+                page.proceedToProgress(acknowledged, typedPhrase)
+            }
         }
     }
 }

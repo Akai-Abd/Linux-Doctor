@@ -12,8 +12,7 @@ Frame {
     Accessible.name: qsTr("Risk disclosure")
     Accessible.description: disclosure.backupNotice
 
-    ColumnLayout {
-        Layout.fillWidth: true
+    contentItem: ColumnLayout {
         spacing: 6
         RiskBadge {
             labelText: disclosure.risk ? disclosure.risk.label : qsTr("Informational")
