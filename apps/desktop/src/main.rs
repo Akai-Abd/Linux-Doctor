@@ -22,20 +22,53 @@ enum Command {
         db_path: Option<PathBuf>,
         root: Option<PathBuf>,
     },
+    Search {
+        query: String,
+        limit: usize,
+        db_path: Option<PathBuf>,
+        root: Option<PathBuf>,
+    },
 }
 
+const DEFAULT_SEARCH_LIMIT: usize = 10;
+
 fn parse_args() -> Result<Command, String> {
-    let mut args = env::args().skip(1);
+    parse_args_from(env::args().skip(1))
+}
+
+fn parse_args_from<I>(iter: I) -> Result<Command, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = iter.into_iter();
     let mut mode: Option<&'static str> = None;
     let mut db_path: Option<PathBuf> = None;
     let mut root: Option<PathBuf> = None;
     let mut profile = ScanProfile::VerticalSlice;
+    let mut search_query: Option<String> = None;
+    let mut search_limit = DEFAULT_SEARCH_LIMIT;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Command::Help),
             "--scan-once" => mode = Some("scan"),
             "--dump-snapshot" => mode = Some("dump"),
+            "--search" => {
+                mode = Some("search");
+                let val = args
+                    .next()
+                    .ok_or_else(|| "Missing query after --search.".to_owned())?;
+                search_query = Some(val);
+            }
+            "--limit" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "Missing value after --limit.".to_owned())?;
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    format!("Invalid --limit value '{val}' (expected a non-negative integer).")
+                })?;
+                search_limit = parsed;
+            }
             "--db" => {
                 let val = args
                     .next()
@@ -76,6 +109,12 @@ fn parse_args() -> Result<Command, String> {
             profile,
         }),
         Some("dump") => Ok(Command::DumpSnapshot { db_path, root }),
+        Some("search") => Ok(Command::Search {
+            query: search_query.ok_or_else(|| "Missing query after --search.".to_owned())?,
+            limit: search_limit,
+            db_path,
+            root,
+        }),
         _ => Ok(Command::Help),
     }
 }
@@ -100,6 +139,9 @@ fn print_usage() {
         "  linux-doctor-desktop --scan-once [--db <path>] [--root <path>] [--scope vertical-slice|all] [--json]"
     );
     println!("  linux-doctor-desktop --dump-snapshot [--db <path>] [--root <path>]");
+    println!(
+        "  linux-doctor-desktop --search <query> [--limit <n>] [--db <path>] [--root <path>] [--json]"
+    );
     println!("  linux-doctor-desktop --help");
     println!();
     println!("Note: Declarative Qt 6/QML tree lives under apps/desktop/qml/, but native Qt 6/QML");
@@ -197,6 +239,93 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            Command::Search {
+                query,
+                limit,
+                db_path,
+                root,
+            } => {
+                let service = match open_service(db_path, root) {
+                    Ok(svc) => svc,
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                match service.search_offline_knowledge(&query, limit).await {
+                    Ok(response) => emit_json(&response),
+                    Err(err) => {
+                        eprintln!("{:?}: {}", err.code, err.message);
+                        ExitCode::FAILURE
+                    }
+                }
+            }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn parse_search_uses_default_limit_10() {
+        let cmd = parse_args_from(args(&["--search", "fstab"])).expect("valid --search");
+        match cmd {
+            Command::Search {
+                query,
+                limit,
+                db_path,
+                root,
+            } => {
+                assert_eq!(query, "fstab");
+                assert_eq!(limit, 10);
+                assert_eq!(db_path, None);
+                assert_eq!(root, None);
+            }
+            _ => panic!("expected Command::Search"),
+        }
+    }
+
+    #[test]
+    fn parse_search_accepts_limit_db_root_and_json() {
+        let cmd = parse_args_from(args(&[
+            "--search",
+            "pipewire audio",
+            "--limit",
+            "5",
+            "--db",
+            "/tmp/test.db",
+            "--root",
+            "/tmp/fixture",
+            "--json",
+        ]))
+        .expect("valid --search with flags");
+        match cmd {
+            Command::Search {
+                query,
+                limit,
+                db_path,
+                root,
+            } => {
+                assert_eq!(query, "pipewire audio");
+                assert_eq!(limit, 5);
+                assert_eq!(db_path, Some(PathBuf::from("/tmp/test.db")));
+                assert_eq!(root, Some(PathBuf::from("/tmp/fixture")));
+            }
+            _ => panic!("expected Command::Search"),
+        }
+    }
+
+    #[test]
+    fn parse_search_rejects_missing_query_and_invalid_limit() {
+        assert!(parse_args_from(args(&["--search"])).is_err());
+        assert!(parse_args_from(args(&["--search", "fstab", "--limit"])).is_err());
+        assert!(parse_args_from(args(&["--search", "fstab", "--limit", "abc"])).is_err());
+        assert!(parse_args_from(args(&["--search", "fstab", "--limit", "-1"])).is_err());
+    }
 }

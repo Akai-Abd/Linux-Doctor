@@ -11,9 +11,9 @@ use ld_agent_protocol::{
     ExecuteOperationResponse, RollbackOperationRequest,
 };
 use ld_app_service::{
-    AppService, ApprovalGateResult, AsyncActionState, CancellationHandle, MetricDisplay,
-    ProgressState, RepairApprovalDto, SamplingMode, ScanProfile, ScreenId, TrustedKeyDto,
-    evaluate_repair_approval, is_running_as_root_from_status, repair_outcome_label,
+    AppService, ApprovalGateResult, AsyncActionState, CancellationHandle, KnowledgeSourceKind,
+    MetricDisplay, ProgressState, RepairApprovalDto, SamplingMode, ScanProfile, ScreenId,
+    TrustedKeyDto, evaluate_repair_approval, is_running_as_root_from_status, repair_outcome_label,
     required_confirmation_phrase, result_status_label, risk_display, severity_display,
     transaction_outcome_label,
 };
@@ -23,10 +23,12 @@ use ld_domain::{
     RepairTransaction, RepairTransactionId, RepairTransactionState, ResultStatus, ReviewStatus,
     ScanRequest, ScanScope, Severity, UnixMillis,
 };
+use ld_knowledge::{KnowledgeCacheEntry, KnowledgeCacheStore, offline_articles};
 use ld_playbooks::{
     BackupRequirement, Playbook, PlaybookPlatforms, PlaybookSignature, PlaybookStep,
     canonical_playbook_payload,
 };
+use ld_storage::SqliteStorage;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -1680,6 +1682,201 @@ fn assert_boot_kernel_qml_contract() {
         assert!(
             has_top_level_content_item(&block),
             "Frame #{idx} in BootKernelPage.qml must use top-level contentItem:"
+        );
+    }
+}
+
+async fn seed_offline_search_cache(db_path: &Path) {
+    let storage = SqliteStorage::open(db_path).expect("open sqlite storage");
+    assert_eq!(storage.applied_migrations().unwrap(), vec![1, 2, 3]);
+
+    let fetched_at = UnixMillis(1_700_000_000_000);
+    // Unexpired verified cache entry containing sensitive path/secret/IP to verify redaction.
+    storage
+        .put_knowledge(KnowledgeCacheEntry {
+            id: "kb.cache.test_custom".to_owned(),
+            content_type: "article".to_owned(),
+            title: "Custom cached zeronine guide for /home/cacheuser".to_owned(),
+            summary: "Check token=cachesecret1234567890 and host 192.168.10.20".to_owned(),
+            content_json: json!({
+                "body_markdown": "Steps for zeronine recovery using /home/cacheuser/config",
+                "rule_ids": ["system.files.integrity"],
+            }),
+            source_url: None,
+            review_status: ReviewStatus::Verified,
+            compatibility_json: json!({"distribution_ids": ["ubuntu"]}),
+            content_hash: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_owned(),
+            fetched_at,
+            expires_at: Some(UnixMillis(4_102_444_800_000)),
+        })
+        .await
+        .expect("insert unexpired cache entry");
+
+    // Expired verified cache entry MUST NOT appear in search results.
+    storage
+        .put_knowledge(KnowledgeCacheEntry {
+            id: "kb.cache.expired".to_owned(),
+            content_type: "article".to_owned(),
+            title: "Expired cached expiremarker entry".to_owned(),
+            summary: "Should never be returned for expiremarker".to_owned(),
+            content_json: json!({
+                "body_markdown": "Stale expiremarker content",
+            }),
+            source_url: None,
+            review_status: ReviewStatus::Verified,
+            compatibility_json: json!({"distribution_ids": ["ubuntu"]}),
+            content_hash: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+                .to_owned(),
+            fetched_at,
+            expires_at: Some(UnixMillis(1_000)),
+        })
+        .await
+        .expect("insert expired cache entry");
+
+    // Round-trip a real bundled article into knowledge_cache and read it back cleanly.
+    let kernel_article = offline_articles()
+        .into_iter()
+        .find(|article| article.id == "kb.boot.kernel_recovery")
+        .expect("kb.boot.kernel_recovery must exist in offline_articles()");
+    let expected_entry = kernel_article.to_cache_entry(fetched_at);
+    storage
+        .put_knowledge(expected_entry.clone())
+        .await
+        .expect("store bundled article in knowledge_cache");
+    let round_tripped = storage
+        .get_knowledge("kb.boot.kernel_recovery", fetched_at)
+        .await
+        .expect("round-trip kb.boot.kernel_recovery");
+    assert_eq!(round_tripped, expected_entry);
+}
+
+#[tokio::test]
+async fn offline_knowledge_search_covers_all_four_sources_redacts_and_skips_expired_cache() {
+    let root = phase_2_ubuntu_fixture("offline-kb-search");
+    root.write(
+        "proc/cpuinfo",
+        "processor\t: 0\nmodel name\t: /home/testuser token=sk-secret9876543210 CPU\n",
+    );
+    root.write(
+        "proc/meminfo",
+        "MemTotal:       1000000 kB\nMemAvailable:     50000 kB\nSwapTotal:            0 kB\n",
+    );
+    root.write(
+        "etc/fstab",
+        "UUID=11111111-2222-3333-4444-555555555555 / ext4 defaults 0 1\nBROKEN_LINE /mnt/bad\n",
+    );
+
+    let db_path = root.0.join("state/offline-search.db");
+    seed_offline_search_cache(&db_path).await;
+
+    let service = AppService::open(&db_path, root.0.clone(), "x86_64").expect("open app service");
+    match service
+        .run_profile_scan(ScanProfile::FullReadOnly, 5_000, None)
+        .await
+    {
+        AsyncActionState::Success { .. } => {}
+        other => panic!("expected FullReadOnly scan success, got {other:?}"),
+    }
+
+    // 1. BundledGuide hit.
+    let guide_res = service
+        .search_offline_knowledge("fstab", 10)
+        .await
+        .expect("search fstab");
+    assert_eq!(guide_res.match_mode, "substring_like");
+    assert!(guide_res.offline_only);
+    assert!(!guide_res.limitation_note.is_empty());
+    assert!(
+        guide_res
+            .results
+            .iter()
+            .any(|item| item.source == KnowledgeSourceKind::BundledGuide)
+    );
+
+    // 2. BundledArticle hit.
+    let article_res = service
+        .search_offline_knowledge("system.files.integrity", 10)
+        .await
+        .expect("search bundled article");
+    assert!(
+        article_res
+            .results
+            .iter()
+            .any(|item| item.source == KnowledgeSourceKind::BundledArticle
+                && item.id == "kb.system.files_integrity")
+    );
+
+    // 3. LocalFinding hit (redacted).
+    let finding_res = service
+        .search_offline_knowledge("system.memory.low_available", 10)
+        .await
+        .expect("search local finding");
+    let finding_hit = finding_res
+        .results
+        .iter()
+        .find(|item| item.source == KnowledgeSourceKind::LocalFinding)
+        .expect("expected LocalFinding hit");
+    assert!(!finding_hit.title.contains("testuser"));
+    assert!(!finding_hit.summary.contains("sk-secret9876543210"));
+    assert!(!finding_hit.body_or_steps.contains("sk-secret9876543210"));
+
+    // 4. LocalCache hit (unexpired, redacted) and expired entry excluded.
+    let cache_res = service
+        .search_offline_knowledge("zeronine", 10)
+        .await
+        .expect("search cache");
+    let cache_hit = cache_res
+        .results
+        .iter()
+        .find(|item| {
+            item.source == KnowledgeSourceKind::LocalCache && item.id == "kb.cache.test_custom"
+        })
+        .expect("expected unexpired LocalCache hit");
+    assert!(!cache_hit.title.contains("cacheuser"));
+    assert!(!cache_hit.summary.contains("cachesecret1234567890"));
+    assert!(!cache_hit.summary.contains("192.168.10.20"));
+    assert!(!cache_hit.body_or_steps.contains("cacheuser"));
+
+    let expired_res = service
+        .search_offline_knowledge("expiremarker", 10)
+        .await
+        .expect("search expired cache");
+    assert!(expired_res.results.is_empty());
+
+    assert_search_redaction_and_wildcards(&service).await;
+}
+
+async fn assert_search_redaction_and_wildcards(service: &AppService) {
+    // 5. Raw sensitive values must not be probeable across findings or cache.
+    for sensitive_probe in [
+        "testuser",
+        "sk-secret9876543210",
+        "cacheuser",
+        "cachesecret1234567890",
+        "192.168.10.20",
+    ] {
+        let probe = service
+            .search_offline_knowledge(sensitive_probe, 10)
+            .await
+            .expect("sensitive probe query");
+        assert!(
+            probe.results.is_empty(),
+            "sensitive value '{sensitive_probe}' must not match redacted search results"
+        );
+    }
+
+    // 6. SQL LIKE wildcards must not match arbitrary rows.
+    for wildcard in ["%%", "__"] {
+        let wildcard_res = service
+            .search_offline_knowledge(wildcard, 10)
+            .await
+            .expect("wildcard query");
+        assert_eq!(wildcard_res.match_mode, "substring_like");
+        assert!(wildcard_res.offline_only);
+        assert!(
+            wildcard_res.results.is_empty(),
+            "SQL LIKE wildcard '{wildcard}' must return empty results"
         );
     }
 }
