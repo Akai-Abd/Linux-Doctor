@@ -1,5 +1,9 @@
 //! Deterministic, side-effect-free Phase 2 honesty and safety rules.
 
+use crate::recovery_rules::{
+    BootloaderWriteSafetyRule, KernelBootHealthRule, KernelDowngradeSafetyRule,
+    SystemFileIntegrityRule,
+};
 use crate::{
     DiagnosticRule, MEMORY_SAMPLE_MAX_AGE_MS, RuleContext, deduplication_key, is_fresh,
     latest_evidence, unknown_finding,
@@ -13,7 +17,7 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-/// Returns the deterministic Phase 2 core rules associated with `category`.
+/// Returns the deterministic core rules associated with `category`.
 pub fn core_rules_for_category(category: DiagnosticCategory) -> Vec<Arc<dyn DiagnosticRule>> {
     match category {
         DiagnosticCategory::CpuMemory => vec![Arc::new(MemorySnapshotDisclaimerRule)],
@@ -25,9 +29,13 @@ pub fn core_rules_for_category(category: DiagnosticCategory) -> Vec<Arc<dyn Diag
         DiagnosticCategory::Services => vec![Arc::new(DisabledServiceNotFailureRule)],
         DiagnosticCategory::Packages => vec![Arc::new(PackageHealthRule)],
         DiagnosticCategory::GpuDisplay => vec![Arc::new(GpuDriverRule)],
-        DiagnosticCategory::System
-        | DiagnosticCategory::Network
-        | DiagnosticCategory::BootKernel
+        DiagnosticCategory::System => vec![Arc::new(SystemFileIntegrityRule)],
+        DiagnosticCategory::BootKernel => vec![
+            Arc::new(KernelBootHealthRule),
+            Arc::new(KernelDowngradeSafetyRule),
+            Arc::new(BootloaderWriteSafetyRule),
+        ],
+        DiagnosticCategory::Network
         | DiagnosticCategory::Security
         | DiagnosticCategory::Power
         | DiagnosticCategory::Performance => Vec::new(),
@@ -1255,7 +1263,7 @@ fn check_graphics_api(
     }
 }
 
-fn parse_string_list(value: &Value) -> Option<Vec<String>> {
+pub(crate) fn parse_string_list(value: &Value) -> Option<Vec<String>> {
     let array = value.as_array()?;
     let mut unique = BTreeSet::new();
     for item in array {
@@ -1265,7 +1273,7 @@ fn parse_string_list(value: &Value) -> Option<Vec<String>> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn detected_finding(
+pub(crate) fn detected_finding(
     context: &RuleContext,
     rule_id: &str,
     rule_version: &str,
@@ -1300,7 +1308,7 @@ fn detected_finding(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn scoped_unknown_finding(
+pub(crate) fn scoped_unknown_finding(
     context: &RuleContext,
     rule_id: &str,
     rule_version: &str,
