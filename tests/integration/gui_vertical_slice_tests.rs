@@ -276,6 +276,7 @@ async fn scan_cancellation_and_repair_unavailability_surface_honest_states() {
         requested_collectors: Vec::new(),
         timeout_ms: 5_000,
         include_sensitive_local_evidence: false,
+        allow_network_probes: false,
     };
     let state = service.run_readonly_scan(&req, Some(&cancel)).await;
     assert!(matches!(state, AsyncActionState::Cancelled { .. }));
@@ -328,6 +329,7 @@ async fn appendix_b_vertical_slice_runs_non_root_and_populates_all_16_screens() 
         requested_collectors: Vec::new(),
         timeout_ms: 5_000,
         include_sensitive_local_evidence: false,
+        allow_network_probes: false,
     };
 
     let scan_dto = match service.run_readonly_scan(&req, None).await {
@@ -396,6 +398,7 @@ async fn missing_and_malformed_fixture_files_yield_unknown_and_db_error_is_safe(
         requested_collectors: Vec::new(),
         timeout_ms: 5_000,
         include_sensitive_local_evidence: false,
+        allow_network_probes: false,
     };
 
     let snapshot_before = service.load_snapshot().await.unwrap();
@@ -451,6 +454,7 @@ async fn report_preview_redacts_secrets_paths_and_excludes_sensitive_evidence() 
         requested_collectors: Vec::new(),
         timeout_ms: 5_000,
         include_sensitive_local_evidence: true,
+        allow_network_probes: false,
     };
 
     let scan_dto = match service.run_readonly_scan(&req, None).await {
@@ -1232,6 +1236,7 @@ async fn offline_read_only_startup_succeeds_without_system_dbus_or_agent() {
         requested_collectors: Vec::new(),
         timeout_ms: 5_000,
         include_sensitive_local_evidence: false,
+        allow_network_probes: false,
     };
     match service.run_readonly_scan(&req, None).await {
         AsyncActionState::Success { data } => assert!(!data.running_as_root),

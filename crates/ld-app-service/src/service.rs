@@ -198,6 +198,7 @@ impl AppService {
             requested_collectors: Vec::new(),
             timeout_ms,
             include_sensitive_local_evidence: false,
+            allow_network_probes: false,
         };
         self.run_readonly_scan(&request, cancel).await
     }

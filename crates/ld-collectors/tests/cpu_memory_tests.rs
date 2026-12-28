@@ -48,6 +48,7 @@ fn sample_request() -> ScanRequest {
         requested_collectors: vec![],
         timeout_ms: 5_000,
         include_sensitive_local_evidence: false,
+        allow_network_probes: false,
     }
 }
 
@@ -56,6 +57,7 @@ fn sample_context() -> CollectorContext {
         scan_id: ScanId::new(),
         timeout_ms: 5_000,
         local_sensitive_collection: false,
+        allow_network_probes: false,
     }
 }
 

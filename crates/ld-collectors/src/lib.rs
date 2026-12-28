@@ -10,6 +10,7 @@ use serde_json::json;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub mod probe;
 pub mod system_collectors;
 pub use system_collectors::{
     AudioCollector, GpuCollector, NetworkCollector, OsCollector, ServicesCollector,
@@ -25,6 +26,8 @@ pub struct CollectorContext {
     pub timeout_ms: u64,
     /// Whether sensitive local evidence may be retained locally.
     pub local_sensitive_collection: bool,
+    /// Whether opt-in active network probes are permitted (always default `false`).
+    pub allow_network_probes: bool,
 }
 
 /// Read-only collector interface producing normalized [`Evidence`] records (TDD §3.2).

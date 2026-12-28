@@ -4,7 +4,7 @@ use ld_domain::{
     AppError, Availability, Confidence, DeviceClass, DiagnosticCategory, ErrorCode, EvidenceSource,
     FindingStatus, InitSystem, PackageManagerKind, RedactionLevel, RepairApproval, RepairPlanId,
     RepairRisk, RepairStepId, RepairStepState, RepairTransactionState, ResultStatus, ReviewStatus,
-    ScanStatus, Severity, UnixMillis,
+    ScanRequest, ScanStatus, Severity, UnixMillis,
 };
 
 #[test]
@@ -146,4 +146,17 @@ fn repair_risk_ordering_is_monotonic() {
     assert!(RepairRisk::Low < RepairRisk::Medium);
     assert!(RepairRisk::Medium < RepairRisk::High);
     assert!(RepairRisk::High < RepairRisk::Critical);
+}
+
+#[test]
+fn scan_request_defaults_allow_network_probes_to_false() {
+    let legacy_json = r#"{
+        "profile_id": null,
+        "scope": { "categories": ["network"], "device_ids": [] },
+        "requested_collectors": [],
+        "timeout_ms": 5000,
+        "include_sensitive_local_evidence": false
+    }"#;
+    let request: ScanRequest = serde_json::from_str(legacy_json).unwrap();
+    assert!(!request.allow_network_probes);
 }
