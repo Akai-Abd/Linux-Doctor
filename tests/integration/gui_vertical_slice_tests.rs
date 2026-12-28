@@ -727,10 +727,7 @@ fn qml_feedback_wiring_non_eager_nav_and_mnemonic_escaping() {
         "onDismissErrorRequested",
         "onClearSearchResultsRequested",
     ] {
-        assert!(
-            main_qml.contains(needle),
-            "Main.qml must bind '{needle}'"
-        );
+        assert!(main_qml.contains(needle), "Main.qml must bind '{needle}'");
     }
 
     let app_shell = fs::read_to_string(qml_root.join("AppShell.qml")).unwrap();
