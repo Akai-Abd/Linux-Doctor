@@ -11,18 +11,18 @@ AGENT_BIN="${AGENT_BIN:-$REPO_ROOT/target/debug/privileged-agent}"
 CLIENT_BIN="${CLIENT_BIN:-$REPO_ROOT/target/debug/examples/polkit_vm_client}"
 
 QEMU_BIN="$(command -v qemu-system-x86_64 || true)"
-QEMU_IMG="$(command -v qemu-img || true)"
-if [[ -z "$QEMU_IMG" && -x "/home/akai/Android/Sdk/emulator/qemu-img" ]]; then
-  QEMU_IMG="/home/akai/Android/Sdk/emulator/qemu-img"
-fi
+QEMU_IMG="${QEMU_IMG:-$(command -v qemu-img || true)}"
 ISO_TOOL="$(command -v genisoimage || command -v xorriso || command -v mkisofs || true)"
 
-for req in "$QEMU_BIN" "$QEMU_IMG" "$ISO_TOOL"; do
-  if [[ -z "$req" ]]; then
-    echo "ERROR: Missing required VM tool (qemu-system-x86_64, qemu-img, or genisoimage/xorriso)." >&2
-    exit 1
-  fi
-done
+if [[ -z "$QEMU_BIN" || -z "$ISO_TOOL" ]]; then
+  echo "ERROR: Missing required VM tool (qemu-system-x86_64 or genisoimage/xorriso)." >&2
+  exit 1
+fi
+if [[ -z "$QEMU_IMG" || ! -x "$QEMU_IMG" ]]; then
+  echo "ERROR: qemu-img not found or not executable (${QEMU_IMG:-unset})." >&2
+  echo "Install qemu-img or pass QEMU_IMG=/path/to/qemu-img." >&2
+  exit 1
+fi
 if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
   echo "ERROR: /dev/kvm is not accessible." >&2
   exit 1
@@ -251,7 +251,11 @@ ORIG_HASH="$(sudo sha256sum /etc/wireplumber/wireplumber.conf | awk '{print $1}'
 sudo -u ldtest /usr/local/bin/polkit_vm_client t1
 AFTER_HASH="$(sudo sha256sum /etc/wireplumber/wireplumber.conf | awk '{print $1}')"
 test "$ORIG_HASH" = "$AFTER_HASH"
-BAK_COUNT="$(sudo find /var/lib/linux-doctor/backups -type f 2>/dev/null | wc -l)"
+if sudo test -d /var/lib/linux-doctor/backups; then
+  BAK_COUNT="$(sudo find /var/lib/linux-doctor/backups -type f | wc -l)"
+else
+  BAK_COUNT=0
+fi
 test "$BAK_COUNT" -eq 0
 echo "T1_FS ok: hash_unchanged=true backup_files=$BAK_COUNT"
 T1_CHECK
@@ -392,6 +396,32 @@ systemctl show linux-doctor-agent.service \
   -p ActiveState -p SubState -p RestrictAddressFamilies -p ProtectSystem \
   -p NoNewPrivileges -p CapabilityBoundingSet -p PrivateTmp -p PrivateDevices \
   -p MemoryDenyWriteExecute -p MemoryCurrent -p TasksCurrent -p ReadWritePaths
+assert_prop() {
+  local prop="$1"
+  local expected="$2"
+  local actual
+  actual="$(systemctl show -p "$prop" --value linux-doctor-agent.service)"
+  if [[ "$actual" != "$expected" ]]; then
+    echo "ERROR: Hardening assertion failed: ${prop}=${actual} (expected ${expected})" >&2
+    exit 1
+  fi
+  echo "ASSERT ok: ${prop}=${actual}"
+}
+assert_prop ActiveState active
+assert_prop SubState running
+assert_prop RestrictAddressFamilies AF_UNIX
+assert_prop ProtectSystem strict
+assert_prop NoNewPrivileges yes
+assert_prop PrivateTmp yes
+assert_prop PrivateDevices yes
+assert_prop MemoryDenyWriteExecute yes
+ACTUAL_CAPS="$(systemctl show -p CapabilityBoundingSet --value linux-doctor-agent.service | tr ' ' '\n' | sed '/^$/d' | sort | paste -sd' ' -)"
+EXPECTED_CAPS="cap_chown cap_dac_override cap_fowner"
+if [[ "$ACTUAL_CAPS" != "$EXPECTED_CAPS" ]]; then
+  echo "ERROR: Hardening assertion failed: CapabilityBoundingSet='${ACTUAL_CAPS}' (expected '${EXPECTED_CAPS}')" >&2
+  exit 1
+fi
+echo "ASSERT ok: CapabilityBoundingSet=${ACTUAL_CAPS}"
 MAIN_PID="$(systemctl show -p MainPID --value linux-doctor-agent.service)"
 test "$MAIN_PID" -gt 0
 # Confirm zero TCP/UDP listeners owned by agent PID (AF_UNIX only).
