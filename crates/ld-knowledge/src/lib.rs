@@ -8,6 +8,7 @@
 pub mod cache;
 pub mod client;
 pub mod consent;
+pub mod offline_articles;
 pub mod protocol;
 pub mod transport;
 pub mod trust;
@@ -19,6 +20,9 @@ pub use client::{KnowledgeClient, KnowledgeClientConfig};
 pub use consent::{
     ConsentReceipt, DiagnosticReportPayload, REPORT_SCHEMA_VERSION, RedactedEvidenceItem,
     RedactedFindingPayload, ReportPlatform, STRICT_REDACTION_PROFILE, normalize_kernel_major_minor,
+};
+pub use offline_articles::{
+    OfflineArticle, OfflineArticleMatch, offline_articles, search_offline_articles,
 };
 pub use protocol::{
     API_BASE_PATH, API_VERSION, ApiError, ApiMeta, ApiResponse, DEFAULT_MAX_BODY_BYTES,

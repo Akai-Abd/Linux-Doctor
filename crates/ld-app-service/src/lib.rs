@@ -4,6 +4,7 @@
 //! MUST NOT expose `ld-storage`, `rusqlite`, `ld-agent-protocol`, or `zbus` types.
 
 pub mod dto;
+mod knowledge;
 pub mod labels;
 pub mod screens;
 pub mod service;
@@ -12,8 +13,9 @@ pub mod state;
 pub use dto::{
     AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CpuMemoryScreenDto, DeviceSummaryDto,
     DiagnosticsScreenDto, EvidenceItemDto, FindingDetailDto, FindingListItemDto,
-    GpuDisplayScreenDto, HardwareScreenDto, InstalledKernelVm, NetworkScreenDto, NotificationDto,
-    OverviewDto, PackagesScreenDto, RecoveryGuideVm, RepairApprovalDto, RepairHistoryScreenDto,
+    GpuDisplayScreenDto, HardwareScreenDto, InstalledKernelVm, KnowledgeSearchResponseVm,
+    KnowledgeSearchResultVm, KnowledgeSourceKind, NetworkScreenDto, NotificationDto, OverviewDto,
+    PackagesScreenDto, RecoveryGuideVm, RepairApprovalDto, RepairHistoryScreenDto,
     RepairProgressScreenDto, RepairReviewDto, RepairStepDisplayDto, RepairTransactionDto,
     ReportPreviewDto, ReportsScreenDto, ScanHistoryItemDto, ScanRunDto, ScreenId,
     SettingsScreenDto, StorageScreenDto, SystemFileCheckVm, TrustedKeyDto,

@@ -1170,6 +1170,8 @@ CREATE TABLE notifications (
 
 ### 5.3 `migrations/0002_knowledge_cache.sql`
 
+> **Reuse note (2026-12-28):** Option A offline knowledge search reuses `knowledge_cache` and `SqliteStorage::search_knowledge` (parameterized `LIKE` with `ESCAPE '\'`, unexpired `review_status = 'verified'` rows only) as-is with **zero schema migrations** and zero modifications to `migrations/0001_initial.sql`, `migrations/0002_knowledge_cache.sql`, or `migrations/0003_repair_integrity.sql`.
+
 ``` sql
 CREATE TABLE knowledge_cache (
     id TEXT PRIMARY KEY,
@@ -1321,6 +1323,11 @@ side effect. This makes crash recovery deterministic.
                           ModuleStatus              explicit confirmation
 
 > **Phase 4 DTO note (2026-12-28):** `BootKernelScreenDto` (`crates/ld-app-service/src/dto.rs`, aliased as `BootKernelViewModel` in `apps/desktop`) extends the `Boot & Kernel` contract with `firmware_mode`, `secure_boot`, `dkms_status` (all `MetricDisplay`, mapping absent/`tool_missing`/`permission_denied` states honestly to `"Unavailable"` with reasons), `installed_kernels: Vec<InstalledKernelVm>`, `driver_mismatches: Vec<String>`, `system_file_checks: Vec<SystemFileCheckVm>`, `recovery_guides: Vec<RecoveryGuideVm>` (7 built-in offline guides), and `downgrade_safety_note: String` (computed via `plan_kernel_downgrade(..., false)` with automatic execution disabled). `apps/desktop/qml/pages/BootKernelPage.qml` renders all fields using `Frame` `contentItem:` layouts and `Accessible.*` properties; native Qt 6/QML linking and visual rendering remain pending `qt6-base-dev` / `qt6-declarative-dev`.
+>
+> **Offline knowledge search note (2026-12-28, Option A):**
+> - `crates/ld-knowledge/src/offline_articles.rs` exports `OfflineArticle`, `OfflineArticleMatch`, `offline_articles()` (15 reviewed Phase 2/4 articles covering all 21 real rule IDs across `rules/catalog/` and `crates/ld-rules/src/`), `search_offline_articles()`, `OfflineArticle::content_hash()`, and `OfflineArticle::to_cache_entry()`.
+> - `crates/ld-app-service` adds workspace-internal edge `ld-knowledge.workspace = true` (zero new external crates) and implements `AppService::search_offline_knowledge(&self, query: &str, limit: usize)` in `src/knowledge.rs` / `src/service.rs` returning `KnowledgeSearchResponseVm` (with `KnowledgeSourceKind` variants `bundled_guide`, `bundled_article`, `local_finding`, `local_cache`, and `KnowledgeSearchResultVm`). Deduplicates repeated ASCII-lowercased terms (`len() >= 2`), validates `<= 256` bytes (`ld_knowledge::protocol::MAX_QUERY_LEN`), clamps `limit` to `50` (`ld_knowledge::protocol::MAX_SEARCH_LIMIT`), redacts `LocalFinding` and `LocalCache` via `ld_config::redact_text` before matching/display, defensively requires `ReviewStatus::Verified`, keeps `match_mode: "substring_like"` (no stemming, BM25, or fuzzy ranking) and `offline_only: true`, and reuses `migrations/0002_knowledge_cache.sql` with zero schema migrations (scans up to the 200 most recent local findings and SQL-pre-filters up to 50 unexpired verified `knowledge_cache` rows on `title`/`summary` only; `id`/`body_markdown` are post-filtered in memory).
+> - `apps/desktop/src/main.rs` (`ld-desktop`, binary `linux-doctor-desktop`) adds `--search <query> [--limit <n>] [--db <path>] [--root <path>] [--json]` (default `--limit 10`; `--db` requires a private subdirectory because `SqliteStorage::open` applies `0o700` to the DB parent directory), and `apps/desktop/qml/components/GlobalSearch.qml` updates its placeholder and `Accessible.description`.
 
   Repair review           PlanSummary, StepList,    Show exact operations,
                           RiskNotice,               risk, backups, reboot
@@ -1988,6 +1995,8 @@ changes always pass through plan review.
 ### Phase 8 --- Knowledge, updates, and release
 
 **Modules:** `ld-knowledge`, packaging, update client.
+
+> **Local search baseline (2026-12-28):** Offline-only 4-source substring search (`ld-knowledge::offline_articles` + `AppService::search_offline_knowledge` + `linux-doctor-desktop --search`) is implemented over existing `migrations/0002_knowledge_cache.sql` with zero schema migrations (`312/312` workspace tests passing across `54` non-doc targets, `0` failed, `0` ignored; `20` doc-test targets, `0` doc-tests). Live TLS HTTP transport and release signing keys remain pending.
 
 Tasks: 1. Implement HTTPS client and reviewed knowledge search. 2.
 Validate remote content schemas and signatures. 3. Implement opt-in

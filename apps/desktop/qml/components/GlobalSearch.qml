@@ -3,7 +3,7 @@ import QtQuick.Controls
 
 TextField {
     id: searchField
-    placeholderText: qsTr("Search findings and modules...")
+    placeholderText: qsTr("Search offline knowledge, guides, findings...")
     activeFocusOnTab: true
     signal queryChanged(string query)
 
@@ -12,5 +12,5 @@ TextField {
 
     Accessible.role: Accessible.EditableText
     Accessible.name: qsTr("Global search")
-    Accessible.description: qsTr("Filter diagnostic findings, modules, and history")
+    Accessible.description: qsTr("Search offline knowledge articles, recovery guides, diagnostic findings, and cached articles")
 }
