@@ -744,10 +744,18 @@ fn correlate_memory_pressure(ctx: &CorrelationContext<'_>) -> Option<Correlation
     builder.add_limitation(
         "A point-in-time memory snapshot reflects usage at scan time and cannot prove physical RAM hardware health.",
     );
-    if !ctx.has_evidence_key("memory.oom_killer_events") {
-        builder.add_limitation(
-            "Evidence key 'memory.oom_killer_events' was absent; kernel OOM killer history could not be verified.",
-        );
+    match ctx.latest_evidence("memory.oom_killer_events") {
+        None => {
+            builder.add_limitation(
+                "Evidence key 'memory.oom_killer_events' was absent; kernel OOM killer history could not be verified.",
+            );
+        }
+        Some(ev) if ev.value.as_u64().is_none() && ev.value.as_array().is_none() => {
+            builder.add_limitation(
+                "Evidence key 'memory.oom_killer_events' did not provide verifiable count or event data; kernel OOM killer history could not be verified.",
+            );
+        }
+        Some(_) => {}
     }
     builder.add_unknown_limitations(
         ctx,
@@ -1667,6 +1675,55 @@ mod tests {
             let ev = make_evidence(21, "memory.oom_killer_events", non_positive, 10);
             assert!(correlate_findings(&findings, &[ev]).chains.is_empty());
         }
+    }
+
+    #[test]
+    fn memory_pressure_chain_reports_unverifiable_oom_status_limitation() {
+        let findings = vec![
+            finding(
+                1,
+                "system.memory.low_available",
+                "Low available memory",
+                Severity::High,
+                Confidence::High,
+                ResultStatus::Detected,
+            ),
+            finding(
+                2,
+                "system.memory.no_swap_configured",
+                "No swap configured",
+                Severity::Medium,
+                Confidence::High,
+                ResultStatus::Detected,
+            ),
+        ];
+
+        let ev_tool_missing =
+            make_evidence(22, "memory.oom_killer_events", json!("tool_missing"), 10);
+        let report_missing_tool = correlate_findings(&findings, &[ev_tool_missing]);
+        let chain = report_missing_tool
+            .chains
+            .iter()
+            .find(|c| c.id == "corr.memory.pressure_oom_services")
+            .expect("memory chain should trigger via no_swap_configured");
+        assert!(chain.limitations.iter().any(|l| {
+            l.contains("memory.oom_killer_events")
+                && l.contains("kernel OOM killer history could not be verified")
+        }));
+
+        let ev_zero = make_evidence(23, "memory.oom_killer_events", json!(0), 10);
+        let report_zero = correlate_findings(&findings, &[ev_zero]);
+        let chain_zero = report_zero
+            .chains
+            .iter()
+            .find(|c| c.id == "corr.memory.pressure_oom_services")
+            .expect("memory chain should trigger via no_swap_configured");
+        assert!(
+            !chain_zero
+                .limitations
+                .iter()
+                .any(|l| l.contains("memory.oom_killer_events"))
+        );
     }
 
     #[test]
