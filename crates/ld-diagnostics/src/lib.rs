@@ -286,6 +286,7 @@ async fn run_collectors_bounded(
             scan_id,
             timeout_ms: request.timeout_ms,
             local_sensitive_collection: request.include_sensitive_local_evidence,
+            allow_network_probes: request.allow_network_probes,
         };
         handles.push(tokio::spawn(async move {
             let _guard = permit.acquire().await;

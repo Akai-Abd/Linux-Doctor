@@ -16,6 +16,9 @@ pub struct ScanRequest {
     pub timeout_ms: u64,
     /// Whether to retain sensitive evidence locally (never auto-uploaded).
     pub include_sensitive_local_evidence: bool,
+    /// Whether opt-in active network probes are permitted (always default `false`).
+    #[serde(default)]
+    pub allow_network_probes: bool,
 }
 
 /// Logical scope of a diagnostic scan.

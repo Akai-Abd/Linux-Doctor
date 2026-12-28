@@ -368,6 +368,8 @@ pub struct ScanRequest {
     pub requested_collectors: Vec<String>,
     pub timeout_ms: u64,
     pub include_sensitive_local_evidence: bool,
+    #[serde(default)]
+    pub allow_network_probes: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -558,6 +560,7 @@ pub struct CollectorContext {
     pub scan_id: ld_domain::ScanId,
     pub timeout_ms: u64,
     pub local_sensitive_collection: bool,
+    pub allow_network_probes: bool,
 }
 
 #[async_trait]
@@ -577,6 +580,17 @@ support. A collector MUST NOT mutate system state. Shelling out is
 permitted only through a fixed executable and fixed argument
 construction in a reviewed adapter; never interpolate untrusted strings
 into a shell command.
+
+**Phase 2 registered collectors (`AppService::build_collectors`, 9 total):**
+`system.os` (`OsCollector`), `system.hardware` (`HardwareCollector`),
+`system.cpu_memory` (`CpuMemoryCollector`), `system.storage`
+(`StorageCollector`), `system.services` (`ServicesCollector`),
+`system.audio` (`AudioCollector`), `system.gpu` (`GpuCollector`),
+`system.network` (`NetworkCollector`, always wired with
+`DisabledNetworkProbe`), and `system.packages` (`PackagesCollector`,
+Debian/Ubuntu-only `AptDpkgAdapter` + `UnsupportedPackageAdapter`).
+`SystemProbeRunner` is injected only when `self.root == Path::new("/")`;
+custom fixture roots always receive `NoopProbeRunner`.
 
 ### 3.3 Rule interface
 
@@ -608,6 +622,15 @@ pub trait DiagnosticRule: Send + Sync {
 Rules are deterministic, side-effect-free, and versioned. A rule can
 return `Unknown` when evidence is missing or stale; it must not silently
 interpret missing data as healthy.
+
+**Phase 2 core rules (`ld_rules::core_rules_for_category`, wired in
+`AppService::build_rules`):** `MemorySnapshotDisclaimerRule`
+(`system.memory.snapshot_disclaimer`), `AudioNotVerifiedRule`
+(`audio.output.unverified`), `MountedFilesystemRepairRefusalRule`
+(`storage.fs.mounted_repair_refused`), `StorageHealthRule`
+(`storage.health.summary`), `DisabledServiceNotFailureRule`
+(`services.systemd.failed_units`), `PackageHealthRule`
+(`packages.apt.health`), and `GpuDriverRule` (`gpu.driver.status`).
 
 ### 3.4 Repair operation interface
 

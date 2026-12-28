@@ -129,6 +129,7 @@ async fn mid_flight_cancellation_aborts_collectors_and_persists_cancelled_status
         requested_collectors: vec![],
         timeout_ms: 5_000,
         include_sensitive_local_evidence: false,
+        allow_network_probes: false,
     };
     let collectors: Vec<Arc<dyn Collector>> = vec![Arc::new(HangingCollector {
         started: Arc::clone(&started),
@@ -179,6 +180,7 @@ async fn partial_collector_failure_retains_evidence_findings_and_reports_partial
         requested_collectors: vec![],
         timeout_ms: 5_000,
         include_sensitive_local_evidence: false,
+        allow_network_probes: false,
     };
     let collectors: Vec<Arc<dyn Collector>> = vec![
         Arc::new(FixedMemoryCollector {
@@ -218,6 +220,7 @@ async fn deduplicates_unknown_findings_distinctly_by_missing_key_and_counts_afte
         requested_collectors: vec![],
         timeout_ms: 5_000,
         include_sensitive_local_evidence: false,
+        allow_network_probes: false,
     };
     let r1: Arc<dyn DiagnosticRule> = Arc::new(ld_rules::UnsupportedDistributionRule::default());
     let r2: Arc<dyn DiagnosticRule> = Arc::new(ld_rules::LowAvailableMemoryRule::default());

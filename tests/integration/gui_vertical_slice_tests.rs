@@ -12,7 +12,7 @@ use ld_agent_protocol::{
 };
 use ld_app_service::{
     AppService, ApprovalGateResult, AsyncActionState, CancellationHandle, MetricDisplay,
-    ProgressState, RepairApprovalDto, SamplingMode, ScreenId, TrustedKeyDto,
+    ProgressState, RepairApprovalDto, SamplingMode, ScanProfile, ScreenId, TrustedKeyDto,
     evaluate_repair_approval, is_running_as_root_from_status, repair_outcome_label,
     required_confirmation_phrase, result_status_label, risk_display, severity_display,
     transaction_outcome_label,
@@ -276,6 +276,7 @@ async fn scan_cancellation_and_repair_unavailability_surface_honest_states() {
         requested_collectors: Vec::new(),
         timeout_ms: 5_000,
         include_sensitive_local_evidence: false,
+        allow_network_probes: false,
     };
     let state = service.run_readonly_scan(&req, Some(&cancel)).await;
     assert!(matches!(state, AsyncActionState::Cancelled { .. }));
@@ -328,6 +329,7 @@ async fn appendix_b_vertical_slice_runs_non_root_and_populates_all_16_screens() 
         requested_collectors: Vec::new(),
         timeout_ms: 5_000,
         include_sensitive_local_evidence: false,
+        allow_network_probes: false,
     };
 
     let scan_dto = match service.run_readonly_scan(&req, None).await {
@@ -396,6 +398,7 @@ async fn missing_and_malformed_fixture_files_yield_unknown_and_db_error_is_safe(
         requested_collectors: Vec::new(),
         timeout_ms: 5_000,
         include_sensitive_local_evidence: false,
+        allow_network_probes: false,
     };
 
     let snapshot_before = service.load_snapshot().await.unwrap();
@@ -451,6 +454,7 @@ async fn report_preview_redacts_secrets_paths_and_excludes_sensitive_evidence() 
         requested_collectors: Vec::new(),
         timeout_ms: 5_000,
         include_sensitive_local_evidence: true,
+        allow_network_probes: false,
     };
 
     let scan_dto = match service.run_readonly_scan(&req, None).await {
@@ -1232,6 +1236,7 @@ async fn offline_read_only_startup_succeeds_without_system_dbus_or_agent() {
         requested_collectors: Vec::new(),
         timeout_ms: 5_000,
         include_sensitive_local_evidence: false,
+        allow_network_probes: false,
     };
     match service.run_readonly_scan(&req, None).await {
         AsyncActionState::Success { data } => assert!(!data.running_as_root),
@@ -1320,4 +1325,156 @@ fn public_api_does_not_leak_backend_crate_types() {
     assert!(!lib_src.contains("ld_agent_client"));
     assert!(!lib_src.contains("ld_playbooks"));
     assert!(!lib_src.contains("ld_repair"));
+}
+
+fn phase_2_ubuntu_fixture(label: &str) -> FixtureRoot {
+    let root = ubuntu_fixture(label);
+    root.write("sys/class/dmi/id/sys_vendor", "ExampleVendor\n");
+    root.write("sys/class/dmi/id/product_name", "Workstation-X\n");
+    root.write("sys/class/dmi/id/product_serial", "SECRET-SERIAL-123\n");
+    root.write(
+        "proc/cpuinfo",
+        "processor\t: 0\nmodel name\t: Phase2 CPU\nprocessor\t: 1\n",
+    );
+    root.write(
+        "proc/meminfo",
+        "MemTotal:       16000000 kB\nMemAvailable:    8000000 kB\nSwapTotal:       2000000 kB\n",
+    );
+    root.write("proc/mounts", "/dev/sda1 / ext4 rw,relatime 0 0\n");
+    root.write(
+        "proc/asound/cards",
+        " 0 [PCH            ]: HDA-Intel - HDA Intel PCH\n",
+    );
+    root.write(
+        "sys/class/drm/card0/device/uevent",
+        "DRIVER=i915\nPCI_CLASS=30000\n",
+    );
+    root.write(
+        "proc/net/dev",
+        "Inter-|   Receive\n face |bytes\n    lo: 0 0\n  eth0: 100 0\n",
+    );
+    root.write(
+        "var/lib/dpkg/status",
+        "Package: bash\nStatus: install ok installed\nVersion: 5.2.21-2ubuntu4\n\n",
+    );
+    // Present an allowlisted probe binary under the fixture root so ServicesCollector
+    // actually calls ProbeRunner, making the NoopProbeRunner assertion falsifiable.
+    root.write("usr/bin/systemctl", "");
+    root
+}
+
+fn assert_phase_2_evidence(evidence_json: &[Value]) {
+    let find_evidence = |key: &str| -> Option<&Value> {
+        evidence_json
+            .iter()
+            .find(|ev| ev.get("key").and_then(Value::as_str) == Some(key))
+    };
+
+    let collectors_seen: std::collections::BTreeSet<&str> = evidence_json
+        .iter()
+        .filter_map(|ev| ev.get("collector_id").and_then(Value::as_str))
+        .collect();
+    for expected in [
+        "system.os",
+        "system.hardware",
+        "system.cpu_memory",
+        "system.storage",
+        "system.services",
+        "system.audio",
+        "system.gpu",
+        "system.network",
+        "system.packages",
+    ] {
+        assert!(
+            collectors_seen.contains(expected),
+            "expected collector '{expected}' in stored evidence; got {collectors_seen:?}"
+        );
+    }
+
+    for (key, expected) in [
+        ("network.active_probes_enabled", json!(false)),
+        (
+            "network.layer.gateway.status",
+            json!("skipped_offline_default"),
+        ),
+        ("network.layer.dns.status", json!("skipped_offline_default")),
+        (
+            "network.layer.external.status",
+            json!("skipped_offline_default"),
+        ),
+        // Fixture roots must use NoopProbeRunner and never execute host binaries.
+        (
+            "probe.services.failed_units.reason",
+            json!("Probe execution is disabled for fixture roots."),
+        ),
+        ("service.failed_units_status", json!("tool_missing")),
+        ("memory.physical_ram_health_proven", json!(false)),
+        ("audio.audible_output_verified", json!(false)),
+        ("gpu.driver_switch_performed", json!(false)),
+    ] {
+        assert_eq!(
+            find_evidence(key).and_then(|ev| ev.get("value")),
+            Some(&expected),
+            "unexpected value for evidence key '{key}'"
+        );
+    }
+
+    let unsupported_adapters = find_evidence("package.adapters.unsupported")
+        .and_then(|ev| ev.get("value"))
+        .and_then(Value::as_array)
+        .expect("package.adapters.unsupported array evidence");
+    assert!(!unsupported_adapters.is_empty());
+}
+
+#[tokio::test]
+async fn phase_2_full_readonly_scan_wires_all_9_collectors_core_rules_and_offline_defaults() {
+    let root = phase_2_ubuntu_fixture("phase2-full");
+    let service = AppService::open_in_memory(root.0.clone(), "x86_64").unwrap();
+    let scan_dto = match service
+        .run_profile_scan(ScanProfile::FullReadOnly, 5_000, None)
+        .await
+    {
+        AsyncActionState::Success { data } => data,
+        other => panic!("expected FullReadOnly scan success, got {other:?}"),
+    };
+
+    assert_eq!(scan_dto.coverage.requested_checks, 9);
+    assert_eq!(scan_dto.coverage.completed_checks, 9);
+    assert_eq!(scan_dto.coverage.failed_checks, 0);
+    assert_eq!(scan_dto.coverage.skipped_checks, 0);
+
+    let preview = service
+        .build_report_preview(Some(scan_dto.scan_id))
+        .await
+        .unwrap();
+    let rendered = serde_json::to_string(&preview).unwrap();
+    assert!(!rendered.contains("SECRET-SERIAL-123"));
+    assert_phase_2_evidence(&preview.evidence_json);
+
+    // Deterministic core rules must run and preserve honesty invariants.
+    for rule_id in [
+        "system.memory.snapshot_disclaimer",
+        "audio.output.unverified",
+        "services.systemd.failed_units",
+        "storage.health.summary",
+        "packages.apt.health",
+    ] {
+        assert!(
+            scan_dto.findings.iter().any(|f| f.rule_id == rule_id),
+            "expected core rule '{rule_id}' finding in scan output; got {:?}",
+            scan_dto
+                .findings
+                .iter()
+                .map(|f| (&f.rule_id, &f.status_label))
+                .collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        scan_dto
+            .findings
+            .iter()
+            .filter(|f| f.rule_id == "services.systemd.failed_units")
+            .all(|f| f.status_label == "Unknown"),
+        "disabled/unavailable systemd units must never produce Detected failure findings"
+    );
 }
