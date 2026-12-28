@@ -287,6 +287,10 @@ capabilities explicitly. - Avoid mutating the host. - Include provenance
 and observation time. - Redact secrets before persistence where
 practical.
 
+**Phase 2 read-only probe & network boundaries (`ld-collectors`):**
+- Subprocess diagnostics run exclusively through `ProbeRunner` (`crates/ld-collectors/src/probe.rs`) against the fixed absolute-path `READ_ONLY_ALLOWED_BINARIES` allowlist with zero shell execution, per-stream capture caps (`DEFAULT_MAX_PROBE_OUTPUT_BYTES = 64 KiB`), hard timeouts, read-only `apt-get`/`dpkg` argument guards, and `ld_config::redact_text` sanitization. `AppService::build_collectors` injects `SystemProbeRunner` only when `self.root == Path::new("/")` and `NoopProbeRunner` for any custom fixture root.
+- Outbound network probing is isolated behind the `NetworkProbe` trait and defaults in production to `DisabledNetworkProbe` (Option A, 2026-12-28: zero hardcoded external targets, zero outbound traffic when `allow_network_probes == false`).
+
 ### 5.5 Diagnostic Rule Engine
 
 **Responsibilities** - Evaluate evidence against deterministic rules. -
@@ -1120,16 +1124,23 @@ redaction, retention limits, and user-visible export controls.
 
 ### 14.1 Adapter interface
 
+Implemented in `crates/ld-collectors/src/packages.rs` (Phase 2 scope:
+`AptDpkgAdapter` for Debian-family IDs `ubuntu`, `debian`, `linuxmint`,
+`pop`; all other `PackageManagerKind` values are declared via
+`UnsupportedPackageAdapter` and never executed):
+
 ``` rust
-#[async_trait::async_trait]
+#[async_trait]
 pub trait PackageManagerAdapter: Send + Sync {
     fn kind(&self) -> PackageManagerKind;
-    async fn detect(&self) -> DetectionResult;
-    async fn inspect_health(&self) -> Result<PackageHealth, AdapterError>;
+    fn metadata(&self) -> AdapterMetadata;
+    async fn detect(&self, os: &OsInfo) -> DetectionResult;
+    async fn inspect_health(&self, os: &OsInfo) -> Result<PackageHealth, AppError>;
     async fn preview_transaction(
         &self,
-        request: PackageChangeRequest,
-    ) -> Result<PackageTransactionPreview, AdapterError>;
+        os: &OsInfo,
+        request: &PackageChangeRequest,
+    ) -> Result<PackageTransactionPreview, AppError>;
 }
 ```
 

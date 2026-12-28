@@ -13,9 +13,12 @@ use crate::state::{
 };
 use async_trait::async_trait;
 use ld_agent_client::{AgentClient, DbusAgentClient};
+use ld_collectors::network::{DisabledNetworkProbe, detect_proxy_env};
+use ld_collectors::packages::MAX_DPKG_STATUS_BYTES;
+use ld_collectors::probe::{NoopProbeRunner, ProbeRunner, SystemProbeRunner};
 use ld_collectors::{
-    AudioCollector, Collector, CpuMemoryCollector, GpuCollector, NetworkCollector, OsCollector,
-    ServicesCollector, StorageCollector,
+    AudioCollector, Collector, CpuMemoryCollector, GpuCollector, HardwareCollector,
+    NetworkCollector, OsCollector, PackagesCollector, ServicesCollector, StorageCollector,
 };
 use ld_config::{AppConfig, MIN_AUDIT_RETENTION_DAYS};
 use ld_diagnostics::run_scan_cancellable;
@@ -32,7 +35,9 @@ use ld_playbooks::{
 use ld_repair::{NoopFaultInjector, RepairApprovalInput, RepairEngine, RepairOutcome, RiskPolicy};
 use ld_reporting::build_redacted_report;
 use ld_rules::yaml::YamlRule;
-use ld_rules::{DiagnosticRule, LowAvailableMemoryRule, UnsupportedDistributionRule};
+use ld_rules::{
+    DiagnosticRule, LowAvailableMemoryRule, UnsupportedDistributionRule, core_rules_for_category,
+};
 use ld_storage::{AppReadRepository, ScanRepository, SqliteStorage};
 use std::collections::HashMap;
 use std::fmt;
@@ -673,14 +678,68 @@ impl AppService {
 
     fn build_collectors(&self) -> Vec<Arc<dyn Collector>> {
         let max_bytes = ld_platform::DEFAULT_MAX_FILE_BYTES;
+        let is_host_root = self.root == Path::new("/");
+        let runner: Arc<dyn ProbeRunner> = if is_host_root {
+            Arc::new(SystemProbeRunner)
+        } else {
+            Arc::new(NoopProbeRunner)
+        };
+        let gpu = {
+            let collector =
+                GpuCollector::with_probe_runner(&self.root, max_bytes, Arc::clone(&runner));
+            if is_host_root {
+                collector.with_display_env(
+                    std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+                    std::env::var("WAYLAND_DISPLAY").ok().as_deref(),
+                    std::env::var("DISPLAY").ok().as_deref(),
+                )
+            } else {
+                collector
+            }
+        };
+        let network = {
+            // Option A: always default to DisabledNetworkProbe (zero external targets).
+            let collector = NetworkCollector::with_probes(
+                &self.root,
+                max_bytes,
+                Arc::clone(&runner),
+                Arc::new(DisabledNetworkProbe),
+            );
+            if is_host_root {
+                collector.with_proxy_configured(detect_proxy_env(std::env::vars()))
+            } else {
+                collector
+            }
+        };
         vec![
             Arc::new(OsCollector::with_root(&self.root, &self.architecture)),
-            Arc::new(CpuMemoryCollector::with_root(&self.root, max_bytes)),
-            Arc::new(StorageCollector::with_root(&self.root, max_bytes)),
-            Arc::new(ServicesCollector::with_root(&self.root)),
-            Arc::new(AudioCollector::with_root(&self.root, max_bytes)),
-            Arc::new(GpuCollector::with_root(&self.root, max_bytes)),
-            Arc::new(NetworkCollector::with_root(&self.root, max_bytes)),
+            Arc::new(HardwareCollector::with_root(&self.root, max_bytes)),
+            Arc::new(CpuMemoryCollector::with_probe_runner(
+                &self.root,
+                max_bytes,
+                Arc::clone(&runner),
+            )),
+            Arc::new(StorageCollector::with_probe_runner(
+                &self.root,
+                max_bytes,
+                Arc::clone(&runner),
+            )),
+            Arc::new(ServicesCollector::with_probe_runner(
+                &self.root,
+                Arc::clone(&runner),
+            )),
+            Arc::new(AudioCollector::with_probe_runner(
+                &self.root,
+                max_bytes,
+                Arc::clone(&runner),
+            )),
+            Arc::new(gpu),
+            Arc::new(network),
+            Arc::new(PackagesCollector::with_probe_runner(
+                &self.root,
+                MAX_DPKG_STATUS_BYTES,
+                runner,
+            )),
         ]
     }
 
@@ -736,6 +795,18 @@ fn build_rules(
     }
     if includes(DiagnosticCategory::CpuMemory) {
         rules.push(Arc::new(LowAvailableMemoryRule::default_thresholds()));
+    }
+    for cat in [
+        DiagnosticCategory::CpuMemory,
+        DiagnosticCategory::Audio,
+        DiagnosticCategory::Storage,
+        DiagnosticCategory::Services,
+        DiagnosticCategory::Packages,
+        DiagnosticCategory::GpuDisplay,
+    ] {
+        if includes(cat) {
+            rules.extend(core_rules_for_category(cat));
+        }
     }
 
     for &(cat, yaml_src) in CATALOG_RULES {

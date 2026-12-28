@@ -1,7 +1,7 @@
 # Phase 2 Core Diagnostics: Collector/Tool Contracts and Ubuntu/Debian-Only APT/dpkg Boundary
 
 **Date:** 2026-12-28  
-**Status:** Approved (2026-12-28; Option A selected for `DisabledNetworkProbe` default)  
+**Status:** Implemented (2026-12-28; Option A selected for `DisabledNetworkProbe` default; `217/217` workspace tests passing across `49` non-doc targets, `0` failed, `0` ignored; live Ubuntu 24.04 VM smoke testing for the new read-only APT/systemd/journalctl probes was not executed in this host-only run)  
 **Scope:** `ld-domain`, `ld-collectors`, `ld-rules`, `ld-diagnostics`, `ld-app-service`, plus canonical doc updates (`README.md`, `Linux-Doctor-PRD.md`, `CHANGELOG.md`, and affected companion specs).  
 **Tracks:** Tasks 5 & 6 of `docs/superpowers/plans/2026-12-28-linux-doctor-prd-plan.md` (PRD §5.3, §5.4, §5.5, §5.6, §5.7, §5.8, §5.9, §5.10, §5.13, §6.3; SAD §14).
 

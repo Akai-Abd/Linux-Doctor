@@ -143,6 +143,8 @@ later capability.
 
 ### 5.3 Hardware Doctor --- P0/P1
 
+> **Phase 2 status (2026-12-28):** Read-only `HardwareCollector` (`system.hardware`) collects allowlisted DMI attributes (excluding serials/UUIDs/asset tags), PCI, USB, power supply, hwmon, and device class summaries from `sysfs`.
+
 Inventory and diagnostics for: - CPU, cores, threads, frequency, and
 load - RAM capacity, use, pressure, and available error evidence - GPU
 vendor, model, driver, rendering APIs, and utilization where available -
@@ -161,6 +163,8 @@ Provide links to the relevant subsystem diagnostics.
 
 ### 5.4 CPU and memory diagnostics --- P0
 
+> **Phase 2 status (2026-12-28):** Read-only `CpuMemoryCollector` (`system.cpu_memory`) and `MemorySnapshotDisclaimerRule` (`system.memory.snapshot_disclaimer`) always emit `memory.physical_ram_health_proven = false` and never represent a software snapshot as proof of physical RAM health.
+
 -   Identify sustained high CPU use and responsible processes.
 -   Report load average, frequency, and throttling evidence where
     available.
@@ -172,6 +176,8 @@ Provide links to the relevant subsystem diagnostics.
     physical RAM is healthy.
 
 ### 5.5 GPU and graphics diagnostics --- P1
+
+> **Phase 2 status (2026-12-28):** Read-only `GpuCollector` (`system.gpu`) and `GpuDriverRule` (`gpu.driver.status`) collect DRM devices, drivers, hybrid markers, session type, connector/EDID presence, and optional bounded `vulkaninfo`/`glxinfo`/`xrandr` probes while always emitting `gpu.driver_switch_performed = false`.
 
 Support common NVIDIA, AMD, and Intel configurations. - Identify GPU and
 active driver. - Inspect kernel module and firmware status. - Check
@@ -193,6 +199,8 @@ guidance.
 
 ### 5.7 Audio Doctor --- P0
 
+> **Phase 2 status (2026-12-28):** Read-only `AudioCollector` (`system.audio`) and `AudioNotVerifiedRule` (`audio.output.unverified`) collect ALSA cards and optional bounded audio probes while always emitting `audio.audible_output_verified = false`.
+
 -   Detect ALSA devices and PipeWire/PulseAudio availability.
 -   Inspect audio services, default devices, routes, and relevant logs.
 -   Diagnose missing output/input devices, muted routes, service
@@ -203,6 +211,8 @@ guidance.
     is performed or the user confirms it.
 
 ### 5.8 Storage Doctor --- P0
+
+> **Phase 2 status (2026-12-28):** Read-only `StorageCollector` (`system.storage`), `check_filesystem_repair_preconditions`, `MountedFilesystemRepairRefusalRule` (`storage.fs.mounted_repair_refused`), and `StorageHealthRule` (`storage.health.summary`) collect mounts, block devices, complex layout markers, optional bounded SMART/journal probes, and refuse online repair guidance on mounted filesystems.
 
 -   Inventory disks, partitions, filesystems, mounts, and free space.
 -   Report inode exhaustion, read-only mounts, and I/O errors.
@@ -220,6 +230,8 @@ guidance.
 
 ### 5.9 Network Doctor --- P0
 
+> **Phase 2 status (2026-12-28, Option A):** `NetworkCollector` (`system.network`) inspects local state only by default (`ScanRequest::allow_network_probes = false`, `DisabledNetworkProbe` with zero hardcoded external targets, `network.layer.{gateway,dns,external}.status = "skipped_offline_default"`). Active layer probes run only when an explicit `NetworkProbe` is injected and opted in.
+
 -   Inspect interfaces, addresses, routes, DNS, DHCP, gateway, and link
     state.
 -   Diagnose Wi-Fi, Ethernet, VPN, proxy, firewall, IPv4, and IPv6
@@ -233,6 +245,8 @@ guidance.
 -   Do not transmit diagnostic data to remote services without consent.
 
 ### 5.10 Software and package management --- P0
+
+> **Phase 2 status (2026-12-28):** Read-only `PackagesCollector` (`system.packages`), `AptDpkgAdapter` (scoped strictly to `ubuntu`, `debian`, `linuxmint`, `pop`), and `PackageHealthRule` (`packages.apt.health`) are implemented with `apt-get -s`/`--simulate` and `dpkg` read-only argument guards. All other package managers (`Dnf`, `Zypper`, `Pacman`, `Apk`, `Nix`, `Portage`, `Flatpak`, `Snap`, `AppImage`) are declared via `UnsupportedPackageAdapter` (`package.adapters.unsupported`).
 
 Adapters for APT/dpkg, DNF/RPM, Pacman, Zypper, APK, Nix, and Portage as
 supported. - Detect interrupted package transactions and dependency
@@ -272,6 +286,8 @@ transaction plan.
     or kernel changes.
 
 ### 5.13 Services and logs --- P0
+
+> **Phase 2 status (2026-12-28):** Read-only `ServicesCollector` (`system.services`) and `DisabledServiceNotFailureRule` (`services.systemd.failed_units`) separate failed from disabled systemd units (never flagging disabled or unavailable/tool-missing units as failures) and bound/redact `journalctl` warnings (`MAX_JOURNAL_LINES = 50`, `RedactionLevel::LocalOnly`).
 
 -   Inspect systemd service state where systemd is present.
 -   Display relevant journal entries with time and source context.
@@ -717,6 +733,8 @@ states, ext4/Btrfs/XFS, LVM, encrypted storage, and virtual machines.
 
 ### Phase 2 --- Core diagnostics
 
+> **Implementation progress (2026-12-28):** Wired all 9 read-only collectors (`system.os`, `system.hardware`, `system.cpu_memory`, `system.storage`, `system.services`, `system.audio`, `system.gpu`, `system.network`, `system.packages`) and 7 deterministic honesty/safety rules (`ld_rules::core_rules_for_category`) into `AppService::build_collectors` and `AppService::build_rules`. Added `ScanRequest::allow_network_probes` (`#[serde(default)]`, default `false`), `CollectorContext::allow_network_probes`, allowlisted `ProbeRunner` (`SystemProbeRunner` restricted to `self.root == Path::new("/")`, `NoopProbeRunner` for fixture roots), offline-default `DisabledNetworkProbe` (Option A, zero external targets), and Debian/Ubuntu-only `AptDpkgAdapter` with `UnsupportedPackageAdapter` declarations for non-APT managers. Host-verified with `cargo test --workspace` (`217/217` passing across `49` non-doc test targets, `0` failed, `0` ignored; `20` doc-test targets, `0` doc-tests), `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo fmt --check`. **Known limitation:** live Ubuntu 24.04 VM smoke testing for the new read-only APT/systemd/journalctl probes was not executed in this host-only run.
+
 -   CPU and memory
 -   Audio
 -   Storage
@@ -852,7 +870,15 @@ outcome.
     **Decided (2026-12-28, `ADR-003`, `ADR-007`):** Signed declarative
     YAML playbooks validated against JSON Schema referencing compiled
     operation IDs.
-6.  Choose the initial hardware and package-manager adapters.
+6.  ~~Choose the initial hardware and package-manager adapters.~~
+    **Phase 2 scope decided (2026-12-28):** Read-only `sysfs`/`procfs`
+    hardware inventory plus allowlisted unprivileged `ProbeRunner`,
+    Debian/Ubuntu-only read-only `AptDpkgAdapter` (all other package
+    managers explicitly declared via `UnsupportedPackageAdapter`), and
+    Option A offline-default `DisabledNetworkProbe` (zero hardcoded
+    external probe targets; `allow_network_probes: false` by default).
+    DNF/RPM, Pacman, Zypper, and other distro adapters remain deferred
+    to future phases.
 7.  ~~Decide the licensing model and community governance.~~ **License
     decided (2026-12-28, `ADR-012`):** MIT License (`LICENSE`, Copyright
     (c) 2026 Abdurrahman). Community governance remains open before
