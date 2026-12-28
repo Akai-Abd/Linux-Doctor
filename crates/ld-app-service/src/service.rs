@@ -18,7 +18,8 @@ use ld_collectors::packages::MAX_DPKG_STATUS_BYTES;
 use ld_collectors::probe::{NoopProbeRunner, ProbeRunner, SystemProbeRunner};
 use ld_collectors::{
     AudioCollector, Collector, CpuMemoryCollector, GpuCollector, HardwareCollector,
-    NetworkCollector, OsCollector, PackagesCollector, ServicesCollector, StorageCollector,
+    KernelBootCollector, NetworkCollector, OsCollector, PackagesCollector, ServicesCollector,
+    StorageCollector, SystemFilesCollector,
 };
 use ld_config::{AppConfig, MIN_AUDIT_RETENTION_DAYS};
 use ld_diagnostics::run_scan_cancellable;
@@ -738,7 +739,15 @@ impl AppService {
             Arc::new(PackagesCollector::with_probe_runner(
                 &self.root,
                 MAX_DPKG_STATUS_BYTES,
-                runner,
+                Arc::clone(&runner),
+            )),
+            Arc::new(SystemFilesCollector::with_probe_runner(
+                &self.root,
+                max_bytes,
+                Arc::clone(&runner),
+            )),
+            Arc::new(KernelBootCollector::with_probe_runner(
+                &self.root, max_bytes, runner,
             )),
         ]
     }
@@ -797,6 +806,8 @@ fn build_rules(
         rules.push(Arc::new(LowAvailableMemoryRule::default_thresholds()));
     }
     for cat in [
+        DiagnosticCategory::System,
+        DiagnosticCategory::BootKernel,
         DiagnosticCategory::CpuMemory,
         DiagnosticCategory::Audio,
         DiagnosticCategory::Storage,

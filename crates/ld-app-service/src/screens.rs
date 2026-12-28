@@ -3,10 +3,11 @@
 use crate::dto::{
     AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CpuMemoryScreenDto, DeviceSummaryDto,
     DiagnosticsScreenDto, EvidenceItemDto, FindingDetailDto, FindingListItemDto,
-    GpuDisplayScreenDto, HardwareScreenDto, NetworkScreenDto, NotificationDto, OverviewDto,
-    PackagesScreenDto, RepairHistoryScreenDto, RepairProgressScreenDto, RepairReviewDto,
-    RepairStepDisplayDto, RepairTransactionDto, ReportPreviewDto, ReportsScreenDto,
-    ScanHistoryItemDto, SettingsScreenDto, StorageScreenDto,
+    GpuDisplayScreenDto, HardwareScreenDto, InstalledKernelVm, NetworkScreenDto, NotificationDto,
+    OverviewDto, PackagesScreenDto, RecoveryGuideVm, RepairHistoryScreenDto,
+    RepairProgressScreenDto, RepairReviewDto, RepairStepDisplayDto, RepairTransactionDto,
+    ReportPreviewDto, ReportsScreenDto, ScanHistoryItemDto, SettingsScreenDto, StorageScreenDto,
+    SystemFileCheckVm,
 };
 use crate::labels::{
     MetricDisplay, RiskDisplay, SamplingMode, UNAVAILABLE_LABEL, confidence_label,
@@ -14,6 +15,9 @@ use crate::labels::{
     risk_display, severity_display, step_state_label,
 };
 use crate::state::ProgressState;
+use ld_collectors::{
+    InstalledKernel, KernelDowngradeStatus, offline_recovery_guides, plan_kernel_downgrade,
+};
 use ld_config::{AppConfig, redact_text};
 use ld_domain::{
     Device, DiagnosticCategory, Evidence, EvidenceSource, Finding, InitSystem, OsInfo,
@@ -213,7 +217,7 @@ pub(crate) fn build_snapshot(input: &SnapshotInput) -> AppSnapshotDto {
         storage: build_storage(&ev_by_key),
         network: build_network(&ev_by_key),
         packages: build_packages(input.os_info.as_ref()),
-        boot_kernel: build_boot_kernel(input.os_info.as_ref()),
+        boot_kernel: build_boot_kernel(input.os_info.as_ref(), &ev_by_key),
         repair_review: None,
         repair_progress,
         repair_history,
@@ -442,10 +446,42 @@ fn build_packages(os_info: Option<&OsInfo>) -> PackagesScreenDto {
     }
 }
 
-fn build_boot_kernel(os_info: Option<&OsInfo>) -> BootKernelScreenDto {
+fn build_boot_kernel(
+    os_info: Option<&OsInfo>,
+    ev_by_key: &HashMap<&str, &Evidence>,
+) -> BootKernelScreenDto {
+    let installed_kernels = parse_installed_kernels(ev_by_key);
+    let system_file_checks = parse_system_file_checks(ev_by_key);
+    let recovery_guides = offline_recovery_guides()
+        .into_iter()
+        .map(|guide| RecoveryGuideVm {
+            id: guide.id.to_owned(),
+            title: guide.title.to_owned(),
+            applies_when: guide.applies_when.to_owned(),
+            risk_notice: guide.risk_notice.to_owned(),
+            requires_live_media: guide.requires_live_media,
+            steps: guide.steps.into_iter().map(str::to_owned).collect(),
+            do_not_do: guide.do_not_do.into_iter().map(str::to_owned).collect(),
+            distro_notes: guide.distro_notes.to_owned(),
+        })
+        .collect();
+    let downgrade_safety_note = build_downgrade_safety_note(os_info, ev_by_key, &installed_kernels);
+
     BootKernelScreenDto {
         kernel_release: os_info.map_or_else(
-            || MetricDisplay::unavailable("Kernel release could not be read."),
+            || {
+                let fallback = ev_text(
+                    ev_by_key,
+                    "boot.kernel.running",
+                    None,
+                    SamplingMode::Instantaneous,
+                );
+                if fallback.unavailable_reason().is_some() {
+                    MetricDisplay::unavailable("Kernel release could not be read.")
+                } else {
+                    fallback
+                }
+            },
             |os| {
                 MetricDisplay::available(
                     &os.kernel_release,
@@ -474,13 +510,234 @@ fn build_boot_kernel(os_info: Option<&OsInfo>) -> BootKernelScreenDto {
                 )
             },
         ),
-        boot_entries: MetricDisplay::unavailable(
-            "Bootloader entry enumeration is not yet collected.",
-        ),
-        module_status: MetricDisplay::unavailable(
-            "Kernel module diagnostics are not yet collected.",
-        ),
+        boot_entries: map_boot_entries(ev_by_key),
+        module_status: map_module_status(ev_by_key),
+        firmware_mode: map_firmware_mode(ev_by_key),
+        secure_boot: map_secure_boot(ev_by_key),
+        dkms_status: map_dkms_status(ev_by_key),
+        installed_kernels,
+        driver_mismatches: ev_string_vec(ev_by_key, "boot.driver_mismatches"),
+        system_file_checks,
+        recovery_guides,
+        downgrade_safety_note,
         safety_notice: "Bootloader writes are disabled without verified backups and explicit typed confirmation.".to_owned(),
+    }
+}
+
+fn map_firmware_mode(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
+    match ev_public_str(ev_by_key, "boot.firmware_mode").as_deref() {
+        Some("uefi") => MetricDisplay::available("UEFI", None::<&str>, SamplingMode::Instantaneous),
+        Some("legacy_bios") => {
+            MetricDisplay::available("Legacy BIOS", None::<&str>, SamplingMode::Instantaneous)
+        }
+        None => MetricDisplay::unavailable(NOT_COLLECTED_REASON),
+        Some(_) => MetricDisplay::unavailable("Firmware mode could not be determined."),
+    }
+}
+
+fn map_secure_boot(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
+    match ev_public_str(ev_by_key, "boot.secure_boot.status").as_deref() {
+        Some("enabled") => {
+            MetricDisplay::available("Enabled", None::<&str>, SamplingMode::Instantaneous)
+        }
+        Some("disabled") => {
+            MetricDisplay::available("Disabled", None::<&str>, SamplingMode::Instantaneous)
+        }
+        Some("permission_denied") => {
+            MetricDisplay::unavailable("Permission denied reading Secure Boot state.")
+        }
+        None => MetricDisplay::unavailable(NOT_COLLECTED_REASON),
+        Some(_) => MetricDisplay::unavailable("Secure Boot state could not be verified."),
+    }
+}
+
+fn map_dkms_status(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
+    match ev_public_str(ev_by_key, "boot.dkms.status").as_deref() {
+        Some("available") => {
+            MetricDisplay::available("Available", None::<&str>, SamplingMode::Instantaneous)
+        }
+        Some("tool_missing") => MetricDisplay::unavailable("DKMS tool not installed."),
+        Some("permission_denied") => {
+            MetricDisplay::unavailable("Permission denied reading DKMS status.")
+        }
+        None => MetricDisplay::unavailable(NOT_COLLECTED_REASON),
+        Some(_) => MetricDisplay::unavailable("DKMS status could not be verified."),
+    }
+}
+
+fn map_boot_entries(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
+    let kind = ev_public_str(ev_by_key, "boot.bootloader.kind");
+    let status = ev_public_str(ev_by_key, "boot.bootloader.status");
+    let entry_count = ev_public_u64(ev_by_key, "boot.bootloader.entry_count");
+
+    let label = match kind.as_deref() {
+        Some("systemd-boot") => Some("systemd-boot".to_owned()),
+        Some("grub") => Some("GRUB".to_owned()),
+        Some("efibootmgr_only") => Some("UEFI Boot Manager".to_owned()),
+        Some("unknown") | None => None,
+        Some(other) if !other.trim().is_empty() => Some(redact_text(other).0),
+        Some(_) => None,
+    };
+
+    if let Some(bootloader_label) = label {
+        let display = match entry_count {
+            Some(1) => format!("{bootloader_label} (1 entry)"),
+            Some(count) => format!("{bootloader_label} ({count} entries)"),
+            None => format!("{bootloader_label} (entry count unavailable)"),
+        };
+        return MetricDisplay::available(display, None::<&str>, SamplingMode::Instantaneous);
+    }
+
+    if let Some(count) = entry_count {
+        let unit = if count == 1 { "entry" } else { "entries" };
+        return MetricDisplay::available(
+            count.to_string(),
+            Some(unit),
+            SamplingMode::Instantaneous,
+        );
+    }
+
+    match status.as_deref() {
+        Some("permission_denied") => {
+            MetricDisplay::unavailable("Permission denied reading bootloader entries.")
+        }
+        None if kind.is_none() => MetricDisplay::unavailable(NOT_COLLECTED_REASON),
+        _ => MetricDisplay::unavailable("Bootloader entry enumeration was not available."),
+    }
+}
+
+fn map_module_status(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
+    match ev_public_str(ev_by_key, "boot.modules.status").as_deref() {
+        Some("available") => {
+            let Some(loaded_count) = ev_public_u64(ev_by_key, "boot.modules.loaded_count") else {
+                return MetricDisplay::unavailable("Loaded kernel module count was unavailable.");
+            };
+            let taint_flags = ev_string_vec(ev_by_key, "boot.kernel.taint_flags");
+            let taint_summary = if taint_flags.is_empty() {
+                "taint unavailable".to_owned()
+            } else {
+                taint_flags.join(", ")
+            };
+            MetricDisplay::available(
+                format!("{loaded_count} loaded ({taint_summary})"),
+                None::<&str>,
+                SamplingMode::Instantaneous,
+            )
+        }
+        Some("permission_denied") => {
+            MetricDisplay::unavailable("Permission denied reading loaded kernel modules.")
+        }
+        None => MetricDisplay::unavailable(NOT_COLLECTED_REASON),
+        Some(_) => MetricDisplay::unavailable("Kernel module diagnostics were not available."),
+    }
+}
+
+fn parse_installed_kernels(ev_by_key: &HashMap<&str, &Evidence>) -> Vec<InstalledKernelVm> {
+    let Some(ev) = ev_by_key.get("boot.kernels.installed") else {
+        return Vec::new();
+    };
+    if ev.redaction != RedactionLevel::Public {
+        return Vec::new();
+    }
+    let Some(items) = ev.value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let version = item.get("version")?.as_str()?;
+            let has_initramfs = item.get("has_initramfs")?.as_bool()?;
+            let is_running = item.get("is_running")?.as_bool()?;
+            Some(InstalledKernelVm {
+                version: redact_text(version).0,
+                has_initramfs,
+                is_running,
+            })
+        })
+        .collect()
+}
+
+fn parse_system_file_checks(ev_by_key: &HashMap<&str, &Evidence>) -> Vec<SystemFileCheckVm> {
+    let Some(ev) = ev_by_key.get("system.files.checks") else {
+        return Vec::new();
+    };
+    if ev.redaction != RedactionLevel::Public {
+        return Vec::new();
+    }
+    let Some(items) = ev.value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let path = item.get("path")?.as_str()?;
+            let status = item.get("status")?.as_str()?;
+            let issue_count = item.get("issue_count")?.as_u64()?;
+            let summary = item.get("summary")?.as_str()?;
+            let backup_required = item
+                .get("backup_required")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true);
+            Some(SystemFileCheckVm {
+                path: redact_text(path).0,
+                status: redact_text(status).0,
+                issue_count,
+                summary: redact_text(summary).0,
+                backup_required,
+            })
+        })
+        .collect()
+}
+
+fn build_downgrade_safety_note(
+    os_info: Option<&OsInfo>,
+    ev_by_key: &HashMap<&str, &Evidence>,
+    installed_kernels: &[InstalledKernelVm],
+) -> String {
+    if installed_kernels.is_empty() {
+        return "Kernel inventory unavailable; verify installed kernels and initramfs images in /boot before planning any kernel change. Automatic execution is disabled.".to_owned();
+    }
+    let installed: Vec<InstalledKernel> = installed_kernels
+        .iter()
+        .map(|kernel| InstalledKernel {
+            version: kernel.version.clone(),
+            has_initramfs: kernel.has_initramfs,
+            is_running: kernel.is_running,
+        })
+        .collect();
+    let running = ev_public_str(ev_by_key, "boot.kernel.running")
+        .or_else(|| os_info.map(|os| os.kernel_release.clone()))
+        .unwrap_or_default();
+    let distro_id = os_info.map_or("", |os| os.id.as_str());
+    let target = installed
+        .iter()
+        .find(|kernel| kernel.has_initramfs && kernel.version != running)
+        .or_else(|| installed.first())
+        .map_or("", |kernel| kernel.version.as_str());
+    let plan = plan_kernel_downgrade(&running, &installed, target, &[], distro_id, false);
+    let viable_count = installed
+        .iter()
+        .filter(|kernel| kernel.has_initramfs)
+        .count();
+    let fallback_count = plan.fallback_kernels.len();
+    let target_display = &plan.target_kernel;
+
+    match plan.status {
+        KernelDowngradeStatus::Unsupported => format!(
+            "Kernel downgrade planning is unsupported for this distribution ({viable_count} viable kernel(s) with initramfs detected). Keep a fallback kernel, create a verified /boot backup, and require explicit approval; automatic execution is disabled."
+        ),
+        KernelDowngradeStatus::Blocked => {
+            let reason = plan
+                .blocked_reasons
+                .first()
+                .map_or("Safety preconditions are not yet met.", String::as_str);
+            format!(
+                "{viable_count} viable kernel(s) with initramfs detected ({fallback_count} fallback relative to '{target_display}'). {reason} Automatic execution is disabled."
+            )
+        }
+        KernelDowngradeStatus::ReadyForReview => format!(
+            "{viable_count} viable kernel(s) with initramfs detected ({fallback_count} fallback relative to '{target_display}'). Manual review and explicit approval remain required; automatic execution is disabled."
+        ),
     }
 }
 
@@ -713,6 +970,22 @@ fn ev_bytes(ev_by_key: &HashMap<&str, &Evidence>, key: &str) -> MetricDisplay {
     )
 }
 
+fn ev_public_str(ev_by_key: &HashMap<&str, &Evidence>, key: &str) -> Option<String> {
+    let ev = ev_by_key.get(key)?;
+    if ev.redaction != RedactionLevel::Public {
+        return None;
+    }
+    ev.value.as_str().map(|s| redact_text(s).0)
+}
+
+fn ev_public_u64(ev_by_key: &HashMap<&str, &Evidence>, key: &str) -> Option<u64> {
+    let ev = ev_by_key.get(key)?;
+    if ev.redaction != RedactionLevel::Public {
+        return None;
+    }
+    ev.value.as_u64()
+}
+
 fn ev_string_vec(ev_by_key: &HashMap<&str, &Evidence>, key: &str) -> Vec<String> {
     let Some(ev) = ev_by_key.get(key) else {
         return Vec::new();
@@ -910,5 +1183,90 @@ mod tests {
         assert!(ev_string_vec(&map, "k.vec.local").is_empty());
         assert!(ev_string_vec(&map, "k.vec.sens").is_empty());
         assert_eq!(ev_string_vec(&map, "k.vec.pub"), vec!["ok".to_owned()]);
+    }
+
+    #[test]
+    fn build_boot_kernel_maps_unavailable_and_permission_denied_honestly() {
+        use ld_domain::{EvidenceId, ScanId};
+        use serde_json::json;
+
+        let scan_id = ScanId::new();
+        let now = UnixMillis(1_760_000_000_000);
+        let mk_ev = |key: &str, value: serde_json::Value, redaction: RedactionLevel| Evidence {
+            id: EvidenceId::new(),
+            scan_id,
+            collector_id: "system.boot_kernel".to_owned(),
+            key: key.to_owned(),
+            value,
+            unit: None,
+            observed_at: now,
+            source: EvidenceSource::Sysfs,
+            redaction,
+        };
+
+        let samples = [
+            mk_ev(
+                "boot.firmware_mode",
+                json!("legacy_bios"),
+                RedactionLevel::Public,
+            ),
+            mk_ev(
+                "boot.secure_boot.status",
+                json!("permission_denied"),
+                RedactionLevel::Public,
+            ),
+            mk_ev(
+                "boot.dkms.status",
+                json!("tool_missing"),
+                RedactionLevel::Public,
+            ),
+            mk_ev(
+                "boot.modules.status",
+                json!("permission_denied"),
+                RedactionLevel::Public,
+            ),
+            mk_ev(
+                "boot.modules.loaded_count",
+                json!(0),
+                RedactionLevel::Public,
+            ),
+            mk_ev(
+                "boot.bootloader.status",
+                json!("permission_denied"),
+                RedactionLevel::Public,
+            ),
+            mk_ev(
+                "boot.bootloader.kind",
+                json!("unknown"),
+                RedactionLevel::Public,
+            ),
+            mk_ev(
+                "boot.kernels.installed",
+                json!([{"version": "6.8.0", "has_initramfs": true, "is_running": true}]),
+                RedactionLevel::LocalOnly,
+            ),
+        ];
+        let map: HashMap<&str, &Evidence> =
+            samples.iter().map(|ev| (ev.key.as_str(), ev)).collect();
+
+        let dto = build_boot_kernel(None, &map);
+        assert_eq!(dto.firmware_mode.display_text(), "Legacy BIOS");
+        assert_eq!(dto.secure_boot.display_text(), "Unavailable");
+        assert!(
+            dto.secure_boot
+                .unavailable_reason()
+                .is_some_and(|r| r.contains("Permission denied"))
+        );
+        assert_eq!(dto.dkms_status.display_text(), "Unavailable");
+        assert!(
+            dto.dkms_status
+                .unavailable_reason()
+                .is_some_and(|r| r.contains("not installed"))
+        );
+        assert_eq!(dto.module_status.display_text(), "Unavailable");
+        assert_eq!(dto.boot_entries.display_text(), "Unavailable");
+        assert!(dto.installed_kernels.is_empty());
+        assert_eq!(dto.recovery_guides.len(), 7);
+        assert!(dto.downgrade_safety_note.contains("unavailable"));
     }
 }
