@@ -12,8 +12,8 @@ use ld_agent_protocol::{
 };
 use ld_app_service::{
     AppService, ApprovalGateResult, AsyncActionState, CancellationHandle, CorrelationReportVm,
-    KnowledgeSourceKind, MetricDisplay, ProgressState, RecommendationCompatibility,
-    RecommendationsReportVm, RepairApprovalDto, SamplingMode, ScanProfile, ScreenId, TrustedKeyDto,
+    KnowledgeSourceKind, MetricDisplay, ProgressState, REQUIRED_HIGH_RISK_PHRASE,
+    RecommendationCompatibility, RecommendationsReportVm, RepairApprovalDto, SamplingMode, ScanProfile, ScreenId, TrustedKeyDto,
     evaluate_repair_approval, is_running_as_root_from_status, repair_outcome_label,
     required_confirmation_phrase, result_status_label, risk_display, severity_display,
     transaction_outcome_label,
@@ -238,6 +238,7 @@ fn high_and_critical_repairs_require_separate_step_typed_phrase_and_block_bulk_f
     let critical = sample_plan(RepairRisk::Critical, "boot.rebuild_grub");
     let phrase = required_confirmation_phrase(critical.risk, &critical.playbook_id)
         .expect("critical plan must require confirmation phrase");
+    assert_eq!(phrase, REQUIRED_HIGH_RISK_PHRASE);
 
     assert!(matches!(
         evaluate_repair_approval(&critical, true, Some(&phrase), true),
@@ -259,6 +260,7 @@ fn high_and_critical_repairs_require_separate_step_typed_phrase_and_block_bulk_f
     let high = sample_plan(RepairRisk::High, "storage.offline_check");
     let high_phrase = required_confirmation_phrase(high.risk, &high.playbook_id)
         .expect("high plan must require confirmation phrase");
+    assert_eq!(high_phrase, REQUIRED_HIGH_RISK_PHRASE);
     assert!(matches!(
         evaluate_repair_approval(&high, true, None, false),
         ApprovalGateResult::Blocked { .. }

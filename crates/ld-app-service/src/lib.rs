@@ -26,9 +26,9 @@ pub use dto::{
     SettingsScreenDto, StorageScreenDto, SystemFileCheckVm, TrustedKeyDto,
 };
 pub use labels::{
-    MetricDisplay, RiskDisplay, SamplingMode, SeverityDisplay, confidence_label,
-    finding_status_label, repair_outcome_label, required_confirmation_phrase, result_status_label,
-    risk_display, severity_display, transaction_outcome_label,
+    MetricDisplay, REQUIRED_HIGH_RISK_PHRASE, RiskDisplay, SamplingMode, SeverityDisplay,
+    confidence_label, finding_status_label, repair_outcome_label, required_confirmation_phrase,
+    result_status_label, risk_display, severity_display, transaction_outcome_label,
 };
 pub use service::{
     AppService, ScanProfile, default_db_path, is_running_as_root, is_running_as_root_from_status,

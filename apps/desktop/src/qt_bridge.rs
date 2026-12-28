@@ -889,6 +889,8 @@ mod tests {
             bulk_fix_all_allowed: !requires_typed_confirmation,
             backup_notice: "Backup required".to_owned(),
             execution_availability: "Gated".to_owned(),
+            can_execute: false,
+            execution_mode_label: "Blocked".to_owned(),
         }
     }
 

@@ -7,9 +7,9 @@ use crate::dto::{
 };
 use crate::recommendations::build_recommendations;
 use crate::screens::{
-    REPAIR_BACKEND_STATUS, SnapshotInput, build_snapshot, correlation_report_to_dto,
-    finding_to_detail, finding_to_list_item, plan_to_review_dto, report_to_dto,
-    scan_to_history_item, transaction_to_dto,
+    SnapshotInput, build_snapshot, correlation_report_to_dto, finding_to_detail,
+    finding_to_list_item, plan_to_review_dto, report_to_dto, scan_to_history_item,
+    transaction_to_dto,
 };
 use crate::state::{
     ApprovalGateResult, AsyncActionState, CancellationHandle, SafeUiError, evaluate_repair_approval,
@@ -703,11 +703,9 @@ impl AppService {
         AsyncActionState::Failure {
             error: SafeUiError::new(
                 ErrorCode::CapabilityUnavailable,
-                REPAIR_BACKEND_STATUS,
+                "Legacy repair plan execution is unavailable; review and execute a signed playbook instead.",
                 false,
-                Some(
-                    "Review findings and wait for Task 7 repair engine and Polkit VM verification.",
-                ),
+                Some("Select a finding and review a signed repair playbook to check trust and authorization requirements."),
                 "ld-app-service",
             ),
         }
