@@ -10,6 +10,8 @@ authors.workspace = true
 
 [dependencies]
 ld-agent.workspace = true
+ld-backup.workspace = true
+ld-operation-registry.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "signal"] }
 zbus.workspace = true
 

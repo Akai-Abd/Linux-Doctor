@@ -447,8 +447,7 @@ impl OperationRegistry {
     ///
     /// Panics only if a built-in static operation violates registry invariants.
     pub fn with_default_operations(executor: Arc<dyn HostExecutor>) -> Self {
-        let mut reg = Self::new();
-        let ops: Vec<Arc<dyn RepairOperation>> = vec![
+        Self::from_built_in(vec![
             Arc::new(UserServiceInspectOp {
                 executor: executor.clone(),
             }),
@@ -467,7 +466,41 @@ impl OperationRegistry {
             Arc::new(FileBackupConfigOp),
             Arc::new(FileRestoreConfigBackupOp),
             Arc::new(FlushDnsCacheOp { executor }),
-        ];
+        ])
+    }
+
+    /// Creates a registry populated strictly with the 4 offline root-agent operations.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a built-in static operation violates registry invariants.
+    pub fn with_privileged_offline_operations(executor: Arc<dyn HostExecutor>) -> Self {
+        Self::from_built_in(vec![
+            Arc::new(FileBackupConfigOp),
+            Arc::new(FileRestoreConfigBackupOp),
+            Arc::new(SystemServiceRestartOp {
+                executor: executor.clone(),
+            }),
+            Arc::new(FlushDnsCacheOp { executor }),
+        ])
+    }
+
+    /// Creates a registry populated strictly with the 2 unprivileged user-session operations.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if a built-in static operation violates registry invariants.
+    pub fn with_user_session_operations(executor: Arc<dyn HostExecutor>) -> Self {
+        Self::from_built_in(vec![
+            Arc::new(UserServiceInspectOp {
+                executor: executor.clone(),
+            }),
+            Arc::new(UserServiceRestartOp { executor }),
+        ])
+    }
+
+    fn from_built_in(ops: Vec<Arc<dyn RepairOperation>>) -> Self {
+        let mut reg = Self::new();
         for op in ops {
             reg.register(op).expect("built-in operation must register");
         }
@@ -526,6 +559,11 @@ impl OperationRegistry {
     /// Lists all registered static operation identifiers in sorted order.
     pub fn ids(&self) -> Vec<&'static str> {
         self.ops.keys().copied().collect()
+    }
+
+    /// Lists metadata for all registered operations in deterministic sorted ID order.
+    pub fn list_metadata(&self) -> Vec<OperationMetadata> {
+        self.ops.values().map(|op| op.metadata()).collect()
     }
 
     /// Validates an operation ID and its strict typed arguments without executing it.
@@ -1202,6 +1240,7 @@ impl RepairOperation for FileBackupConfigOp {
             rollback_handle: Some(json!({
                 "backup_id": artifact.id,
                 "checksum_sha256": artifact.checksum_sha256,
+                "size_bytes": artifact.size_bytes,
             })),
         })
     }
@@ -1502,12 +1541,26 @@ mod tests {
             .execute(&json!({ "config_id": "resolved_conf" }), &ctx)
             .await
             .expect("create backup");
-        let backup_id = backup_res
+        let handle = backup_res
             .rollback_handle
             .as_ref()
-            .and_then(|v| v.get("backup_id"))
+            .expect("backup rollback_handle present");
+        let backup_id = handle
+            .get("backup_id")
             .cloned()
             .expect("backup_id in handle");
+        let parsed_backup_id: BackupId =
+            serde_json::from_value(backup_id.clone()).expect("valid BackupId");
+        let artifact = store
+            .find_backup(parsed_backup_id)
+            .expect("find backup artifact");
+        assert_eq!(handle["backup_id"], json!(artifact.id));
+        assert_eq!(handle["checksum_sha256"], json!(artifact.checksum_sha256));
+        assert_eq!(handle["size_bytes"], json!(artifact.size_bytes));
+        assert_eq!(
+            handle["size_bytes"],
+            json!(u64::try_from(b"original\n".len()).expect("len fits u64"))
+        );
 
         fs::write(&target, b"modified\n").expect("modify target");
         let restore_op = reg.get("file.restore_config_backup").expect("restore op");
@@ -1593,5 +1646,44 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn privileged_offline_and_user_session_registries_split_and_list_metadata() {
+        let executor = Arc::new(DirectHostExecutor);
+
+        let offline = OperationRegistry::with_privileged_offline_operations(executor.clone());
+        assert_eq!(
+            offline.ids(),
+            vec![
+                "file.backup_config",
+                "file.restore_config_backup",
+                "network.dns.flush_cache",
+                "systemd.system_service.restart",
+            ]
+        );
+        assert!(offline.get("systemd.user_service.inspect").is_err());
+        assert!(offline.get("systemd.user_service.restart").is_err());
+        assert!(offline.get("package.apt.refresh_metadata").is_err());
+        assert!(offline.get("package.dnf.refresh_metadata").is_err());
+
+        let offline_meta = offline.list_metadata();
+        let offline_meta_ids: Vec<&str> = offline_meta.iter().map(|m| m.id).collect();
+        assert_eq!(offline_meta_ids, offline.ids());
+
+        let user_session = OperationRegistry::with_user_session_operations(executor);
+        assert_eq!(
+            user_session.ids(),
+            vec![
+                "systemd.user_service.inspect",
+                "systemd.user_service.restart",
+            ]
+        );
+        assert!(user_session.get("file.backup_config").is_err());
+        assert!(user_session.get("systemd.system_service.restart").is_err());
+
+        let user_meta = user_session.list_metadata();
+        let user_meta_ids: Vec<&str> = user_meta.iter().map(|m| m.id).collect();
+        assert_eq!(user_meta_ids, user_session.ids());
     }
 }

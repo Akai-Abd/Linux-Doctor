@@ -60,20 +60,51 @@ pub trait AgentClient: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct DbusAgentClient {
     connection: zbus::Connection,
-    timeout: Duration,
+    read_timeout: Duration,
+    authorize_timeout: Duration,
+    exec_timeout: Duration,
 }
 
 impl DbusAgentClient {
-    /// Wraps an existing D-Bus connection with [`DEFAULT_CALL_TIMEOUT_MS`].
-    pub fn new(connection: zbus::Connection) -> Self {
-        Self::with_timeout(connection, Duration::from_millis(DEFAULT_CALL_TIMEOUT_MS))
+    /// Default timeout for interactive Polkit authorization (`120 seconds`).
+    pub const DEFAULT_AUTHORIZE_TIMEOUT_MS: u64 = 120_000;
+
+    /// Computes bounded execution/verification/rollback D-Bus call timeout for an operation.
+    pub fn execution_timeout_for(op_timeout_seconds: u32) -> Duration {
+        let secs = u64::from(op_timeout_seconds)
+            .saturating_add(10)
+            .clamp(30, 150);
+        Duration::from_secs(secs)
     }
 
-    /// Wraps an existing D-Bus connection with an explicit per-call timeout.
+    /// Wraps an existing D-Bus connection with per-method default timeouts
+    /// (`10s` read/quick, `120s` authorize, `40s` execute/verify/rollback).
+    pub fn new(connection: zbus::Connection) -> Self {
+        Self::with_timeouts(
+            connection,
+            Duration::from_millis(DEFAULT_CALL_TIMEOUT_MS),
+            Duration::from_millis(Self::DEFAULT_AUTHORIZE_TIMEOUT_MS),
+            Self::execution_timeout_for(30),
+        )
+    }
+
+    /// Wraps an existing D-Bus connection with an explicit uniform per-call timeout.
     pub fn with_timeout(connection: zbus::Connection, timeout: Duration) -> Self {
+        Self::with_timeouts(connection, timeout, timeout, timeout)
+    }
+
+    /// Wraps an existing D-Bus connection with explicit per-method timeouts.
+    pub fn with_timeouts(
+        connection: zbus::Connection,
+        read_timeout: Duration,
+        authorize_timeout: Duration,
+        exec_timeout: Duration,
+    ) -> Self {
         Self {
             connection,
-            timeout,
+            read_timeout,
+            authorize_timeout,
+            exec_timeout,
         }
     }
 
@@ -125,6 +156,12 @@ impl DbusAgentClient {
         }
 
         let arg = (encoded,);
+        let timeout = select_method_timeout(
+            method,
+            self.read_timeout,
+            self.authorize_timeout,
+            self.exec_timeout,
+        );
         let call = self.connection.call_method(
             Some(BUS_NAME),
             OBJECT_PATH,
@@ -133,7 +170,7 @@ impl DbusAgentClient {
             &arg,
         );
 
-        let message = tokio::time::timeout(self.timeout, call)
+        let message = tokio::time::timeout(timeout, call)
             .await
             .map_err(|_| {
                 client_error(
@@ -285,6 +322,19 @@ impl AgentClient for DbusAgentClient {
     async fn get_audit_events(&self, cursor: u64, limit: u32) -> Result<AuditPage, AppError> {
         self.call_json("GetAuditEvents", AuditQueryRequest { cursor, limit })
             .await
+    }
+}
+
+fn select_method_timeout(
+    method: &str,
+    read_timeout: Duration,
+    authorize_timeout: Duration,
+    exec_timeout: Duration,
+) -> Duration {
+    match method {
+        "AuthorizePlan" => authorize_timeout,
+        "ExecuteOperation" | "VerifyOperation" | "RollbackOperation" => exec_timeout,
+        _ => read_timeout,
     }
 }
 
@@ -549,5 +599,75 @@ mod tests {
         assert!(!invalid_err.retryable);
         assert!(!unknown_err.retryable);
         assert!(!other_err.retryable);
+    }
+
+    #[test]
+    fn execution_timeout_and_authorize_defaults_match_contract() {
+        assert_eq!(DbusAgentClient::DEFAULT_AUTHORIZE_TIMEOUT_MS, 120_000);
+        assert_eq!(
+            DbusAgentClient::execution_timeout_for(5),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            DbusAgentClient::execution_timeout_for(30),
+            Duration::from_secs(40)
+        );
+        assert_eq!(
+            DbusAgentClient::execution_timeout_for(300),
+            Duration::from_secs(150)
+        );
+    }
+
+    #[tokio::test]
+    async fn with_timeouts_and_with_timeout_configure_expected_durations() {
+        let Ok(conn) = zbus::Connection::session().await else {
+            // Skip D-Bus connection sub-check only if no session bus exists in test env;
+            // constructor behavior is still checked via the pure timeout test above.
+            return;
+        };
+        let default_client = DbusAgentClient::new(conn.clone());
+        assert_eq!(default_client.read_timeout, Duration::from_secs(10));
+        assert_eq!(default_client.authorize_timeout, Duration::from_secs(120));
+        assert_eq!(default_client.exec_timeout, Duration::from_secs(40));
+
+        let client = DbusAgentClient::with_timeouts(
+            conn.clone(),
+            Duration::from_secs(10),
+            Duration::from_secs(120),
+            Duration::from_secs(45),
+        );
+        assert_eq!(client.read_timeout, Duration::from_secs(10));
+        assert_eq!(client.authorize_timeout, Duration::from_secs(120));
+        assert_eq!(client.exec_timeout, Duration::from_secs(45));
+
+        let compat = DbusAgentClient::with_timeout(conn, Duration::from_millis(80));
+        assert_eq!(compat.read_timeout, Duration::from_millis(80));
+        assert_eq!(compat.authorize_timeout, Duration::from_millis(80));
+        assert_eq!(compat.exec_timeout, Duration::from_millis(80));
+    }
+
+    #[test]
+    fn select_method_timeout_assigns_expected_budget_per_method() {
+        let read = Duration::from_secs(10);
+        let auth = Duration::from_secs(120);
+        let exec = Duration::from_secs(40);
+
+        for quick in [
+            "GetAgentInfo",
+            "GetSystemSnapshot",
+            "CheckOperation",
+            "GetOperationStatus",
+            "CancelTransaction",
+            "GetAuditEvents",
+        ] {
+            assert_eq!(select_method_timeout(quick, read, auth, exec), read);
+        }
+        assert_eq!(
+            select_method_timeout("AuthorizePlan", read, auth, exec),
+            auth
+        );
+        for op_method in ["ExecuteOperation", "VerifyOperation", "RollbackOperation"] {
+            assert_eq!(select_method_timeout(op_method, read, auth, exec), exec);
+        }
     }
 }

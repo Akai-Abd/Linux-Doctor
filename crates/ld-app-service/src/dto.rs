@@ -381,6 +381,38 @@ pub struct BootKernelScreenDto {
     pub safety_notice: String,
 }
 
+/// Pure UI DTO describing a trusted Ed25519 playbook signing key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedKeyDto {
+    /// Key identifier referenced by playbook signatures.
+    pub key_id: String,
+    /// Signature algorithm identifier (must be `"ed25519"`).
+    pub algorithm: String,
+    /// Lowercase 64-character hex-encoded Ed25519 public key (32 bytes).
+    pub public_key_hex: String,
+    /// Explicit revocation flag.
+    pub revoked: bool,
+    /// Expiry timestamp (UTC Unix ms).
+    pub expires_at: UnixMillis,
+}
+
+/// Pure UI DTO carrying user approval inputs for executing a signed repair playbook.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairApprovalDto {
+    /// Step IDs explicitly approved by the user.
+    pub approved_step_ids: Vec<String>,
+    /// Typed confirmation phrase required for `High`/`Critical` risk operations.
+    pub typed_confirmation: Option<String>,
+    /// Whether impact disclosure was presented and acknowledged (`Medium`/`High`).
+    pub impact_disclosed: bool,
+    /// Offline/manual recovery guidance required for `High` risk operations.
+    pub recovery_guidance: Option<String>,
+    /// True when invoked from an automated / "fix all" action (`Low` only).
+    pub is_fix_all: bool,
+    /// Redacted actor label recorded in metadata/audit logs.
+    pub actor: String,
+}
+
 /// Display DTO for a single repair step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairStepDisplayDto {

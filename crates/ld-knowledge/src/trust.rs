@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+use ed25519_dalek::{Signature, VerifyingKey};
 use ld_domain::{AppError, ErrorCode, RepairRisk, ReviewStatus, UnixMillis};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -199,6 +200,100 @@ impl SignatureVerifier for DenyAllSignatureVerifier {
             "Remote signature verification is disabled until an Ed25519 verifier is configured.",
         ))
     }
+}
+
+/// Pure-Rust strict Ed25519 signature verifier (`ADR-007`).
+///
+/// The signed message is the UTF-8 bytes of `signed_digest_hex` (for playbooks,
+/// [`canonical_playbook_digest`]; for articles, `content_hash`). Requires
+/// `algorithm == "ed25519"`, a 32-byte raw public key, and a strict RFC 4648 padded
+/// standard base64-encoded 64-byte signature (no whitespace, no URL-safe alphabet, and
+/// canonical zero padding bits). Verifies with [`VerifyingKey::verify_strict`] to reject
+/// malleable signatures and small-order keys.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Ed25519SignatureVerifier;
+
+impl SignatureVerifier for Ed25519SignatureVerifier {
+    fn verify(
+        &self,
+        key: &TrustedKey,
+        signed_digest_hex: &str,
+        signature: &ContentSignature,
+    ) -> Result<(), AppError> {
+        if key.revoked {
+            return Err(playbook_invalid("Signing key has been revoked."));
+        }
+        if key.algorithm != "ed25519" || signature.algorithm != "ed25519" {
+            return Err(playbook_invalid(
+                "Ed25519 verifier only accepts algorithm \"ed25519\".",
+            ));
+        }
+        let pk_bytes: [u8; 32] = key.public_key_bytes.as_slice().try_into().map_err(|_| {
+            playbook_invalid("Trusted Ed25519 public key must be exactly 32 bytes.")
+        })?;
+        let sig_vec = decode_base64_strict(&signature.signature_b64)
+            .ok_or_else(|| playbook_invalid("Content signature is not strict RFC 4648 base64."))?;
+        let sig_bytes: [u8; 64] = sig_vec
+            .as_slice()
+            .try_into()
+            .map_err(|_| playbook_invalid("Ed25519 signature must decode to exactly 64 bytes."))?;
+        let verifying_key = VerifyingKey::from_bytes(&pk_bytes)
+            .map_err(|_| playbook_invalid("Trusted Ed25519 public key bytes are invalid."))?;
+        let parsed_sig = Signature::from_bytes(&sig_bytes);
+        verifying_key
+            .verify_strict(signed_digest_hex.as_bytes(), &parsed_sig)
+            .map_err(|_| playbook_invalid("Ed25519 content signature verification failed."))
+    }
+}
+
+fn decode_base64_char(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_strict(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let last_idx = bytes.len() / 4 - 1;
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+
+    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+        let is_last = idx == last_idx;
+        let c0 = decode_base64_char(chunk[0])?;
+        let c1 = decode_base64_char(chunk[1])?;
+        match (chunk[2], chunk[3]) {
+            (b'=', b'=') if is_last => {
+                if c1 & 0x0f != 0 {
+                    return None;
+                }
+                out.push((c0 << 2) | (c1 >> 4));
+            }
+            (b2, b'=') if is_last => {
+                let c2 = decode_base64_char(b2)?;
+                if c2 & 0x03 != 0 {
+                    return None;
+                }
+                out.push((c0 << 2) | (c1 >> 4));
+                out.push((c1 << 4) | (c2 >> 2));
+            }
+            (b2, b3) => {
+                let c2 = decode_base64_char(b2)?;
+                let c3 = decode_base64_char(b3)?;
+                out.push((c0 << 2) | (c1 >> 4));
+                out.push((c1 << 4) | (c2 >> 2));
+                out.push((c2 << 6) | c3);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Computes a deterministic SHA-256 hex digest binding playbook metadata and `content_hash`.

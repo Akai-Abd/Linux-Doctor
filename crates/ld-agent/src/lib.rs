@@ -1,5 +1,7 @@
 //! Minimal privileged agent core, Polkit boundary, capability tokens, durable journal, and D-Bus server (`ADR-002`, `ADR-003`, `ADR-011`).
 
+pub mod polkit;
+
 use async_trait::async_trait;
 use ld_agent_protocol::{
     AgentAuditEvent, AgentInfoResponse, AuditPage, AuditQueryRequest, AuthorizePlanRequest,
@@ -9,7 +11,9 @@ use ld_agent_protocol::{
     TransactionIdRequest, VerifyOperationRequest, decode_request, is_valid_operation_id,
     is_valid_plan_digest,
 };
-use ld_domain::{AppError, ErrorCode, RepairRisk};
+use ld_backup::BackupStore;
+use ld_domain::{AppError, ErrorCode, RepairRisk, RepairStepId, RepairTransactionId, UnixMillis};
+use ld_operation_registry::{OperationContext, OperationRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -101,8 +105,15 @@ pub struct JournalEntry {
 struct CapabilityToken {
     bus_sender: String,
     plan_digest: String,
-    operation_ids: HashSet<String>,
+    remaining_exec_counts: HashMap<String, usize>,
+    allowed_rollback_counts: HashMap<String, usize>,
     expires_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TokenUse {
+    Execute,
+    Rollback,
 }
 
 struct AgentState {
@@ -112,12 +123,15 @@ struct AgentState {
     audit: VecDeque<AgentAuditEvent>,
 }
 
-/// Core privileged-agent service enforcing compiled allowlist, Polkit auth, monotonic single-use
+/// Core privileged-agent service enforcing compiled allowlist, Polkit auth, monotonic multiset
 /// tokens, `O_NOFOLLOW` journal recovery, bounded buffers, and caller-scoped queries.
 #[derive(Clone)]
 pub struct AgentCore {
     authorizer: Arc<dyn Authorizer>,
     registry: Arc<HashMap<String, OperationSpec>>,
+    op_registry: Option<Arc<OperationRegistry>>,
+    backup_store: Option<Arc<BackupStore>>,
+    config_root: Option<PathBuf>,
     state: Arc<Mutex<AgentState>>,
 }
 
@@ -129,6 +143,35 @@ impl AgentCore {
     /// Returns `DatabaseUnavailable` if the journal directory/file fails `O_NOFOLLOW`/ownership checks.
     pub fn new(journal_path: PathBuf, authorizer: Arc<dyn Authorizer>) -> Result<Self, AppError> {
         Self::with_operations(journal_path, authorizer, Vec::new())
+    }
+
+    /// Creates an [`AgentCore`] backed by a live compiled [`OperationRegistry`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `DatabaseUnavailable` if journal setup/recovery fails, or `InvalidArgument` on invalid metadata.
+    pub fn with_registry(
+        journal_path: PathBuf,
+        authorizer: Arc<dyn Authorizer>,
+        registry: Arc<OperationRegistry>,
+        backup_store: Option<Arc<BackupStore>>,
+        config_root: Option<PathBuf>,
+    ) -> Result<Self, AppError> {
+        let specs = registry
+            .list_metadata()
+            .into_iter()
+            .map(|meta| OperationSpec {
+                id: meta.id.to_owned(),
+                polkit_action_id: meta.polkit_action_id.to_owned(),
+                risk: meta.risk,
+                requires_backup: meta.requires_backup,
+            })
+            .collect();
+        let mut core = Self::with_operations(journal_path, authorizer, specs)?;
+        core.op_registry = Some(registry);
+        core.backup_store = backup_store;
+        core.config_root = config_root;
+        Ok(core)
     }
 
     /// Creates an [`AgentCore`] with an explicit compiled allowlist of [`OperationSpec`] entries.
@@ -185,6 +228,9 @@ impl AgentCore {
         Ok(Self {
             authorizer,
             registry: Arc::new(registry),
+            op_registry: None,
+            backup_store: None,
+            config_root: None,
             state: Arc::new(Mutex::new(AgentState {
                 journal_path,
                 journal,
@@ -280,6 +326,7 @@ impl AgentCore {
 
         // Strict allowlist lookup BEFORE calling Polkit or recording unbounded strings.
         let mut unique_ops = HashSet::with_capacity(req.operation_ids.len());
+        let mut op_counts: HashMap<String, usize> = HashMap::with_capacity(req.operation_ids.len());
         let mut specs = Vec::with_capacity(req.operation_ids.len());
         for op_id in &req.operation_ids {
             if !is_valid_operation_id(op_id) {
@@ -301,6 +348,7 @@ impl AgentCore {
                     "Requested operation is not registered in the privileged agent allowlist.",
                 ));
             };
+            *op_counts.entry(op_id.clone()).or_insert(0) += 1;
             if unique_ops.insert(op_id.clone()) {
                 specs.push(spec);
             }
@@ -336,12 +384,15 @@ impl AgentCore {
             ));
         }
 
+        let allowed_rollback_counts = self.build_rollback_counts(&op_counts);
+
         guard.tokens.insert(
             token.clone(),
             CapabilityToken {
                 bus_sender: bus_sender.to_owned(),
                 plan_digest: req.plan_digest.clone(),
-                operation_ids: unique_ops,
+                remaining_exec_counts: op_counts,
+                allowed_rollback_counts,
                 expires_at,
             },
         );
@@ -367,8 +418,7 @@ impl AgentCore {
     ///
     /// # Errors
     ///
-    /// Fails closed with `InvalidArgument`, `AuthorizationExpired`, `PermissionDenied`, or `NotFound`.
-    #[allow(clippy::unused_async)]
+    /// Fails closed with `InvalidArgument`, `UnsafeOperation`, `AuthorizationExpired`, `PermissionDenied`, or `NotFound`.
     pub async fn execute_operation(
         &self,
         bus_sender: &str,
@@ -381,48 +431,133 @@ impl AgentCore {
                 "Invalid operation identifier format.",
             ));
         }
+
+        let Some(op_registry) = &self.op_registry else {
+            self.consume_and_verify_token(
+                bus_sender,
+                &req.authorization_token,
+                &req.plan_digest,
+                &req.operation_id,
+                TokenUse::Execute,
+            )?;
+            self.record_audit(
+                bus_sender,
+                "operation.unregistered",
+                Some(&req.operation_id),
+                "rejected",
+            );
+            return Err(agent_error(
+                ErrorCode::NotFound,
+                "No execution handlers are registered in this agent milestone.",
+            ));
+        };
+
+        let tx_id = parse_transaction_id(&req.transaction_id)?;
+        let step_id = parse_step_id(&req.step_id)?;
         self.consume_and_verify_token(
             bus_sender,
             &req.authorization_token,
             &req.plan_digest,
             &req.operation_id,
+            TokenUse::Execute,
         )?;
-        self.record_audit(
+
+        let op = op_registry.get(&req.operation_id)?;
+        let _ = op_registry.validate_operation_call(&req.operation_id, &req.arguments)?;
+        self.append_journal(
             bus_sender,
-            "operation.unregistered",
-            Some(&req.operation_id),
-            "rejected",
-        );
-        Err(agent_error(
-            ErrorCode::NotFound,
-            "No execution handlers are registered in this agent milestone.",
-        ))
+            &req.transaction_id,
+            &req.step_id,
+            &req.operation_id,
+            "executing",
+        )?;
+
+        let ctx = self.build_operation_context(tx_id, step_id);
+        match op.execute(&req.arguments, &ctx).await {
+            Ok(result) => {
+                self.append_journal(
+                    bus_sender,
+                    &req.transaction_id,
+                    &req.step_id,
+                    &req.operation_id,
+                    "succeeded",
+                )?;
+                self.record_audit(
+                    bus_sender,
+                    "operation.succeeded",
+                    Some(&req.operation_id),
+                    "allowed",
+                );
+                Ok(ExecuteOperationResponse {
+                    summary: result.summary,
+                    changed_resources: result.changed_resources,
+                    rollback_handle: result.rollback_handle,
+                })
+            }
+            Err(err) => {
+                let _ = self.append_journal(
+                    bus_sender,
+                    &req.transaction_id,
+                    &req.step_id,
+                    &req.operation_id,
+                    "failed",
+                );
+                self.record_audit(
+                    bus_sender,
+                    "operation.failed",
+                    Some(&req.operation_id),
+                    "failed",
+                );
+                Err(err)
+            }
+        }
     }
 
-    /// Read-only postcondition verification check against the compiled allowlist.
+    /// Sender-scoped read-only postcondition verification check against the live operation registry.
     ///
     /// # Errors
     ///
-    /// Returns `UnsafeOperation` or `NotFound`.
-    pub fn verify_operation(&self, _tx_id: &str, op_id: &str) -> Result<bool, AppError> {
-        if !is_valid_operation_id(op_id) {
+    /// Returns `InvalidArgument`, `UnsafeOperation`, `NotFound`, `PermissionDenied`, or `CapabilityUnavailable`.
+    pub async fn verify_operation(
+        &self,
+        bus_sender: &str,
+        req: &VerifyOperationRequest,
+    ) -> Result<bool, AppError> {
+        validate_sender(bus_sender)?;
+        if !is_valid_operation_id(&req.operation_id) {
             return Err(agent_error(
                 ErrorCode::UnsafeOperation,
                 "Invalid operation identifier format.",
             ));
         }
-        Err(agent_error(
-            ErrorCode::NotFound,
-            "Operation is not registered for verification.",
-        ))
+
+        let Some(op_registry) = &self.op_registry else {
+            return Err(agent_error(
+                ErrorCode::NotFound,
+                "Operation is not registered for verification.",
+            ));
+        };
+
+        let tx_id = parse_transaction_id(&req.transaction_id)?;
+        self.verify_transaction_owner(bus_sender, &req.transaction_id, &req.operation_id)?;
+
+        let op = op_registry.get(&req.operation_id)?;
+        if !op.metadata().supports_verification {
+            return Err(agent_error(
+                ErrorCode::CapabilityUnavailable,
+                "Operation does not support independent postcondition verification.",
+            ));
+        }
+        let _ = op_registry.validate_operation_call(&req.operation_id, &req.arguments)?;
+        let ctx = self.build_operation_context(tx_id, RepairStepId::new());
+        op.verify(&req.arguments, &ctx).await
     }
 
     /// Rolls back an authorized operation using a redacted handle.
     ///
     /// # Errors
     ///
-    /// Fails closed with `InvalidArgument`, `AuthorizationExpired`, `PermissionDenied`, or `NotFound`.
-    #[allow(clippy::unused_async)]
+    /// Fails closed with `InvalidArgument`, `UnsafeOperation`, `AuthorizationExpired`, `PermissionDenied`, or `NotFound`.
     pub async fn rollback_operation(
         &self,
         bus_sender: &str,
@@ -435,22 +570,80 @@ impl AgentCore {
                 "Invalid operation identifier format.",
             ));
         }
+
+        let Some(op_registry) = &self.op_registry else {
+            self.consume_and_verify_token(
+                bus_sender,
+                &req.authorization_token,
+                &req.plan_digest,
+                &req.operation_id,
+                TokenUse::Rollback,
+            )?;
+            self.record_audit(
+                bus_sender,
+                "rollback.unregistered",
+                Some(&req.operation_id),
+                "rejected",
+            );
+            return Err(agent_error(
+                ErrorCode::NotFound,
+                "No rollback handlers are registered in this agent milestone.",
+            ));
+        };
+
+        let tx_id = parse_transaction_id(&req.transaction_id)?;
         self.consume_and_verify_token(
             bus_sender,
             &req.authorization_token,
             &req.plan_digest,
             &req.operation_id,
+            TokenUse::Rollback,
         )?;
-        self.record_audit(
+
+        let op = op_registry.get(&req.operation_id)?;
+        self.append_journal(
             bus_sender,
-            "rollback.unregistered",
-            Some(&req.operation_id),
-            "rejected",
-        );
-        Err(agent_error(
-            ErrorCode::NotFound,
-            "No rollback handlers are registered in this agent milestone.",
-        ))
+            &req.transaction_id,
+            "rollback",
+            &req.operation_id,
+            "executing",
+        )?;
+
+        let ctx = self.build_operation_context(tx_id, RepairStepId::new());
+        match op.rollback(&req.handle, &ctx).await {
+            Ok(()) => {
+                self.append_journal(
+                    bus_sender,
+                    &req.transaction_id,
+                    "rollback",
+                    &req.operation_id,
+                    "rolled_back",
+                )?;
+                self.record_audit(
+                    bus_sender,
+                    "rollback.succeeded",
+                    Some(&req.operation_id),
+                    "allowed",
+                );
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.append_journal(
+                    bus_sender,
+                    &req.transaction_id,
+                    "rollback",
+                    &req.operation_id,
+                    "failed",
+                );
+                self.record_audit(
+                    bus_sender,
+                    "rollback.failed",
+                    Some(&req.operation_id),
+                    "failed",
+                );
+                Err(err)
+            }
+        }
     }
 
     /// Reads the recovered or live journal state for a transaction owned by `bus_sender`.
@@ -573,11 +766,11 @@ impl AgentCore {
         token: &str,
         plan_digest: &str,
         operation_id: &str,
+        use_kind: TokenUse,
     ) -> Result<(), AppError> {
         let now = Instant::now();
         let mut guard = self.lock_state()?;
-        // Single-use removal prevents replay and brute-force oracle probing.
-        let Some(entry) = guard.tokens.remove(token) else {
+        let Some(entry) = guard.tokens.get_mut(token) else {
             push_audit(
                 &mut guard.audit,
                 make_audit_event(bus_sender, "authorization.invalid_token", None, "denied"),
@@ -588,6 +781,7 @@ impl AgentCore {
             ));
         };
         if now > entry.expires_at {
+            guard.tokens.remove(token);
             push_audit(
                 &mut guard.audit,
                 make_audit_event(bus_sender, "authorization.expired", None, "denied"),
@@ -597,10 +791,8 @@ impl AgentCore {
                 "Authorization capability has expired.",
             ));
         }
-        if entry.bus_sender != bus_sender
-            || entry.plan_digest != plan_digest
-            || !entry.operation_ids.contains(operation_id)
-        {
+        if entry.bus_sender != bus_sender || entry.plan_digest != plan_digest {
+            guard.tokens.remove(token);
             push_audit(
                 &mut guard.audit,
                 make_audit_event(
@@ -615,7 +807,164 @@ impl AgentCore {
                 "Authorization capability does not match caller, plan digest, or operation.",
             ));
         }
+
+        let (primary, other) = match use_kind {
+            TokenUse::Execute => (
+                &mut entry.remaining_exec_counts,
+                &entry.allowed_rollback_counts,
+            ),
+            TokenUse::Rollback => (
+                &mut entry.allowed_rollback_counts,
+                &entry.remaining_exec_counts,
+            ),
+        };
+        let Some(count) = primary.get_mut(operation_id) else {
+            let was_authorized =
+                matches!(use_kind, TokenUse::Execute) && other.contains_key(operation_id);
+            guard.tokens.remove(token);
+            let (event, code, msg) = if was_authorized {
+                (
+                    "authorization.exhausted",
+                    ErrorCode::AuthorizationExpired,
+                    "Authorization capability has no remaining uses for this operation.",
+                )
+            } else {
+                (
+                    "authorization.mismatch",
+                    ErrorCode::PermissionDenied,
+                    "Authorization capability does not match caller, plan digest, or operation.",
+                )
+            };
+            push_audit(
+                &mut guard.audit,
+                make_audit_event(bus_sender, event, Some(operation_id), "denied"),
+            );
+            return Err(agent_error(code, msg));
+        };
+
+        *count -= 1;
+        if *count == 0 {
+            primary.remove(operation_id);
+        }
+        if entry.remaining_exec_counts.is_empty() && entry.allowed_rollback_counts.is_empty() {
+            guard.tokens.remove(token);
+        }
         Ok(())
+    }
+
+    fn build_rollback_counts(&self, op_counts: &HashMap<String, usize>) -> HashMap<String, usize> {
+        let Some(op_registry) = &self.op_registry else {
+            return op_counts.clone();
+        };
+        op_counts
+            .iter()
+            .filter(|(op_id, _)| {
+                op_registry
+                    .get(op_id)
+                    .is_ok_and(|op| op.metadata().rollback_supported)
+            })
+            .map(|(op_id, &count)| (op_id.clone(), count))
+            .collect()
+    }
+
+    fn verify_transaction_owner(
+        &self,
+        bus_sender: &str,
+        tx_id: &str,
+        op_id: &str,
+    ) -> Result<(), AppError> {
+        let mut guard = self.lock_state()?;
+        let mut found_any = false;
+        let mut all_match_sender = true;
+        let mut found_op = false;
+        for entry in &guard.journal {
+            if entry.transaction_id == tx_id {
+                found_any = true;
+                if entry.owner_sender != bus_sender {
+                    all_match_sender = false;
+                }
+                if entry.operation_id == op_id {
+                    found_op = true;
+                }
+            }
+        }
+        if !found_any {
+            return Err(agent_error(
+                ErrorCode::NotFound,
+                "No journaled transaction found for verification.",
+            ));
+        }
+        if !all_match_sender {
+            push_audit(
+                &mut guard.audit,
+                make_audit_event(bus_sender, "verify.forbidden", Some(op_id), "denied"),
+            );
+            return Err(agent_error(
+                ErrorCode::PermissionDenied,
+                "Caller does not own this transaction.",
+            ));
+        }
+        if !found_op {
+            return Err(agent_error(
+                ErrorCode::NotFound,
+                "Operation was not executed in this transaction.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn append_journal(
+        &self,
+        bus_sender: &str,
+        transaction_id: &str,
+        step_id: &str,
+        operation_id: &str,
+        state: &str,
+    ) -> Result<(), AppError> {
+        let entry = JournalEntry {
+            transaction_id: transaction_id.to_owned(),
+            step_id: step_id.to_owned(),
+            operation_id: operation_id.to_owned(),
+            state: state.to_owned(),
+            updated_at_ms: now_unix_millis(),
+            owner_sender: bus_sender.to_owned(),
+        };
+        let mut guard = self.lock_state()?;
+        if guard.journal.iter().any(|existing| {
+            existing.transaction_id == transaction_id && existing.owner_sender != bus_sender
+        }) {
+            push_audit(
+                &mut guard.audit,
+                make_audit_event(
+                    bus_sender,
+                    "transaction.ownership_conflict",
+                    Some(operation_id),
+                    "denied",
+                ),
+            );
+            return Err(agent_error(
+                ErrorCode::PermissionDenied,
+                "Transaction identifier belongs to a different caller.",
+            ));
+        }
+        append_journal_entry(&guard.journal_path, &entry)?;
+        guard.journal.push(entry);
+        Ok(())
+    }
+
+    fn build_operation_context(
+        &self,
+        transaction_id: RepairTransactionId,
+        step_id: RepairStepId,
+    ) -> OperationContext {
+        OperationContext {
+            transaction_id,
+            step_id,
+            correlation_id: transaction_id.to_string(),
+            backup_store: self.backup_store.clone(),
+            config_root: self.config_root.clone(),
+            now: UnixMillis(now_unix_millis()),
+        }
     }
 
     fn record_audit(&self, actor: &str, event_type: &str, op_id: Option<&str>, outcome: &str) {
@@ -726,15 +1075,17 @@ mod dbus_iface {
             }
         }
 
-        async fn verify_operation(&self, raw_request: String) -> String {
+        async fn verify_operation(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            raw_request: String,
+        ) -> String {
             let Some(_permit) = self.try_permit() else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
+            let sender = header_sender(&header);
             match decode_request::<VerifyOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
-                Ok(req) => match self
-                    .core
-                    .verify_operation(&req.payload.transaction_id, &req.payload.operation_id)
-                {
+                Ok(req) => match self.core.verify_operation(&sender, &req.payload).await {
                     Ok(passed) => encode_ok(req.request_id, passed),
                     Err(err) => encode_err(err),
                 },
@@ -847,6 +1198,30 @@ pub use dbus_iface::AgentDbusInterface;
 
 /// Re-exported audit event type for convenience.
 pub type AuditEventRecord = AgentAuditEvent;
+
+fn parse_transaction_id(raw: &str) -> Result<RepairTransactionId, AppError> {
+    let uuid = Uuid::parse_str(raw)
+        .map_err(|_| agent_error(ErrorCode::InvalidArgument, "transaction_id must be a UUID."))?;
+    if uuid.to_string() != raw {
+        return Err(agent_error(
+            ErrorCode::InvalidArgument,
+            "transaction_id must be a canonical lowercase hyphenated UUID.",
+        ));
+    }
+    Ok(RepairTransactionId(uuid))
+}
+
+fn parse_step_id(raw: &str) -> Result<RepairStepId, AppError> {
+    let uuid = Uuid::parse_str(raw)
+        .map_err(|_| agent_error(ErrorCode::InvalidArgument, "step_id must be a UUID."))?;
+    if uuid.to_string() != raw {
+        return Err(agent_error(
+            ErrorCode::InvalidArgument,
+            "step_id must be a canonical lowercase hyphenated UUID.",
+        ));
+    }
+    Ok(RepairStepId(uuid))
+}
 
 fn validate_sender(bus_sender: &str) -> Result<(), AppError> {
     if bus_sender.trim().is_empty() {

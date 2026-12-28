@@ -2,14 +2,16 @@
 
 use ld_agent_client::AgentClient;
 use ld_agent_protocol::{
-    AuthorizePlanRequest, CheckOperationRequest, ExecuteOperationRequest, RollbackOperationRequest,
+    AuthorizePlanRequest, CheckOperationRequest, CheckOperationResponse, ExecuteOperationRequest,
+    ExecuteOperationResponse, RollbackOperationRequest,
 };
 use ld_backup::BackupStore;
 use ld_domain::{
-    AppError, AuditEventId, ErrorCode, RepairPlan, RepairPlanId, RepairRisk, RepairStepId,
-    RepairStepPreview, RepairStepState, RepairTransactionId, RepairTransactionState, UnixMillis,
+    AppError, AuditEventId, BackupId, ErrorCode, RepairPlan, RepairPlanId, RepairRisk,
+    RepairStepId, RepairStepPreview, RepairStepState, RepairTransactionId, RepairTransactionState,
+    UnixMillis,
 };
-use ld_operation_registry::{OperationRegistry, resolve_allowlisted_config_path};
+use ld_operation_registry::{OperationContext, OperationRegistry, resolve_allowlisted_config_path};
 use ld_playbooks::{
     BackupRequirement, PlatformTarget, Playbook, PlaybookStep, SignatureVerifier, TrustStore,
     validate_playbook,
@@ -223,7 +225,7 @@ struct ReversibleHandle {
 /// Orchestrator implementing the 17-step TDD §8.4 repair execution algorithm.
 pub struct RepairEngine {
     registry: Arc<OperationRegistry>,
-    backup_store: Arc<BackupStore>,
+    backup_store: Option<Arc<BackupStore>>,
     repository: Arc<dyn RepairRepository>,
     agent: Arc<dyn AgentClient>,
     verifier: Arc<dyn SignatureVerifier>,
@@ -231,6 +233,7 @@ pub struct RepairEngine {
     fault_injector: Arc<dyn FaultInjector>,
     risk_policy: RiskPolicy,
     config_root: Option<PathBuf>,
+    local_user_session: bool,
 }
 
 impl RepairEngine {
@@ -248,7 +251,7 @@ impl RepairEngine {
     ) -> Self {
         Self {
             registry,
-            backup_store,
+            backup_store: Some(backup_store),
             repository,
             agent,
             verifier,
@@ -256,7 +259,78 @@ impl RepairEngine {
             fault_injector,
             risk_policy,
             config_root: None,
+            local_user_session: false,
         }
+    }
+
+    /// Creates a remote-agent repair engine with no local `BackupStore`.
+    ///
+    /// Steps declaring `backup: required` are delegated to `file.backup_config` over `AgentClient`,
+    /// and the returned backup metadata is persisted in `SQLite` `backup_records`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_remote(
+        registry: Arc<OperationRegistry>,
+        repository: Arc<dyn RepairRepository>,
+        agent: Arc<dyn AgentClient>,
+        verifier: Arc<dyn SignatureVerifier>,
+        trust_store: TrustStore,
+        fault_injector: Arc<dyn FaultInjector>,
+        risk_policy: RiskPolicy,
+    ) -> Self {
+        Self {
+            registry,
+            backup_store: None,
+            repository,
+            agent,
+            verifier,
+            trust_store,
+            fault_injector,
+            risk_policy,
+            config_root: None,
+            local_user_session: false,
+        }
+    }
+
+    /// Creates a repair engine configured to execute `systemd.user_service.*` locally without
+    /// contacting the privileged root agent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_local_user_session(
+        registry: Arc<OperationRegistry>,
+        repository: Arc<dyn RepairRepository>,
+        agent: Arc<dyn AgentClient>,
+        verifier: Arc<dyn SignatureVerifier>,
+        trust_store: TrustStore,
+        fault_injector: Arc<dyn FaultInjector>,
+        risk_policy: RiskPolicy,
+    ) -> Self {
+        Self {
+            registry,
+            backup_store: None,
+            repository,
+            agent,
+            verifier,
+            trust_store,
+            fault_injector,
+            risk_policy,
+            config_root: None,
+            local_user_session: true,
+        }
+    }
+
+    /// Overrides the optional local [`BackupStore`].
+    ///
+    /// Passing `None` switches `backup: required` steps to remote `file.backup_config` delegation.
+    #[must_use]
+    pub fn with_optional_backup_store(mut self, backup_store: Option<Arc<BackupStore>>) -> Self {
+        self.backup_store = backup_store;
+        self
+    }
+
+    /// Enables or disables local unprivileged execution of `systemd.user_service.*` operations.
+    #[must_use]
+    pub fn with_local_user_session(mut self, enabled: bool) -> Self {
+        self.local_user_session = enabled;
+        self
     }
 
     /// Configures the root directory used when capturing allowlisted config backups.
@@ -456,6 +530,16 @@ impl RepairEngine {
             if let Some(rollback) = &step.rollback {
                 self.registry
                     .validate_operation_call(&rollback.operation_id, &rollback.arguments)?;
+                if rollback.operation_id != step.operation_id
+                    && (!self.is_local_user_session_op(&step.operation_id)
+                        || !self.is_local_user_session_op(&rollback.operation_id))
+                {
+                    return Err(repair_error(
+                        ErrorCode::PlaybookInvalid,
+                        "Asymmetric agent rollback operations require separate rollback capability authorization.",
+                        "ld-repair",
+                    ));
+                }
             }
         }
 
@@ -549,19 +633,50 @@ impl RepairEngine {
             return Ok(outcome);
         }
 
-        // Step 5: Non-mutating preflight for every step.
+        // Step 5: Non-mutating preflight for every step (and delegated remote backup ops).
         self.transition_tx(&mut tx, RepairTransactionState::Preflight, now)
             .await?;
         for (idx, step) in validated.playbook.operations.iter().enumerate() {
             step_records[idx].state = RepairStepState::Checking;
             self.repository.upsert_step(&step_records[idx]).await?;
-            let pre = self
-                .agent
-                .check_operation(CheckOperationRequest {
-                    operation_id: step.operation_id.clone(),
-                    arguments: step.arguments.clone(),
-                })
-                .await;
+            let pre = if let BackupRequirement::Required { config_id } = &step.backup
+                && self.backup_store.is_none()
+            {
+                if let Err(err) = resolve_allowlisted_config_path(config_id) {
+                    Err(err)
+                } else {
+                    match self
+                        .agent
+                        .check_operation(CheckOperationRequest {
+                            operation_id: "file.backup_config".to_owned(),
+                            arguments: json!({ "config_id": config_id }),
+                        })
+                        .await
+                    {
+                        Ok(resp) if !resp.allowed => Ok(resp),
+                        Ok(_) => {
+                            self.preflight_step(
+                                tx.id,
+                                step_records[idx].id,
+                                &tx.audit_correlation_id,
+                                step,
+                                now,
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    }
+                }
+            } else {
+                self.preflight_step(
+                    tx.id,
+                    step_records[idx].id,
+                    &tx.audit_correlation_id,
+                    step,
+                    now,
+                )
+                .await
+            };
             match pre {
                 Ok(resp) if resp.allowed => {
                     step_records[idx].state = RepairStepState::Ready;
@@ -628,23 +743,18 @@ impl RepairEngine {
             return Ok(outcome);
         }
 
-        // Steps 7–8: Obtain in-memory capability token (never persisted!) for non-informational plans.
+        // Steps 7–8: Obtain in-memory capability token (never persisted!) whenever any step
+        // contacts the privileged agent — even when `effective_risk == Informational`.
         let mut active_token = String::new();
         let mut token_expires_ms = i64::MAX;
-        let auth_method = if effective_risk == RepairRisk::Informational {
-            "none_informational"
-        } else {
-            let op_ids: Vec<String> = validated
-                .playbook
-                .operations
-                .iter()
-                .map(|s| s.operation_id.clone())
-                .collect();
+        let agent_op_ids = self.collect_agent_operation_ids(&validated.playbook);
+        let has_agent_ops = !agent_op_ids.is_empty();
+        let auth_method = if has_agent_ops {
             let auth = match self
                 .agent
                 .authorize_plan(AuthorizePlanRequest {
                     plan_digest: validated.plan_digest.clone(),
-                    operation_ids: op_ids,
+                    operation_ids: agent_op_ids,
                 })
                 .await
             {
@@ -667,6 +777,8 @@ impl RepairEngine {
             active_token = auth.authorization_token;
             token_expires_ms = auth.expires_at_ms;
             "polkit"
+        } else {
+            "none_informational"
         };
 
         self.repository
@@ -688,6 +800,7 @@ impl RepairEngine {
                 &validated.playbook,
                 &validated.plan_digest,
                 effective_risk,
+                has_agent_ops,
                 &mut tx,
                 &mut step_records,
                 &active_token,
@@ -709,6 +822,7 @@ impl RepairEngine {
         playbook: &Playbook,
         plan_digest: &str,
         effective_risk: RepairRisk,
+        has_agent_ops: bool,
         tx: &mut RepairTransactionRecord,
         step_records: &mut [RepairStepRecord],
         active_token: &str,
@@ -752,7 +866,7 @@ impl RepairEngine {
             }
 
             // Step 9: Re-check authorization expiry and preconditions before each side effect.
-            if effective_risk != RepairRisk::Informational && now.0 >= token_expires_ms {
+            if has_agent_ops && now.0 >= token_expires_ms {
                 mark_remaining_skipped(self.repository.as_ref(), step_records, idx).await?;
                 return self
                     .settle_failure(
@@ -810,7 +924,17 @@ impl RepairEngine {
                 {
                     return Ok(outcome);
                 }
-                match self.create_and_record_backup(tx.id, config_id, now).await {
+                match self
+                    .create_and_record_backup(
+                        tx.id,
+                        step_records[idx].id,
+                        config_id,
+                        plan_digest,
+                        active_token,
+                        now,
+                    )
+                    .await
+                {
                     Ok(backup_id) => {
                         step_records[idx].backup_id = Some(backup_id);
                         self.repository.upsert_step(&step_records[idx]).await?;
@@ -872,18 +996,36 @@ impl RepairEngine {
             step_records[idx].started_at = Some(now);
             self.repository.upsert_step(&step_records[idx]).await?;
 
-            // Step 12: Execute one registered operation.
-            let exec_res = self
-                .agent
-                .execute_operation(ExecuteOperationRequest {
-                    authorization_token: active_token.to_owned(),
-                    plan_digest: plan_digest.to_owned(),
-                    operation_id: step.operation_id.clone(),
-                    arguments: step.arguments.clone(),
-                    transaction_id: tx.id.to_string(),
-                    step_id: step_records[idx].id.to_string(),
-                })
-                .await;
+            // Step 12: Execute one registered operation (locally for user-session mode or via agent).
+            let exec_res = if self.is_local_user_session_op(&step.operation_id) {
+                let ctx = self.local_op_context(
+                    tx.id,
+                    step_records[idx].id,
+                    &tx.audit_correlation_id,
+                    now,
+                );
+                match self.registry.get(&step.operation_id) {
+                    Ok(op) => op.execute(&step.arguments, &ctx).await.map(|res| {
+                        ExecuteOperationResponse {
+                            summary: res.summary,
+                            changed_resources: res.changed_resources,
+                            rollback_handle: res.rollback_handle,
+                        }
+                    }),
+                    Err(err) => Err(err),
+                }
+            } else {
+                self.agent
+                    .execute_operation(ExecuteOperationRequest {
+                        authorization_token: active_token.to_owned(),
+                        plan_digest: plan_digest.to_owned(),
+                        operation_id: step.operation_id.clone(),
+                        arguments: step.arguments.clone(),
+                        transaction_id: tx.id.to_string(),
+                        step_id: step_records[idx].id.to_string(),
+                    })
+                    .await
+            };
 
             if step.operation_id != "systemd.user_service.inspect"
                 && step.operation_id != "file.backup_config"
@@ -1010,7 +1152,16 @@ impl RepairEngine {
                 .check(FaultPoint::DuringVerification, idx)
             {
                 FaultAction::Continue if !verify_supported => None,
-                FaultAction::Continue => match self.run_verification(tx.id, step).await {
+                FaultAction::Continue => match self
+                    .run_verification(
+                        tx.id,
+                        step_records[idx].id,
+                        &tx.audit_correlation_id,
+                        step,
+                        now,
+                    )
+                    .await
+                {
                     Ok(ok) => Some(ok),
                     Err(err) if err.code == ErrorCode::CapabilityUnavailable => None,
                     Err(_) => Some(false),
@@ -1115,7 +1266,10 @@ impl RepairEngine {
     async fn run_verification(
         &self,
         tx_id: RepairTransactionId,
+        step_id: RepairStepId,
+        correlation_id: &str,
         step: &PlaybookStep,
+        now: UnixMillis,
     ) -> Result<bool, AppError> {
         let (op_id, args, expected) = if let Some(verify) = &step.verify {
             (
@@ -1126,11 +1280,78 @@ impl RepairEngine {
         } else {
             (step.operation_id.clone(), step.arguments.clone(), true)
         };
-        let actual = self
-            .agent
-            .verify_operation(tx_id.to_string(), op_id, args)
-            .await?;
+        let actual = if self.is_local_user_session_op(&op_id) {
+            let ctx = self.local_op_context(tx_id, step_id, correlation_id, now);
+            self.registry.get(&op_id)?.verify(&args, &ctx).await?
+        } else {
+            self.agent
+                .verify_operation(tx_id.to_string(), op_id, args)
+                .await?
+        };
         Ok(actual == expected)
+    }
+
+    async fn preflight_step(
+        &self,
+        tx_id: RepairTransactionId,
+        step_id: RepairStepId,
+        correlation_id: &str,
+        step: &PlaybookStep,
+        now: UnixMillis,
+    ) -> Result<CheckOperationResponse, AppError> {
+        if self.is_local_user_session_op(&step.operation_id) {
+            let ctx = self.local_op_context(tx_id, step_id, correlation_id, now);
+            let op = self.registry.get(&step.operation_id)?;
+            let res = op.preflight(&step.arguments, &ctx).await?;
+            return Ok(CheckOperationResponse {
+                allowed: res.allowed,
+                risk: op.metadata().risk,
+                reasons: res.reasons,
+                requires_backup: res.requires_backup,
+            });
+        }
+        self.agent
+            .check_operation(CheckOperationRequest {
+                operation_id: step.operation_id.clone(),
+                arguments: step.arguments.clone(),
+            })
+            .await
+    }
+
+    fn is_local_user_session_op(&self, operation_id: &str) -> bool {
+        self.local_user_session && operation_id.starts_with("systemd.user_service.")
+    }
+
+    fn local_op_context(
+        &self,
+        tx_id: RepairTransactionId,
+        step_id: RepairStepId,
+        correlation_id: &str,
+        now: UnixMillis,
+    ) -> OperationContext {
+        OperationContext {
+            transaction_id: tx_id,
+            step_id,
+            correlation_id: correlation_id.to_owned(),
+            backup_store: self.backup_store.clone(),
+            config_root: self.config_root.clone(),
+            now,
+        }
+    }
+
+    fn collect_agent_operation_ids(&self, playbook: &Playbook) -> Vec<String> {
+        let mut op_ids = Vec::with_capacity(playbook.operations.len());
+        for step in &playbook.operations {
+            if matches!(step.backup, BackupRequirement::Required { .. })
+                && self.backup_store.is_none()
+            {
+                op_ids.push("file.backup_config".to_owned());
+            }
+            if !self.is_local_user_session_op(&step.operation_id) {
+                op_ids.push(step.operation_id.clone());
+            }
+        }
+        op_ids
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1194,6 +1415,13 @@ impl RepairEngine {
                 .fault_injector
                 .check(FaultPoint::DuringRollback, rb_idx);
             let rb_result = match fault {
+                FaultAction::Continue if self.is_local_user_session_op(&item.rollback_op_id) => {
+                    let ctx = self.local_op_context(tx.id, step.id, &tx.audit_correlation_id, now);
+                    match self.registry.get(&item.rollback_op_id) {
+                        Ok(op) => op.rollback(&item.rollback_handle, &ctx).await,
+                        Err(err) => Err(err),
+                    }
+                }
                 FaultAction::Continue => {
                     self.agent
                         .rollback_operation(RollbackOperationRequest {
@@ -1302,38 +1530,82 @@ impl RepairEngine {
     async fn create_and_record_backup(
         &self,
         tx_id: RepairTransactionId,
+        step_id: RepairStepId,
         config_id: &str,
+        plan_digest: &str,
+        active_token: &str,
         now: UnixMillis,
-    ) -> Result<ld_domain::BackupId, AppError> {
+    ) -> Result<BackupId, AppError> {
         let rel_path = resolve_allowlisted_config_path(config_id)?;
-        let config_root = self.config_root.as_ref().ok_or_else(|| {
-            repair_error(
-                ErrorCode::BackupFailed,
-                "Config root is not configured for required pre-mutation backup.",
-                "ld-repair",
+        let (
+            backup_id,
+            storage_path,
+            scope_json,
+            checksum_sha256,
+            size_bytes,
+            created_at,
+            verified_at,
+        ) = if let Some(backup_store) = &self.backup_store {
+            let config_root = self.config_root.as_ref().ok_or_else(|| {
+                repair_error(
+                    ErrorCode::BackupFailed,
+                    "Config root is not configured for required pre-mutation backup.",
+                    "ld-repair",
+                )
+            })?;
+            let artifact =
+                backup_store.create_backup(config_root, rel_path, config_id, tx_id, now)?;
+            (
+                artifact.id,
+                artifact.storage_rel_path,
+                json!({ "config_id": config_id }),
+                artifact.checksum_sha256,
+                artifact.size_bytes,
+                artifact.created_at,
+                artifact.verified_at,
             )
-        })?;
-        let artifact =
-            self.backup_store
-                .create_backup(config_root, rel_path, config_id, tx_id, now)?;
+        } else {
+            let resp = self
+                .agent
+                .execute_operation(ExecuteOperationRequest {
+                    authorization_token: active_token.to_owned(),
+                    plan_digest: plan_digest.to_owned(),
+                    operation_id: "file.backup_config".to_owned(),
+                    arguments: json!({ "config_id": config_id }),
+                    transaction_id: tx_id.to_string(),
+                    step_id: step_id.to_string(),
+                })
+                .await?;
+            let (backup_id, checksum_sha256, size_bytes) =
+                parse_remote_backup_metadata(resp.rollback_handle.as_ref())?;
+            (
+                backup_id,
+                format!("agent-backup:{backup_id}"),
+                json!({ "config_id": config_id, "delegated": true }),
+                checksum_sha256,
+                size_bytes,
+                now,
+                now,
+            )
+        };
         self.repository
             .save_backup(&BackupRecord {
-                id: artifact.id,
+                id: backup_id,
                 transaction_id: Some(tx_id),
                 backup_type: "config".to_owned(),
                 resource_reference_redacted: format!("config:{config_id}"),
-                storage_path: artifact.storage_rel_path,
-                scope_json: json!({ "config_id": config_id }),
-                checksum_sha256: artifact.checksum_sha256,
-                size_bytes: artifact.size_bytes,
+                storage_path,
+                scope_json,
+                checksum_sha256,
+                size_bytes,
                 integrity_status: "verified".to_owned(),
                 restore_status: "available".to_owned(),
-                created_at: artifact.created_at,
-                verified_at: Some(artifact.verified_at),
+                created_at,
+                verified_at: Some(verified_at),
                 expires_at: None,
             })
             .await?;
-        Ok(artifact.id)
+        Ok(backup_id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1625,6 +1897,59 @@ fn default_limitations() -> Vec<String> {
     ]
 }
 
+fn parse_remote_backup_metadata(
+    rollback_handle: Option<&Value>,
+) -> Result<(BackupId, String, u64), AppError> {
+    let handle = rollback_handle.and_then(Value::as_object).ok_or_else(|| {
+        repair_error(
+            ErrorCode::BackupFailed,
+            "Remote file.backup_config response is missing rollback_handle metadata.",
+            "ld-repair",
+        )
+    })?;
+    let backup_id_val = handle.get("backup_id").ok_or_else(|| {
+        repair_error(
+            ErrorCode::BackupFailed,
+            "Remote file.backup_config response is missing backup_id.",
+            "ld-repair",
+        )
+    })?;
+    let backup_id: BackupId = serde_json::from_value(backup_id_val.clone()).map_err(|_| {
+        repair_error(
+            ErrorCode::BackupFailed,
+            "Remote file.backup_config response has invalid backup_id.",
+            "ld-repair",
+        )
+    })?;
+    let checksum_sha256 = handle
+        .get("checksum_sha256")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            s.len() == 64
+                && s.bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        })
+        .ok_or_else(|| {
+            repair_error(
+                ErrorCode::BackupFailed,
+                "Remote file.backup_config response has missing or invalid checksum_sha256.",
+                "ld-repair",
+            )
+        })?
+        .to_owned();
+    let size_bytes = handle
+        .get("size_bytes")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            repair_error(
+                ErrorCode::BackupFailed,
+                "Remote file.backup_config response has missing or invalid size_bytes.",
+                "ld-repair",
+            )
+        })?;
+    Ok((backup_id, checksum_sha256, size_bytes))
+}
+
 fn repair_error(code: ErrorCode, message: &str, correlation_id: &str) -> AppError {
     AppError {
         code,
@@ -1635,5 +1960,305 @@ fn repair_error(code: ErrorCode, message: &str, correlation_id: &str) -> AppErro
         ),
         correlation_id: correlation_id.to_owned(),
         details: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use ld_agent_protocol::{AgentInfoResponse, AuditPage, AuthorizePlanResponse};
+    use ld_domain::{InitSystem, ReviewStatus};
+    use ld_operation_registry::{CommandOutput, HostExecutor};
+    use ld_playbooks::{
+        PlaybookPlatforms, PlaybookStep, TrustedKey,
+        test_support::{TEST_ALGORITHM, TestOnlyMockSignatureVerifier},
+    };
+    use ld_storage::SqliteStorage;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+
+    struct StubExecutor;
+
+    #[async_trait]
+    impl HostExecutor for StubExecutor {
+        async fn run(
+            &self,
+            _program: &'static str,
+            _args: &[String],
+            _timeout: Duration,
+        ) -> Result<CommandOutput, AppError> {
+            Ok(CommandOutput {
+                exit_code: 0,
+                stdout: "active\n".to_owned(),
+                stderr: String::new(),
+            })
+        }
+    }
+
+    struct CountingAgent {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AgentClient for CountingAgent {
+        async fn get_agent_info(&self) -> Result<AgentInfoResponse, AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(repair_error(
+                ErrorCode::AgentUnavailable,
+                "unexpected call",
+                "test",
+            ))
+        }
+
+        async fn get_system_snapshot(&self, _categories: Vec<String>) -> Result<Value, AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(repair_error(
+                ErrorCode::AgentUnavailable,
+                "unexpected call",
+                "test",
+            ))
+        }
+
+        async fn check_operation(
+            &self,
+            _req: CheckOperationRequest,
+        ) -> Result<CheckOperationResponse, AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(repair_error(
+                ErrorCode::AgentUnavailable,
+                "unexpected call",
+                "test",
+            ))
+        }
+
+        async fn authorize_plan(
+            &self,
+            _req: AuthorizePlanRequest,
+        ) -> Result<AuthorizePlanResponse, AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(repair_error(
+                ErrorCode::AgentUnavailable,
+                "unexpected call",
+                "test",
+            ))
+        }
+
+        async fn execute_operation(
+            &self,
+            _req: ExecuteOperationRequest,
+        ) -> Result<ExecuteOperationResponse, AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(repair_error(
+                ErrorCode::AgentUnavailable,
+                "unexpected call",
+                "test",
+            ))
+        }
+
+        async fn verify_operation(
+            &self,
+            _transaction_id: String,
+            _operation_id: String,
+            _arguments: Value,
+        ) -> Result<bool, AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(repair_error(
+                ErrorCode::AgentUnavailable,
+                "unexpected call",
+                "test",
+            ))
+        }
+
+        async fn rollback_operation(&self, _req: RollbackOperationRequest) -> Result<(), AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(repair_error(
+                ErrorCode::AgentUnavailable,
+                "unexpected call",
+                "test",
+            ))
+        }
+
+        async fn get_operation_status(&self, _transaction_id: String) -> Result<Value, AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(repair_error(
+                ErrorCode::AgentUnavailable,
+                "unexpected call",
+                "test",
+            ))
+        }
+
+        async fn cancel_transaction(&self, _transaction_id: String) -> Result<bool, AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+
+        async fn get_audit_events(&self, _cursor: u64, _limit: u32) -> Result<AuditPage, AppError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Err(repair_error(
+                ErrorCode::AgentUnavailable,
+                "unexpected call",
+                "test",
+            ))
+        }
+    }
+
+    #[test]
+    fn parse_remote_backup_metadata_fails_closed_on_missing_or_invalid_fields() {
+        let id = BackupId::new();
+        let good_checksum = "0123456789abcdef".repeat(4);
+
+        assert_eq!(
+            parse_remote_backup_metadata(None)
+                .expect_err("missing handle")
+                .code,
+            ErrorCode::BackupFailed
+        );
+        assert_eq!(
+            parse_remote_backup_metadata(Some(&json!({
+                "checksum_sha256": good_checksum,
+                "size_bytes": 10u64,
+            })))
+            .expect_err("missing backup_id")
+            .code,
+            ErrorCode::BackupFailed
+        );
+        assert_eq!(
+            parse_remote_backup_metadata(Some(&json!({
+                "backup_id": id,
+                "checksum_sha256": "A".repeat(64),
+                "size_bytes": 10u64,
+            })))
+            .expect_err("uppercase checksum")
+            .code,
+            ErrorCode::BackupFailed
+        );
+        assert_eq!(
+            parse_remote_backup_metadata(Some(&json!({
+                "backup_id": id,
+                "checksum_sha256": "abc",
+                "size_bytes": 10u64,
+            })))
+            .expect_err("short checksum")
+            .code,
+            ErrorCode::BackupFailed
+        );
+        assert_eq!(
+            parse_remote_backup_metadata(Some(&json!({
+                "backup_id": id,
+                "checksum_sha256": good_checksum,
+            })))
+            .expect_err("missing size_bytes")
+            .code,
+            ErrorCode::BackupFailed
+        );
+        assert_eq!(
+            parse_remote_backup_metadata(Some(&json!({
+                "backup_id": id,
+                "checksum_sha256": good_checksum,
+                "size_bytes": -1,
+            })))
+            .expect_err("negative size_bytes")
+            .code,
+            ErrorCode::BackupFailed
+        );
+        let parsed = parse_remote_backup_metadata(Some(&json!({
+            "backup_id": id,
+            "checksum_sha256": good_checksum,
+            "size_bytes": 0u64,
+        })))
+        .expect("explicit zero bytes allowed");
+        assert_eq!(parsed, (id, good_checksum, 0));
+    }
+
+    #[tokio::test]
+    async fn local_user_session_engine_never_contacts_root_agent() {
+        let now = UnixMillis(1_800_000_000_000);
+        let storage = Arc::new(SqliteStorage::open_in_memory().expect("open db"));
+        let registry = Arc::new(OperationRegistry::with_user_session_operations(Arc::new(
+            StubExecutor,
+        )));
+        let agent = Arc::new(CountingAgent {
+            calls: AtomicUsize::new(0),
+        });
+        let store = TrustStore::new(vec![TrustedKey {
+            key_id: "test-key-1".to_owned(),
+            algorithm: TEST_ALGORITHM.to_owned(),
+            public_key_hex: "00112233445566778899aabbccddeeff".to_owned(),
+            revoked: false,
+            expires_at: UnixMillis(1_900_000_000_000),
+        }]);
+        let mut pb = Playbook {
+            id: "audio.inspect_local".to_owned(),
+            version: "1.0.0".to_owned(),
+            title: "Inspect PipeWire".to_owned(),
+            description: "Local user-session inspection.".to_owned(),
+            platforms: PlaybookPlatforms {
+                distro_ids: vec!["fedora".to_owned()],
+                architectures: vec!["x86_64".to_owned()],
+                init_systems: vec![InitSystem::Systemd],
+                min_kernel: None,
+                max_kernel: None,
+            },
+            risk: RepairRisk::Informational,
+            requires_reboot: false,
+            review_status: ReviewStatus::Verified,
+            deprecation: None,
+            evidence_requirements: Vec::new(),
+            operations: vec![PlaybookStep {
+                id: "inspect_pipewire".to_owned(),
+                operation_id: "systemd.user_service.inspect".to_owned(),
+                arguments: json!({ "service_name": "pipewire" }),
+                timeout_seconds: 15,
+                preconditions: Vec::new(),
+                backup: BackupRequirement::None,
+                verify: None,
+                rollback: None,
+            }],
+            signature: None,
+        };
+        pb.signature = Some(TestOnlyMockSignatureVerifier::sign_for_test(
+            &pb,
+            "test-key-1",
+            &store,
+            now,
+        ));
+        let engine = RepairEngine::new_local_user_session(
+            registry,
+            storage.clone(),
+            agent.clone(),
+            Arc::new(TestOnlyMockSignatureVerifier),
+            store,
+            Arc::new(NoopFaultInjector),
+            RiskPolicy::default(),
+        );
+        let outcome = engine
+            .execute_playbook(
+                &pb,
+                &PlatformTarget {
+                    distro_id: "fedora".to_owned(),
+                    architecture: "x86_64".to_owned(),
+                    init_system: InitSystem::Systemd,
+                    kernel_version: Some("6.12.0".to_owned()),
+                },
+                &RepairApprovalInput {
+                    approved_step_ids: Vec::new(),
+                    typed_confirmation: None,
+                    impact_disclosed: false,
+                    recovery_guidance: None,
+                    is_fix_all: false,
+                    actor: "local-user".to_owned(),
+                },
+                now,
+            )
+            .await
+            .expect("local user-session execution succeeds");
+        assert_eq!(outcome.state, RepairTransactionState::Succeeded);
+        assert_eq!(agent.calls.load(Ordering::SeqCst), 0);
+        let approvals = storage
+            .list_approvals(outcome.transaction_id)
+            .await
+            .expect("list approvals");
+        assert_eq!(approvals[0].authorization_method, "none_informational");
     }
 }

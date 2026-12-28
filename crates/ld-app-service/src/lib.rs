@@ -13,9 +13,10 @@ pub use dto::{
     AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CpuMemoryScreenDto, DeviceSummaryDto,
     DiagnosticsScreenDto, EvidenceItemDto, FindingDetailDto, FindingListItemDto,
     GpuDisplayScreenDto, HardwareScreenDto, NetworkScreenDto, NotificationDto, OverviewDto,
-    PackagesScreenDto, RepairHistoryScreenDto, RepairProgressScreenDto, RepairReviewDto,
-    RepairStepDisplayDto, RepairTransactionDto, ReportPreviewDto, ReportsScreenDto,
-    ScanHistoryItemDto, ScanRunDto, ScreenId, SettingsScreenDto, StorageScreenDto,
+    PackagesScreenDto, RepairApprovalDto, RepairHistoryScreenDto, RepairProgressScreenDto,
+    RepairReviewDto, RepairStepDisplayDto, RepairTransactionDto, ReportPreviewDto,
+    ReportsScreenDto, ScanHistoryItemDto, ScanRunDto, ScreenId, SettingsScreenDto,
+    StorageScreenDto, TrustedKeyDto,
 };
 pub use labels::{
     MetricDisplay, RiskDisplay, SamplingMode, SeverityDisplay, confidence_label,

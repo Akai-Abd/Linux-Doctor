@@ -684,7 +684,7 @@ async fn risk_policy_enforces_informational_high_critical_and_fix_all() {
     let injector = Arc::new(ld_repair::NoopFaultInjector);
     let (_dir, _storage, _bs, engine, store, _cfg) = setup_env("risk", agent.clone(), injector);
 
-    // Informational: zero authorization prompt
+    // Informational op dispatched over the agent still requests a capability token
     let mut info_pb = restart_playbook(RepairRisk::Informational, false);
     info_pb.operations[0].operation_id = "systemd.user_service.inspect".to_owned();
     info_pb.operations[0].verify = None;
@@ -700,7 +700,7 @@ async fn risk_policy_enforces_informational_high_critical_and_fix_all() {
         .await
         .expect("informational succeeds");
     assert_eq!(info_out.state, RepairTransactionState::Succeeded);
-    assert_eq!(agent.authorize_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(agent.authorize_calls.load(Ordering::SeqCst), 1);
 
     // High without typed confirmation -> rejected
     let high_pb = sign_playbook(restart_playbook(RepairRisk::High, true), &store);
@@ -1716,4 +1716,432 @@ async fn finalize_failed_recommends_refresh_when_prior_nonreversible_step_mutate
         .expect("list steps");
     assert_eq!(steps[0].state, RepairStepState::Succeeded);
     assert_eq!(steps[1].state, RepairStepState::Failed);
+}
+
+struct RecordingRemoteAgent {
+    authorized_requests: Mutex<Vec<Vec<String>>>,
+    executed_requests: Mutex<Vec<(String, Value, String)>>,
+    active_token: String,
+    include_size_bytes: bool,
+    last_backup_id: Mutex<Option<ld_domain::BackupId>>,
+}
+
+impl RecordingRemoteAgent {
+    fn new(include_size_bytes: bool) -> Self {
+        Self {
+            authorized_requests: Mutex::new(Vec::new()),
+            executed_requests: Mutex::new(Vec::new()),
+            active_token: CANARY_TOKEN.to_owned(),
+            include_size_bytes,
+            last_backup_id: Mutex::new(None),
+        }
+    }
+}
+
+#[async_trait]
+impl AgentClient for RecordingRemoteAgent {
+    async fn get_agent_info(&self) -> Result<AgentInfoResponse, AppError> {
+        Ok(AgentInfoResponse {
+            protocol_version: PROTOCOL_VERSION,
+            agent_version: "0.1.0-test".to_owned(),
+            capabilities: Vec::new(),
+        })
+    }
+
+    async fn get_system_snapshot(&self, _categories: Vec<String>) -> Result<Value, AppError> {
+        Ok(json!({}))
+    }
+
+    async fn check_operation(
+        &self,
+        _req: CheckOperationRequest,
+    ) -> Result<CheckOperationResponse, AppError> {
+        Ok(CheckOperationResponse {
+            allowed: true,
+            risk: RepairRisk::Low,
+            reasons: Vec::new(),
+            requires_backup: false,
+        })
+    }
+
+    async fn authorize_plan(
+        &self,
+        req: AuthorizePlanRequest,
+    ) -> Result<AuthorizePlanResponse, AppError> {
+        self.authorized_requests
+            .lock()
+            .expect("lock authorized_requests")
+            .push(req.operation_ids);
+        Ok(AuthorizePlanResponse {
+            authorization_token: self.active_token.clone(),
+            expires_at_ms: NOW_MS + 60_000,
+        })
+    }
+
+    async fn execute_operation(
+        &self,
+        req: ExecuteOperationRequest,
+    ) -> Result<ExecuteOperationResponse, AppError> {
+        assert_eq!(req.authorization_token, self.active_token);
+        self.executed_requests
+            .lock()
+            .expect("lock executed_requests")
+            .push((
+                req.operation_id.clone(),
+                req.arguments.clone(),
+                req.authorization_token.clone(),
+            ));
+        let rollback_handle = if req.operation_id == "file.backup_config" {
+            let backup_id = ld_domain::BackupId::new();
+            *self.last_backup_id.lock().expect("lock last_backup_id") = Some(backup_id);
+            let checksum = "a".repeat(64);
+            if self.include_size_bytes {
+                Some(json!({
+                    "backup_id": backup_id,
+                    "checksum_sha256": checksum,
+                    "size_bytes": 42u64
+                }))
+            } else {
+                Some(json!({
+                    "backup_id": backup_id,
+                    "checksum_sha256": checksum
+                }))
+            }
+        } else {
+            Some(json!({
+                "service_name": "NetworkManager",
+                "previous_state": "active"
+            }))
+        };
+        Ok(ExecuteOperationResponse {
+            summary: format!("Executed {}", req.operation_id),
+            changed_resources: vec![req.operation_id],
+            rollback_handle,
+        })
+    }
+
+    async fn verify_operation(
+        &self,
+        _transaction_id: String,
+        _operation_id: String,
+        _arguments: Value,
+    ) -> Result<bool, AppError> {
+        Ok(true)
+    }
+
+    async fn rollback_operation(&self, _req: RollbackOperationRequest) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    async fn get_operation_status(&self, _transaction_id: String) -> Result<Value, AppError> {
+        Ok(json!({}))
+    }
+
+    async fn cancel_transaction(&self, _transaction_id: String) -> Result<bool, AppError> {
+        Ok(false)
+    }
+
+    async fn get_audit_events(&self, _cursor: u64, _limit: u32) -> Result<AuditPage, AppError> {
+        Ok(AuditPage {
+            items: Vec::new(),
+            next_cursor: None,
+        })
+    }
+}
+
+fn setup_remote_env(
+    agent: Arc<RecordingRemoteAgent>,
+) -> (Arc<SqliteStorage>, RepairEngine, TrustStore) {
+    let storage = Arc::new(SqliteStorage::open_in_memory().expect("open memory db"));
+    let registry = Arc::new(OperationRegistry::with_default_operations(Arc::new(
+        RecordingExecutor::new(),
+    )));
+    let trust_store = test_trust_store();
+    let engine = RepairEngine::new_remote(
+        registry,
+        storage.clone(),
+        agent,
+        Arc::new(TestOnlyMockSignatureVerifier),
+        trust_store.clone(),
+        Arc::new(ld_repair::NoopFaultInjector),
+        RiskPolicy::default(),
+    );
+    (storage, engine, trust_store)
+}
+
+#[tokio::test]
+async fn informational_backup_step_still_requests_authorize_plan_token() {
+    let agent = Arc::new(RecordingRemoteAgent::new(true));
+    let (storage, engine, store) = setup_remote_env(agent.clone());
+
+    let mut pb = restart_playbook(RepairRisk::Informational, false);
+    pb.operations = vec![PlaybookStep {
+        id: "backup_resolved".to_owned(),
+        operation_id: "file.backup_config".to_owned(),
+        arguments: json!({ "config_id": "resolved_conf" }),
+        timeout_seconds: 30,
+        preconditions: Vec::new(),
+        backup: BackupRequirement::None,
+        verify: None,
+        rollback: None,
+    }];
+    let pb = sign_playbook(pb, &store);
+
+    let outcome = engine
+        .execute_playbook(
+            &pb,
+            &default_platform(),
+            &approval_for(&pb, RepairRisk::Informational),
+            UnixMillis(NOW_MS),
+        )
+        .await
+        .expect("informational backup step succeeds");
+    assert_eq!(outcome.state, RepairTransactionState::Succeeded);
+
+    let auth_reqs = agent
+        .authorized_requests
+        .lock()
+        .expect("lock auth requests")
+        .clone();
+    assert_eq!(
+        auth_reqs.as_slice(),
+        &[vec!["file.backup_config".to_owned()]]
+    );
+
+    let exec_reqs = agent
+        .executed_requests
+        .lock()
+        .expect("lock exec requests")
+        .clone();
+    assert_eq!(exec_reqs.len(), 1);
+    assert_eq!(exec_reqs[0].0, "file.backup_config");
+    assert_eq!(exec_reqs[0].2, CANARY_TOKEN);
+
+    let approvals = storage
+        .list_approvals(outcome.transaction_id)
+        .await
+        .expect("list approvals");
+    assert_eq!(approvals.len(), 1);
+    assert_eq!(approvals[0].authorization_method, "polkit");
+}
+
+#[tokio::test]
+async fn multi_step_plan_with_two_backup_steps_passes_repeated_op_ids_in_authorize_plan() {
+    let agent = Arc::new(RecordingRemoteAgent::new(true));
+    let (storage, engine, store) = setup_remote_env(agent.clone());
+
+    let mut pb = restart_playbook(RepairRisk::Low, false);
+    pb.operations = vec![
+        PlaybookStep {
+            id: "restart_one".to_owned(),
+            operation_id: "systemd.system_service.restart".to_owned(),
+            arguments: json!({ "service_name": "NetworkManager" }),
+            timeout_seconds: 30,
+            preconditions: Vec::new(),
+            backup: BackupRequirement::Required {
+                config_id: "resolved_conf".to_owned(),
+            },
+            verify: None,
+            rollback: None,
+        },
+        PlaybookStep {
+            id: "restart_two".to_owned(),
+            operation_id: "systemd.system_service.restart".to_owned(),
+            arguments: json!({ "service_name": "systemd-resolved" }),
+            timeout_seconds: 30,
+            preconditions: Vec::new(),
+            backup: BackupRequirement::Required {
+                config_id: "hosts".to_owned(),
+            },
+            verify: None,
+            rollback: None,
+        },
+    ];
+    let pb = sign_playbook(pb, &store);
+
+    let outcome = engine
+        .execute_playbook(
+            &pb,
+            &default_platform(),
+            &approval_for(&pb, RepairRisk::Medium),
+            UnixMillis(NOW_MS),
+        )
+        .await
+        .expect("two-step remote backup plan succeeds");
+    assert_eq!(outcome.state, RepairTransactionState::Succeeded);
+
+    let auth_reqs = agent
+        .authorized_requests
+        .lock()
+        .expect("lock auth requests")
+        .clone();
+    assert_eq!(
+        auth_reqs.as_slice(),
+        &[vec![
+            "file.backup_config".to_owned(),
+            "systemd.system_service.restart".to_owned(),
+            "file.backup_config".to_owned(),
+            "systemd.system_service.restart".to_owned(),
+        ]]
+    );
+
+    let steps = storage
+        .list_steps(outcome.transaction_id)
+        .await
+        .expect("list steps");
+    assert_eq!(steps.len(), 2);
+    assert!(steps[0].backup_id.is_some());
+    assert!(steps[1].backup_id.is_some());
+    assert_ne!(steps[0].backup_id, steps[1].backup_id);
+}
+
+#[tokio::test]
+async fn remote_backup_delegation_invokes_file_backup_config_over_agent_client_and_records_backup()
+{
+    let agent = Arc::new(RecordingRemoteAgent::new(true));
+    let (storage, engine, store) = setup_remote_env(agent.clone());
+
+    let mut pb = restart_playbook(RepairRisk::Low, false);
+    pb.operations = vec![PlaybookStep {
+        id: "restart_nm".to_owned(),
+        operation_id: "systemd.system_service.restart".to_owned(),
+        arguments: json!({ "service_name": "NetworkManager" }),
+        timeout_seconds: 30,
+        preconditions: Vec::new(),
+        backup: BackupRequirement::Required {
+            config_id: "resolved_conf".to_owned(),
+        },
+        verify: None,
+        rollback: None,
+    }];
+    let pb = sign_playbook(pb, &store);
+
+    let outcome = engine
+        .execute_playbook(
+            &pb,
+            &default_platform(),
+            &approval_for(&pb, RepairRisk::Medium),
+            UnixMillis(NOW_MS),
+        )
+        .await
+        .expect("remote backup delegation succeeds");
+    assert_eq!(outcome.state, RepairTransactionState::Succeeded);
+
+    let exec_reqs = agent
+        .executed_requests
+        .lock()
+        .expect("lock exec requests")
+        .clone();
+    assert_eq!(exec_reqs.len(), 2);
+    assert_eq!(exec_reqs[0].0, "file.backup_config");
+    assert_eq!(exec_reqs[0].1, json!({ "config_id": "resolved_conf" }));
+    assert_eq!(exec_reqs[0].2, CANARY_TOKEN);
+    assert_eq!(exec_reqs[1].0, "systemd.system_service.restart");
+    assert_eq!(exec_reqs[1].2, CANARY_TOKEN);
+
+    let expected_backup_id = agent
+        .last_backup_id
+        .lock()
+        .expect("lock last_backup_id")
+        .expect("backup id recorded");
+    let rec = storage
+        .get_backup(expected_backup_id)
+        .await
+        .expect("query backup record")
+        .expect("backup record exists");
+    assert_eq!(rec.id, expected_backup_id);
+    assert_eq!(rec.transaction_id, Some(outcome.transaction_id));
+    assert_eq!(rec.checksum_sha256, "a".repeat(64));
+    assert_eq!(rec.size_bytes, 42);
+    assert_eq!(
+        rec.storage_path,
+        format!("agent-backup:{expected_backup_id}")
+    );
+    assert_eq!(rec.integrity_status, "verified");
+    assert_eq!(rec.restore_status, "available");
+
+    let steps = storage
+        .list_steps(outcome.transaction_id)
+        .await
+        .expect("list steps");
+    assert_eq!(steps[0].backup_id, Some(expected_backup_id));
+
+    // Missing size_bytes from remote file.backup_config must fail closed with BACKUP_FAILED
+    let bad_agent = Arc::new(RecordingRemoteAgent::new(false));
+    let (bad_storage, bad_engine, bad_store) = setup_remote_env(bad_agent.clone());
+    let bad_pb = sign_playbook(pb, &bad_store);
+    let bad_outcome = bad_engine
+        .execute_playbook(
+            &bad_pb,
+            &default_platform(),
+            &approval_for(&bad_pb, RepairRisk::Medium),
+            UnixMillis(NOW_MS),
+        )
+        .await
+        .expect("missing size_bytes settles as failed");
+    assert_eq!(bad_outcome.state, RepairTransactionState::Failed);
+    assert_eq!(bad_outcome.failure_code.as_deref(), Some("BACKUP_FAILED"));
+    let bad_steps = bad_storage
+        .list_steps(bad_outcome.transaction_id)
+        .await
+        .expect("list bad steps");
+    assert_eq!(bad_steps[0].backup_id, None);
+    let bad_execs = bad_agent
+        .executed_requests
+        .lock()
+        .expect("lock bad exec requests");
+    assert_eq!(bad_execs.len(), 1);
+    assert_eq!(bad_execs[0].0, "file.backup_config");
+}
+
+#[tokio::test]
+async fn rejects_asymmetric_agent_rollback_before_authorization_or_execution() {
+    let agent = Arc::new(RecordingRemoteAgent::new(true));
+    let (_storage, engine, store) = setup_remote_env(agent.clone());
+
+    let mut pb = restart_playbook(RepairRisk::Low, false);
+    pb.operations = vec![PlaybookStep {
+        id: "backup_with_asymmetric_rollback".to_owned(),
+        operation_id: "file.backup_config".to_owned(),
+        arguments: json!({ "config_id": "resolved_conf" }),
+        timeout_seconds: 30,
+        preconditions: Vec::new(),
+        backup: BackupRequirement::None,
+        verify: None,
+        rollback: Some(StepRollback {
+            operation_id: "file.restore_config_backup".to_owned(),
+            arguments: json!({ "backup_id": Uuid::new_v4() }),
+        }),
+    }];
+    let pb = sign_playbook(pb, &store);
+
+    let err = engine
+        .execute_playbook(
+            &pb,
+            &default_platform(),
+            &approval_for(&pb, RepairRisk::Medium),
+            UnixMillis(NOW_MS),
+        )
+        .await
+        .expect_err("asymmetric agent rollback must fail closed");
+    assert_eq!(err.code, ErrorCode::PlaybookInvalid);
+    assert!(
+        err.message.contains("rollback capability authorization"),
+        "unexpected error message: {}",
+        err.message
+    );
+    assert!(
+        agent
+            .authorized_requests
+            .lock()
+            .expect("lock auth requests")
+            .is_empty()
+    );
+    assert!(
+        agent
+            .executed_requests
+            .lock()
+            .expect("lock exec requests")
+            .is_empty()
+    );
 }

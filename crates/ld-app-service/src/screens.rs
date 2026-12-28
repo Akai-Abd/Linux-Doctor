@@ -574,7 +574,7 @@ fn build_settings(config: &AppConfig, running_as_root: bool) -> SettingsScreenDt
     }
 }
 
-fn transaction_to_dto(tx: &RepairTransactionSummaryRecord) -> RepairTransactionDto {
+pub(crate) fn transaction_to_dto(tx: &RepairTransactionSummaryRecord) -> RepairTransactionDto {
     let all_required_verified = !tx.steps.is_empty()
         && tx
             .steps
