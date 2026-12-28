@@ -25,7 +25,7 @@ use crate::state::SafeUiError;
 
 pub(crate) const MAX_FINDING_SEARCH_SCAN: u32 = 200;
 const MATCH_MODE_SUBSTRING_LIKE: &str = "substring_like";
-const LIMITATION_NOTE: &str = "Offline substring-only case-insensitive matching (LIKE semantics); no stemming, BM25 ranking, or remote lookup.";
+const LIMITATION_NOTE: &str = "Offline-only case-insensitive ASCII substring matching (LIKE-style; no stemming, BM25, or fuzzy ranking). Scans up to the 200 most recent local findings and pre-filters up to 50 unexpired verified knowledge_cache rows on title/summary only (id/body_markdown are post-filtered in memory).";
 
 /// Validated, trimmed query ready for cross-source offline search.
 pub(crate) struct PreparedSearchQuery<'a> {

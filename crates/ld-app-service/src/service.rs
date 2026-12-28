@@ -403,7 +403,7 @@ impl AppService {
     /// # Errors
     ///
     /// Returns [`SafeUiError`] with [`ErrorCode::InvalidArgument`] if the trimmed query
-    /// exceeds [`ld_knowledge::MAX_QUERY_LEN`], or a storage error if local queries fail.
+    /// exceeds [`ld_knowledge::protocol::MAX_QUERY_LEN`], or a storage error if local queries fail.
     pub async fn search_offline_knowledge(
         &self,
         query: &str,

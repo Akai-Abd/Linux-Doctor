@@ -472,7 +472,7 @@ detectable after application restart.
 
 ### 10.1 Capabilities
 
-> **Offline knowledge search status (Option A, 2026-12-28):** Local-only unified search is implemented across 7 built-in recovery guides, 15 curated Phase 2/4 offline articles (covering all 21 real rule IDs across `rules/catalog/` and `crates/ld-rules/src/`), redacted local diagnostic findings, and unexpired verified `knowledge_cache` rows over existing `migrations/0002_knowledge_cache.sql` `LIKE` search — with zero schema migrations and zero new external crates. Matching is strictly local, case-insensitive ASCII substring (`"substring_like"`, `offline_only: true`) with no stemming, BM25 ranking, or fuzzy matching. Remote community submission/review and live TLS HTTP search remain pending.
+> **Offline knowledge search status (Option A, 2026-12-28):** Local-only unified search is implemented across 7 built-in recovery guides, 15 curated Phase 2/4 offline articles (covering all 21 real rule IDs across `rules/catalog/` and `crates/ld-rules/src/`), redacted local diagnostic findings, and unexpired verified `knowledge_cache` rows over existing `migrations/0002_knowledge_cache.sql` `LIKE` search — with zero schema migrations and zero new external crates. Matching is strictly local, case-insensitive ASCII substring (`"substring_like"`, `offline_only: true`) with no stemming, BM25 ranking, or fuzzy matching; search scans up to the 200 most recent local findings and pre-filters up to 50 unexpired verified `knowledge_cache` rows on `title`/`summary` only (`id`/`body_markdown` are post-filtered in memory). Remote community submission/review and live TLS HTTP search remain pending.
 
 -   Search by error signature, distribution, version, kernel, hardware,
     and application.
