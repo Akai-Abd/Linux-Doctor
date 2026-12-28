@@ -4,7 +4,8 @@ use ld_config::redact_text;
 use ld_domain::{AppError, BackupId, ErrorCode, RepairTransactionId, UnixMillis};
 use rustix::fd::OwnedFd;
 use rustix::fs::{
-    AtFlags, CWD, FileType, Mode, OFlags, fchmod, fstat, fsync, mkdirat, openat, renameat, unlinkat,
+    AtFlags, CWD, FileType, Gid, Mode, OFlags, Uid, fchmod, fchown, fstat, fsync, mkdirat, openat,
+    renameat, unlinkat,
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,15 @@ pub struct BackupArtifact {
     pub created_at: UnixMillis,
     /// Timestamp when readability and checksum were verified (UTC Unix ms).
     pub verified_at: UnixMillis,
+    /// Original owner user ID captured at backup creation time (`None` for legacy metadata).
+    #[serde(default)]
+    pub original_uid: Option<u32>,
+    /// Original owner group ID captured at backup creation time (`None` for legacy metadata).
+    #[serde(default)]
+    pub original_gid: Option<u32>,
+    /// Original permission mode bits (`st_mode & 0o7777`) captured at backup creation time.
+    #[serde(default)]
+    pub original_mode: Option<u32>,
 }
 
 /// Application-owned backup directory enforcing dirfd-safe `O_NOFOLLOW` traversal,
@@ -97,7 +107,10 @@ impl BackupStore {
         now: UnixMillis,
     ) -> Result<BackupArtifact, AppError> {
         validate_resource_id(resource_id)?;
-        let bytes = Self::read_safe_file(source_root, source_rel_path)?;
+        let segments = validate_relative_path(source_rel_path)?;
+        let source_fd = open_abs_dir_nofollow(source_root, false, false)?;
+        let (bytes, ownership) =
+            read_regular_file_segments_with_stat(&source_fd, &segments, MAX_BACKUP_BYTES, false)?;
 
         let id = BackupId::new();
         let storage_rel_path = format!("{id}.bak");
@@ -115,13 +128,16 @@ impl BackupStore {
             size_bytes,
             created_at: now,
             verified_at: now,
+            original_uid: Some(ownership.0),
+            original_gid: Some(ownership.1),
+            original_mode: Some(ownership.2),
         };
         let meta_bytes = serde_json::to_vec(&artifact)
             .map_err(|_| backup_error("Failed to encode backup metadata."))?;
 
-        atomic_write_file_nofollow(&self.root_fd, &storage_rel_path, &bytes, 0o600)?;
+        atomic_write_file_nofollow(&self.root_fd, &storage_rel_path, &bytes, 0o600, None)?;
         if let Err(err) =
-            atomic_write_file_nofollow(&self.root_fd, &meta_rel_path, &meta_bytes, 0o600)
+            atomic_write_file_nofollow(&self.root_fd, &meta_rel_path, &meta_bytes, 0o600, None)
         {
             let _ = unlinkat(&self.root_fd, storage_rel_path.as_str(), AtFlags::empty());
             return Err(err);
@@ -149,6 +165,16 @@ impl BackupStore {
             ));
         }
         validate_resource_id(&artifact.resource_id)?;
+        if artifact.original_uid.is_some() != artifact.original_gid.is_some() {
+            return Err(backup_error(
+                "Stored backup metadata must specify both original_uid and original_gid or neither.",
+            ));
+        }
+        if artifact.original_mode.is_some_and(|mode| mode > 0o7777) {
+            return Err(backup_error(
+                "Stored backup metadata has invalid original_mode bits.",
+            ));
+        }
         Ok(artifact)
     }
 
@@ -163,6 +189,9 @@ impl BackupStore {
             || stored.resource_id != artifact.resource_id
             || stored.checksum_sha256 != artifact.checksum_sha256
             || stored.size_bytes != artifact.size_bytes
+            || stored.original_uid != artifact.original_uid
+            || stored.original_gid != artifact.original_gid
+            || stored.original_mode != artifact.original_mode
         {
             return Err(backup_error(
                 "Backup metadata does not match expected transaction/resource binding.",
@@ -252,8 +281,18 @@ impl BackupStore {
         };
         let target_root_fd = open_abs_dir_nofollow(target_root, false, false)?;
         let parent_fd = open_dir_segments(&target_root_fd, parents, false, false)?;
-        let file_mode = existing_file_mode_reject_symlink(&parent_fd, leaf)?.unwrap_or(0o644);
-        atomic_write_file_nofollow(&parent_fd, leaf, &bytes, file_mode)
+        let (desired_owner, file_mode) =
+            if let Some((uid, gid, mode)) = existing_file_stat_reject_symlink(&parent_fd, leaf)? {
+                (Some((uid, gid)), mode)
+            } else {
+                let owner = match (artifact.original_uid, artifact.original_gid) {
+                    (Some(uid), Some(gid)) => Some((uid, gid)),
+                    _ => None,
+                };
+                let mode = artifact.original_mode.map_or(0o644, |m| m & 0o7777);
+                (owner, mode)
+            };
+        atomic_write_file_nofollow(&parent_fd, leaf, &bytes, file_mode, desired_owner)
     }
 }
 
@@ -394,12 +433,24 @@ fn open_dir_segments(
     Ok(current)
 }
 
+type FileOwnership = (u32, u32, u32);
+
 fn read_regular_file_segments(
     base_fd: &OwnedFd,
     segments: &[&str],
     max_bytes: usize,
     require_private_mode: bool,
 ) -> Result<Vec<u8>, AppError> {
+    read_regular_file_segments_with_stat(base_fd, segments, max_bytes, require_private_mode)
+        .map(|(bytes, _)| bytes)
+}
+
+fn read_regular_file_segments_with_stat(
+    base_fd: &OwnedFd,
+    segments: &[&str],
+    max_bytes: usize,
+    require_private_mode: bool,
+) -> Result<(Vec<u8>, FileOwnership), AppError> {
     let Some((leaf, parents)) = segments.split_last() else {
         return Err(backup_error("File path must not be empty."));
     };
@@ -420,6 +471,7 @@ fn read_regular_file_segments(
             "Backup file permissions are too permissive (expected 0600).",
         ));
     }
+    let ownership = (stat.st_uid, stat.st_gid, stat.st_mode & 0o7777);
     let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if stat.st_size < 0 || u64::try_from(stat.st_size).unwrap_or(u64::MAX) > cap {
         return Err(backup_error("File exceeds maximum permitted backup size."));
@@ -436,13 +488,13 @@ fn read_regular_file_segments(
             "File grew past maximum permitted backup size.",
         ));
     }
-    Ok(buf)
+    Ok((buf, ownership))
 }
 
-fn existing_file_mode_reject_symlink(
+fn existing_file_stat_reject_symlink(
     dir_fd: &OwnedFd,
     leaf: &str,
-) -> Result<Option<u32>, AppError> {
+) -> Result<Option<(u32, u32, u32)>, AppError> {
     match openat(
         dir_fd,
         leaf,
@@ -456,7 +508,7 @@ fn existing_file_mode_reject_symlink(
                     "Restore target exists and is not a regular file.",
                 ));
             }
-            Ok(Some(stat.st_mode & 0o777))
+            Ok(Some((stat.st_uid, stat.st_gid, stat.st_mode & 0o7777)))
         }
         Err(Errno::NOENT) => Ok(None),
         Err(Errno::LOOP) => Err(backup_error(
@@ -471,27 +523,56 @@ fn atomic_write_file_nofollow(
     filename: &str,
     bytes: &[u8],
     mode: u32,
+    desired_owner: Option<(u32, u32)>,
 ) -> Result<(), AppError> {
+    let desired_mode = mode & 0o7777;
     let tmp_name = format!(".tmp-{}", Uuid::new_v4());
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let tmp_fd = openat(dir_fd, tmp_name.as_str(), flags, Mode::from_raw_mode(mode))
+    let tmp_fd = openat(dir_fd, tmp_name.as_str(), flags, Mode::from_raw_mode(0o600))
         .map_err(|_| backup_error("Failed to create temporary backup file."))?;
     let mut file = File::from(tmp_fd);
-    if file.write_all(bytes).is_err() || file.sync_all().is_err() {
-        drop(file);
-        let _ = unlinkat(dir_fd, tmp_name.as_str(), AtFlags::empty());
-        return Err(backup_error(
-            "Failed to write or fsync temporary backup file.",
-        ));
-    }
-    if fchmod(&file, Mode::from_raw_mode(mode)).is_err() {
-        drop(file);
-        let _ = unlinkat(dir_fd, tmp_name.as_str(), AtFlags::empty());
-        return Err(backup_error(
-            "Failed to set permissions on temporary backup file.",
-        ));
-    }
+    let write_res = (|| -> Result<(), AppError> {
+        file.write_all(bytes)
+            .map_err(|_| backup_error("Failed to write temporary backup file."))?;
+        if let Some((uid, gid)) = desired_owner {
+            let current_stat =
+                fstat(&file).map_err(|_| backup_error("Failed to stat temporary backup file."))?;
+            if current_stat.st_uid != uid || current_stat.st_gid != gid {
+                fchown(&file, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid))).map_err(
+                    |_| {
+                        backup_error(
+                            "Failed to restore original ownership (uid/gid) on temporary file.",
+                        )
+                    },
+                )?;
+            }
+        }
+        // Apply mode after fchown so setuid/setgid bits are preserved if requested.
+        fchmod(&file, Mode::from_raw_mode(desired_mode))
+            .map_err(|_| backup_error("Failed to set permissions on temporary backup file."))?;
+        file.sync_all()
+            .map_err(|_| backup_error("Failed to fsync temporary backup file."))?;
+        let final_stat =
+            fstat(&file).map_err(|_| backup_error("Failed to stat temporary backup file."))?;
+        if let Some((uid, gid)) = desired_owner
+            && (final_stat.st_uid != uid || final_stat.st_gid != gid)
+        {
+            return Err(backup_error(
+                "Temporary backup file ownership does not match expected uid/gid.",
+            ));
+        }
+        if (final_stat.st_mode & 0o7777) != desired_mode {
+            return Err(backup_error(
+                "Temporary backup file mode does not match expected permissions.",
+            ));
+        }
+        Ok(())
+    })();
     drop(file);
+    if let Err(err) = write_res {
+        let _ = unlinkat(dir_fd, tmp_name.as_str(), AtFlags::empty());
+        return Err(err);
+    }
     if renameat(dir_fd, tmp_name.as_str(), dir_fd, filename).is_err() {
         let _ = unlinkat(dir_fd, tmp_name.as_str(), AtFlags::empty());
         return Err(backup_error("Failed to atomically commit backup file."));
