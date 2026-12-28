@@ -435,6 +435,7 @@ dependencies = [
  "ld-config",
  "ld-diagnostics",
  "ld-domain",
+ "ld-knowledge",
  "ld-operation-registry",
  "ld-platform",
  "ld-playbooks",

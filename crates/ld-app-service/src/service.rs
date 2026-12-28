@@ -1,8 +1,8 @@
 //! Unprivileged application service orchestrating platform discovery, scans, storage, and reporting.
 
 use crate::dto::{
-    AppSnapshotDto, RepairApprovalDto, RepairReviewDto, RepairTransactionDto, ReportPreviewDto,
-    ScanRunDto, TrustedKeyDto,
+    AppSnapshotDto, KnowledgeSearchResponseVm, RepairApprovalDto, RepairReviewDto,
+    RepairTransactionDto, ReportPreviewDto, ScanRunDto, TrustedKeyDto,
 };
 use crate::screens::{
     REPAIR_BACKEND_STATUS, SnapshotInput, build_snapshot, finding_to_detail, finding_to_list_item,
@@ -27,6 +27,8 @@ use ld_domain::{
     AppError, DiagnosticCategory, ErrorCode, InitSystem, RepairPlan, RepairTransactionState,
     ScanId, ScanRequest, ScanScope, UnixMillis,
 };
+use ld_knowledge::KnowledgeCacheStore;
+use ld_knowledge::protocol::MAX_SEARCH_LIMIT;
 use ld_operation_registry::{DirectHostExecutor, OperationRegistry};
 use ld_platform::{LinuxPlatformProvider, PlatformProvider, read_bounded_file};
 use ld_playbooks::{
@@ -393,6 +395,42 @@ impl AppService {
             .map_err(SafeUiError::from_app_error)?;
         let preview = build_redacted_report(&summary, &findings, &evidence, now_unix_millis());
         Ok(report_to_dto(&preview))
+    }
+
+    /// Searches all 4 offline knowledge sources (bundled guides, bundled articles,
+    /// persisted redacted findings, and unexpired verified `knowledge_cache` entries).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SafeUiError`] with [`ErrorCode::InvalidArgument`] if the trimmed query
+    /// exceeds [`ld_knowledge::MAX_QUERY_LEN`], or a storage error if local queries fail.
+    pub async fn search_offline_knowledge(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<KnowledgeSearchResponseVm, SafeUiError> {
+        let prepared = crate::knowledge::prepare_search_query(query, limit)?;
+        if prepared.should_short_circuit() {
+            return Ok(crate::knowledge::empty_response(prepared.trimmed));
+        }
+
+        let findings = self
+            .storage
+            .list_all_findings(crate::knowledge::MAX_FINDING_SEARCH_SCAN)
+            .await
+            .map_err(SafeUiError::from_app_error)?;
+        let cached = self
+            .storage
+            .search_knowledge(
+                prepared.trimmed,
+                MAX_SEARCH_LIMIT as usize,
+                now_unix_millis(),
+            )
+            .await;
+
+        Ok(crate::knowledge::merge_and_rank_sources(
+            &prepared, &findings, &cached,
+        ))
     }
 
     /// Saves a validated application setting without exposing `SQLite` errors.

@@ -411,6 +411,92 @@ pub struct RecoveryGuideVm {
     pub distro_notes: String,
 }
 
+/// Canonical source categories returned by offline knowledge search.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeSourceKind {
+    /// Built-in offline emergency/boot recovery guide from `ld-collectors`.
+    BundledGuide,
+    /// Curated verified offline article bundled in `ld-knowledge`.
+    BundledArticle,
+    /// Persisted local diagnostic finding (redacted before matching/display).
+    LocalFinding,
+    /// Unexpired verified entry stored in `knowledge_cache` (redacted before matching/display).
+    LocalCache,
+}
+
+impl KnowledgeSourceKind {
+    /// Human-readable source label shown in search results.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BundledGuide => "Bundled recovery guide",
+            Self::BundledArticle => "Bundled offline article",
+            Self::LocalFinding => "Local diagnostic finding",
+            Self::LocalCache => "Cached knowledge entry",
+        }
+    }
+
+    /// Deterministic tie-breaking priority (lower sorts first).
+    #[must_use]
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::LocalFinding => 0,
+            Self::BundledGuide => 1,
+            Self::BundledArticle => 2,
+            Self::LocalCache => 3,
+        }
+    }
+}
+
+/// Single ranked result returned by offline unified knowledge search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeSearchResultVm {
+    /// Stable entry or finding identifier.
+    pub id: String,
+    /// Originating local knowledge source.
+    pub source: KnowledgeSourceKind,
+    /// Human-readable label for `source`.
+    pub source_label: String,
+    /// Entry title (redacted for local sources).
+    pub title: String,
+    /// Concise summary (redacted for local sources).
+    pub summary: String,
+    /// Markdown body or ordered recovery steps (redacted for local sources).
+    pub body_or_steps: String,
+    /// Associated canonical diagnostic rule IDs.
+    pub rule_ids: Vec<String>,
+    /// Optional distribution-specific notes.
+    pub distro_notes: Option<String>,
+    /// Optional safety/risk notice shown before guidance.
+    pub risk_notice: Option<String>,
+    /// Whether live recovery media is typically required.
+    pub requires_live_media: bool,
+    /// Review/provenance label for display.
+    pub review_status_label: String,
+    /// Number of unique query terms matched across searchable fields.
+    pub match_count: usize,
+    /// Optional content digest for integrity display.
+    pub content_hash: Option<String>,
+}
+
+/// Response envelope for offline unified knowledge search.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeSearchResponseVm {
+    /// Trimmed query string that was evaluated.
+    pub query: String,
+    /// Matching mode (always `"substring_like"`).
+    pub match_mode: String,
+    /// Whether search executed strictly offline (always `true`).
+    pub offline_only: bool,
+    /// Total matched items across all sources before `limit` truncation.
+    pub total_matches: usize,
+    /// Ranked, deduplicated results truncated to `limit`.
+    pub results: Vec<KnowledgeSearchResultVm>,
+    /// Explicit disclosure of matching semantics and limitations.
+    pub limitation_note: String,
+}
+
 /// Boot & Kernel screen DTO (`TDD §6.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootKernelScreenDto {

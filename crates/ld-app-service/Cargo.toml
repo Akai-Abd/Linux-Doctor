@@ -17,6 +17,7 @@ ld-collectors.workspace = true
 ld-config.workspace = true
 ld-diagnostics.workspace = true
 ld-domain.workspace = true
+ld-knowledge.workspace = true
 ld-operation-registry.workspace = true
 ld-platform.workspace = true
 ld-playbooks.workspace = true
