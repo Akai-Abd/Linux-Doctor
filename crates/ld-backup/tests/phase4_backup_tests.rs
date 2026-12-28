@@ -1,0 +1,277 @@
+//! Phase 4 tests for `ld-backup` size-bounded backups, safe overwrite, and free-space helpers.
+
+use ld_backup::{
+    BackupStore, MAX_BACKUP_BYTES, MAX_INITRAMFS_BACKUP_BYTES, available_bytes_on_dir,
+    write_safe_file_preserving_stat,
+};
+use ld_domain::{ErrorCode, RepairTransactionId, UnixMillis};
+use std::fs::{self, Permissions};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("ld-backup-phase4-{label}-{}", Uuid::new_v4()));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn open_store(base: &Path) -> BackupStore {
+    let store_dir = base.join("store");
+    BackupStore::open_or_create(&store_dir).expect("open backup store")
+}
+
+fn write_mode_file(path: &Path, bytes: &[u8], mode: u32) {
+    fs::write(path, bytes).expect("write file");
+    fs::set_permissions(path, Permissions::from_mode(mode)).expect("set file mode");
+}
+
+fn has_temp_files(dir: &Path) -> bool {
+    fs::read_dir(dir).expect("read dir").any(|entry| {
+        entry
+            .expect("dir entry")
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tmp-")
+    })
+}
+
+#[test]
+fn constants_match_phase4_bounds() {
+    assert_eq!(MAX_BACKUP_BYTES, 16 * 1024 * 1024);
+    assert_eq!(MAX_INITRAMFS_BACKUP_BYTES, 256 * 1024 * 1024);
+}
+
+#[test]
+fn write_safe_file_preserving_stat_preserves_mode_and_updates_atomically() {
+    let temp = TempDir::new("write-ok");
+    let target_dir = temp.path().join("etc");
+    fs::create_dir_all(&target_dir).expect("create target dir");
+    let target_file = target_dir.join("fstab");
+    write_mode_file(&target_file, b"UUID=old / ext4 defaults 0 1\n", 0o640);
+    let before_meta = fs::metadata(&target_file).expect("stat before");
+
+    let updated = b"UUID=new / ext4 defaults,noatime 0 1\n";
+    write_safe_file_preserving_stat(&target_dir, "fstab", updated, 4096)
+        .expect("safe overwrite should succeed");
+
+    let after_meta = fs::metadata(&target_file).expect("stat after");
+    assert_eq!(fs::read(&target_file).expect("read updated"), updated);
+    assert_eq!(after_meta.uid(), before_meta.uid());
+    assert_eq!(after_meta.gid(), before_meta.gid());
+    assert_eq!(after_meta.mode() & 0o7777, 0o640);
+    assert!(!has_temp_files(&target_dir));
+}
+
+#[test]
+fn write_safe_file_preserving_stat_rejects_missing_target_and_oversized_and_unsafe_paths() {
+    let temp = TempDir::new("write-reject");
+    let target_dir = temp.path().join("etc");
+    fs::create_dir_all(&target_dir).expect("create target dir");
+
+    // Missing target must fail closed.
+    let err = write_safe_file_preserving_stat(&target_dir, "missing.conf", b"abc", 4096)
+        .expect_err("missing target must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+    assert!(!target_dir.join("missing.conf").exists());
+    assert!(!has_temp_files(&target_dir));
+
+    // Oversized content must be rejected without modifying the existing file.
+    let existing = target_dir.join("resolved.conf");
+    write_mode_file(&existing, b"original", 0o644);
+    let err = write_safe_file_preserving_stat(&target_dir, "resolved.conf", b"too-long", 4)
+        .expect_err("oversized payload must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+    assert_eq!(fs::read(&existing).expect("read original"), b"original");
+
+    // Relative root and path traversal must be rejected.
+    let err = write_safe_file_preserving_stat(Path::new("relative/etc"), "resolved.conf", b"x", 64)
+        .expect_err("relative target_root must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    let err = write_safe_file_preserving_stat(&target_dir, "../etc/resolved.conf", b"x", 64)
+        .expect_err("traversal rel path must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    // Non-regular target (directory) must be rejected.
+    fs::create_dir_all(target_dir.join("subdir")).expect("create subdir");
+    let err = write_safe_file_preserving_stat(&target_dir, "subdir", b"x", 64)
+        .expect_err("directory target must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    // Symlink leaf must be rejected without touching the sentinel target.
+    let sentinel = temp.path().join("sentinel.conf");
+    write_mode_file(&sentinel, b"KEEP_ME", 0o644);
+    let link_leaf = target_dir.join("link.conf");
+    symlink(&sentinel, &link_leaf).expect("create symlink leaf");
+    let err = write_safe_file_preserving_stat(&target_dir, "link.conf", b"OVERWRITE", 64)
+        .expect_err("symlink leaf must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+    assert_eq!(fs::read(&sentinel).expect("read sentinel"), b"KEEP_ME");
+
+    // Symlink parent must be rejected without touching the real directory's file.
+    let real_sub = temp.path().join("real_sub");
+    fs::create_dir_all(&real_sub).expect("create real_sub");
+    let real_file = real_sub.join("conf");
+    write_mode_file(&real_file, b"REAL_KEEP", 0o644);
+    symlink(&real_sub, target_dir.join("link_dir")).expect("create symlink parent");
+    let err = write_safe_file_preserving_stat(&target_dir, "link_dir/conf", b"OVERWRITE", 64)
+        .expect_err("symlink parent must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+    assert_eq!(fs::read(&real_file).expect("read real_file"), b"REAL_KEEP");
+}
+
+#[test]
+fn size_bounded_backup_methods_enforce_custom_limits() {
+    let temp = TempDir::new("limits");
+    let store = open_store(temp.path());
+    let src_dir = temp.path().join("src");
+    let restore_dir = temp.path().join("restore");
+    fs::create_dir_all(&src_dir).expect("create src dir");
+    fs::create_dir_all(&restore_dir).expect("create restore dir");
+
+    let payload = vec![b'A'; 1024];
+    let src_file = src_dir.join("initrd.img");
+    write_mode_file(&src_file, &payload, 0o600);
+
+    // Reading with a smaller limit must fail.
+    let err = BackupStore::read_safe_file_with_limit(&src_dir, "initrd.img", 512)
+        .expect_err("read_safe_file_with_limit must reject oversized file");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    // Reading within limit succeeds.
+    let read_back = BackupStore::read_safe_file_with_limit(&src_dir, "initrd.img", 1024)
+        .expect("read_safe_file_with_limit should succeed at exact limit");
+    assert_eq!(read_back, payload);
+
+    // Creating backup with a smaller limit must fail.
+    let tx_id = RepairTransactionId::new();
+    let err = store
+        .create_backup_with_limit(
+            &src_dir,
+            "initrd.img",
+            "initramfs:6.8.0-1",
+            tx_id,
+            UnixMillis(1_000),
+            512,
+        )
+        .expect_err("create_backup_with_limit must reject oversized input");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    // Creating backup within limit succeeds.
+    let artifact = store
+        .create_backup_with_limit(
+            &src_dir,
+            "initrd.img",
+            "initramfs:6.8.0-1",
+            tx_id,
+            UnixMillis(1_000),
+            2048,
+        )
+        .expect("create_backup_with_limit should succeed");
+
+    // Verifying or restoring with a smaller limit must fail.
+    let err = store
+        .verify_backup_with_limit(&artifact, 512)
+        .expect_err("verify_backup_with_limit must reject smaller limit");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    let err = store
+        .restore_backup_with_limit(&artifact, &restore_dir, "initrd.img", 512)
+        .expect_err("restore_backup_with_limit must reject smaller limit");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+    assert!(!restore_dir.join("initrd.img").exists());
+
+    // Verifying and restoring within limit succeed.
+    let verified = store
+        .verify_backup_with_limit(&artifact, 1024)
+        .expect("verify_backup_with_limit should succeed");
+    assert_eq!(verified, payload);
+
+    store
+        .restore_backup_with_limit(&artifact, &restore_dir, "initrd.img", 1024)
+        .expect("restore_backup_with_limit should succeed");
+    assert_eq!(
+        fs::read(restore_dir.join("initrd.img")).expect("read restored"),
+        payload
+    );
+}
+
+#[test]
+fn available_bytes_on_dir_checks_real_dir_and_rejects_relative_and_symlink_dirs() {
+    let temp = TempDir::new("space");
+    let real_dir = temp.path().join("boot");
+    fs::create_dir_all(&real_dir).expect("create real_dir");
+
+    let avail = available_bytes_on_dir(&real_dir).expect("available bytes on real dir");
+    assert!(avail > 0);
+
+    let err = available_bytes_on_dir(Path::new("relative/boot"))
+        .expect_err("relative directory must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    let link_dir = temp.path().join("boot_link");
+    symlink(&real_dir, &link_dir).expect("create symlink dir");
+    let err = available_bytes_on_dir(&link_dir).expect_err("symlink directory must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+}
+
+#[test]
+fn create_backup_allows_plus_in_resource_id_and_rejects_traversal() {
+    let temp = TempDir::new("resid");
+    let store = open_store(temp.path());
+    let src_dir = temp.path().join("boot");
+    fs::create_dir_all(&src_dir).expect("create src_dir");
+    write_mode_file(&src_dir.join("initrd.img"), b"initrd-bytes", 0o600);
+
+    let tx_id = RepairTransactionId::new();
+    let artifact = store
+        .create_backup(
+            &src_dir,
+            "initrd.img",
+            "initramfs:6.8.0-155+custom",
+            tx_id,
+            UnixMillis(5_000),
+        )
+        .expect("plus sign in resource_id should be accepted");
+    assert_eq!(artifact.resource_id, "initramfs:6.8.0-155+custom");
+
+    let err = store
+        .create_backup(
+            &src_dir,
+            "initrd.img",
+            "initramfs:..bad",
+            tx_id,
+            UnixMillis(5_000),
+        )
+        .expect_err("double-dot in resource_id must still be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    let err = store
+        .create_backup(
+            &src_dir,
+            "initrd.img",
+            "initramfs/bad",
+            tx_id,
+            UnixMillis(5_000),
+        )
+        .expect_err("slash in resource_id must still be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+}

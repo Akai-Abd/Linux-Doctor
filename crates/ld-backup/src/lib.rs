@@ -4,8 +4,8 @@ use ld_config::redact_text;
 use ld_domain::{AppError, BackupId, ErrorCode, RepairTransactionId, UnixMillis};
 use rustix::fd::OwnedFd;
 use rustix::fs::{
-    AtFlags, CWD, FileType, Gid, Mode, OFlags, Uid, fchmod, fchown, fstat, fsync, mkdirat, openat,
-    renameat, unlinkat,
+    AtFlags, CWD, FileType, Gid, Mode, OFlags, Uid, fchmod, fchown, fstat, fstatvfs, fsync,
+    mkdirat, openat, renameat, unlinkat,
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,9 @@ use uuid::Uuid;
 
 /// Maximum size for a single configuration backup (`16 MiB`).
 pub const MAX_BACKUP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum size for a single initramfs backup (`256 MiB`).
+pub const MAX_INITRAMFS_BACKUP_BYTES: usize = 256 * 1024 * 1024;
 
 /// Verified metadata artifact for a stored backup.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,9 +91,23 @@ impl BackupStore {
     ///
     /// Returns `BackupFailed` on path traversal, symlink escape, non-regular file, or I/O error.
     pub fn read_safe_file(source_root: &Path, source_rel_path: &str) -> Result<Vec<u8>, AppError> {
+        Self::read_safe_file_with_limit(source_root, source_rel_path, MAX_BACKUP_BYTES)
+    }
+
+    /// Reads up to `max_bytes` from `source_root/source_rel_path` without following symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` on path traversal, symlink escape, non-regular file, oversized input,
+    /// or I/O error.
+    pub fn read_safe_file_with_limit(
+        source_root: &Path,
+        source_rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, AppError> {
         let segments = validate_relative_path(source_rel_path)?;
         let source_fd = open_abs_dir_nofollow(source_root, false, false)?;
-        read_regular_file_segments(&source_fd, &segments, MAX_BACKUP_BYTES, false)
+        read_regular_file_segments(&source_fd, &segments, max_bytes, false)
     }
 
     /// Creates, fsyncs, and immediately re-verifies a backup from `source_root/source_rel_path`.
@@ -106,11 +123,35 @@ impl BackupStore {
         transaction_id: RepairTransactionId,
         now: UnixMillis,
     ) -> Result<BackupArtifact, AppError> {
+        self.create_backup_with_limit(
+            source_root,
+            source_rel_path,
+            resource_id,
+            transaction_id,
+            now,
+            MAX_BACKUP_BYTES,
+        )
+    }
+
+    /// Creates, fsyncs, and immediately re-verifies a backup bounded by `max_bytes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` on path traversal, symlink escape, oversized input, or I/O failure.
+    pub fn create_backup_with_limit(
+        &self,
+        source_root: &Path,
+        source_rel_path: &str,
+        resource_id: &str,
+        transaction_id: RepairTransactionId,
+        now: UnixMillis,
+        max_bytes: usize,
+    ) -> Result<BackupArtifact, AppError> {
         validate_resource_id(resource_id)?;
         let segments = validate_relative_path(source_rel_path)?;
         let source_fd = open_abs_dir_nofollow(source_root, false, false)?;
         let (bytes, ownership) =
-            read_regular_file_segments_with_stat(&source_fd, &segments, MAX_BACKUP_BYTES, false)?;
+            read_regular_file_segments_with_stat(&source_fd, &segments, max_bytes, false)?;
 
         let id = BackupId::new();
         let storage_rel_path = format!("{id}.bak");
@@ -144,7 +185,7 @@ impl BackupStore {
         }
 
         // Verify readability, mode bits, metadata binding, and SHA-256 before returning.
-        let _ = self.verify_backup(&artifact)?;
+        let _ = self.verify_backup_with_limit(&artifact, max_bytes)?;
         Ok(artifact)
     }
 
@@ -184,6 +225,20 @@ impl BackupStore {
     ///
     /// Returns `BackupFailed` if any integrity or permission check fails.
     pub fn verify_backup(&self, artifact: &BackupArtifact) -> Result<Vec<u8>, AppError> {
+        self.verify_backup_with_limit(artifact, MAX_BACKUP_BYTES)
+    }
+
+    /// Verifies restrictive mode bits, metadata binding, readability, byte length within
+    /// `max_bytes`, and SHA-256.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` if any integrity, size limit, or permission check fails.
+    pub fn verify_backup_with_limit(
+        &self,
+        artifact: &BackupArtifact,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, AppError> {
         let stored = self.find_backup(artifact.id)?;
         if stored.transaction_id != artifact.transaction_id
             || stored.resource_id != artifact.resource_id
@@ -203,7 +258,7 @@ impl BackupStore {
                 "Backup storage path must be a single filename.",
             ));
         }
-        let bytes = read_regular_file_segments(&self.root_fd, &segments, MAX_BACKUP_BYTES, true)?;
+        let bytes = read_regular_file_segments(&self.root_fd, &segments, max_bytes, true)?;
         let actual_len = u64::try_from(bytes.len())
             .map_err(|_| backup_error("Backup size exceeds supported range."))?;
         if actual_len != artifact.size_bytes {
@@ -274,7 +329,24 @@ impl BackupStore {
         target_root: &Path,
         target_rel_path: &str,
     ) -> Result<(), AppError> {
-        let bytes = self.verify_backup(artifact)?;
+        self.restore_backup_with_limit(artifact, target_root, target_rel_path, MAX_BACKUP_BYTES)
+    }
+
+    /// Verifies `artifact` within `max_bytes` and atomically restores it to
+    /// `target_root/target_rel_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` if verification fails, the artifact exceeds `max_bytes`, or any path
+    /// segment traverses a symlink.
+    pub fn restore_backup_with_limit(
+        &self,
+        artifact: &BackupArtifact,
+        target_root: &Path,
+        target_rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<(), AppError> {
+        let bytes = self.verify_backup_with_limit(artifact, max_bytes)?;
         let segments = validate_relative_path(target_rel_path)?;
         let Some((leaf, parents)) = segments.split_last() else {
             return Err(backup_error("Restore target path must not be empty."));
@@ -294,6 +366,52 @@ impl BackupStore {
             };
         atomic_write_file_nofollow(&parent_fd, leaf, &bytes, file_mode, desired_owner)
     }
+}
+
+/// Atomically overwrites an existing regular file at `target_root/target_rel_path`,
+/// preserving its `(uid, gid, mode)` and rejecting symlinks or oversized payloads.
+///
+/// # Errors
+///
+/// Returns `BackupFailed` if `bytes` exceeds `max_bytes`, any path segment is invalid or
+/// traverses a symlink, the target file does not exist or is not a regular file, or I/O fails.
+pub fn write_safe_file_preserving_stat(
+    target_root: &Path,
+    target_rel_path: &str,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<(), AppError> {
+    if bytes.len() > max_bytes {
+        return Err(backup_error("Payload exceeds maximum permitted size."));
+    }
+    let segments = validate_relative_path(target_rel_path)?;
+    let Some((leaf, parents)) = segments.split_last() else {
+        return Err(backup_error("Write target path must not be empty."));
+    };
+    let target_root_fd = open_abs_dir_nofollow(target_root, false, false)?;
+    let parent_fd = open_dir_segments(&target_root_fd, parents, false, false)?;
+    let Some((uid, gid, mode)) = existing_file_stat_reject_symlink(&parent_fd, leaf)? else {
+        return Err(backup_error(
+            "Target file does not exist; refusing to create new file.",
+        ));
+    };
+    atomic_write_file_nofollow(&parent_fd, leaf, bytes, mode, Some((uid, gid)))
+}
+
+/// Returns unprivileged available bytes on the filesystem containing `dir`.
+///
+/// # Errors
+///
+/// Returns `BackupFailed` if `dir` is relative, traverses a symlink, or `fstatvfs` fails.
+pub fn available_bytes_on_dir(dir: &Path) -> Result<u64, AppError> {
+    let fd = open_abs_dir_nofollow(dir, false, false)?;
+    let stat = fstatvfs(&fd).map_err(|_| backup_error("Failed to query filesystem free space."))?;
+    let block_size = if stat.f_frsize == 0 {
+        stat.f_bsize
+    } else {
+        stat.f_frsize
+    };
+    Ok(stat.f_bavail.saturating_mul(block_size))
 }
 
 /// Computes lowercase SHA-256 hex digest of `bytes`.
@@ -340,7 +458,7 @@ fn validate_resource_id(resource_id: &str) -> Result<(), AppError> {
         && !resource_id.contains("..")
         && resource_id
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-' | b'+'));
     if !ok {
         return Err(backup_error(
             "Backup resource_id contains disallowed characters.",
