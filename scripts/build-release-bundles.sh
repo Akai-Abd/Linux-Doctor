@@ -48,7 +48,11 @@ cd "${REPO_ROOT}"
 
 if [[ "${SKIP_BUILD}" != "1" ]]; then
   CARGO_HOME_DIR="${CARGO_HOME:-${HOME}/.cargo}"
-  RUSTFLAGS="-D warnings --remap-path-prefix=${REPO_ROOT}=/build --remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
+  LINK_RUSTFLAGS=""
+  if [[ "${TARGET}" == "x86_64-unknown-linux-gnu" ]]; then
+    LINK_RUSTFLAGS=" -C link-arg=-fuse-ld=lld"
+  fi
+  RUSTFLAGS="-D warnings${LINK_RUSTFLAGS} --remap-path-prefix=${REPO_ROOT}=/build --remap-path-prefix=${CARGO_HOME_DIR}=/cargo" \
     cargo build --release --locked --target "${TARGET}" --package privileged-agent --package ld-desktop
 fi
 

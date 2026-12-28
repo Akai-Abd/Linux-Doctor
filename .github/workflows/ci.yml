@@ -75,3 +75,62 @@ jobs:
       - uses: rustsec/audit-check@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+
+  qt-desktop-and-deb:
+    name: Qt 6 Desktop & .deb (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    env:
+      RUSTFLAGS: "-D warnings -C link-arg=-fuse-ld=lld"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.95.0
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: qt-ubuntu-24.04
+      - name: Install Ubuntu 24.04 Qt 6 and packaging dependencies
+        run: |
+          sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            build-essential pkg-config libdbus-1-dev qt6-base-dev qt6-declarative-dev dpkg-dev binutils
+      - name: Clippy (ld-desktop --features qt)
+        run: cargo clippy --locked -p ld-desktop --features qt --all-targets -- -D warnings
+      - name: Test (ld-desktop --features qt)
+        run: cargo test --locked -p ld-desktop --features qt
+      - name: Build release binaries with Qt 6
+        run: cargo build --release --locked --package privileged-agent --package ld-desktop --features ld-desktop/qt
+      - name: Build split .deb packages
+        env:
+          VERSION: "0.1.0"
+          OUT_DIR: ${{ runner.temp }}/deb-check
+        run: ./scripts/build-deb-packages.sh
+      - name: Inspect built .deb packages
+        run: |
+          set -euo pipefail
+          DEB_DIR="${RUNNER_TEMP}/deb-check"
+          for deb in "${DEB_DIR}"/*.deb; do
+            echo "=== dpkg-deb -I ${deb} ==="
+            dpkg-deb -I "${deb}"
+            echo "=== dpkg-deb -c ${deb} ==="
+            dpkg-deb -c "${deb}"
+          done
+          DESKTOP_DEB="${DEB_DIR}/linux-doctor-desktop_0.1.0_amd64.deb"
+          DESKTOP_PATHS="$(dpkg-deb -c "${DESKTOP_DEB}" | awk '{ print $6 }')"
+          for required_path in \
+            "/usr/share/applications/org.linuxdoctor.Desktop.desktop" \
+            "/usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg"; do
+            if ! grep -Fxq ".${required_path}" <<< "${DESKTOP_PATHS}"; then
+              echo "ERROR: Missing ${required_path} in ${DESKTOP_DEB}" >&2
+              exit 1
+            fi
+          done
+      - name: Upload .deb check artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-ubuntu-24.04-amd64
+          path: ${{ runner.temp }}/deb-check/*.deb
+          retention-days: 7
+          if-no-files-found: error
