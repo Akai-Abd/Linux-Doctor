@@ -26,6 +26,9 @@ const T5_MUTATED_CONTENT: &str = "# vm-test-t5-mutated\n";
 const T3_ORIGINAL_CONTENT: &str = "# vm-test-original-v1\n";
 
 const EXPECTED_CAPABILITIES: &[&str] = &[
+    "boot.initramfs.rebuild",
+    "file.apply_config_edit",
+    "file.apply_fstab_edit",
     "file.backup_config",
     "file.restore_config_backup",
     "network.dns.flush_cache",
