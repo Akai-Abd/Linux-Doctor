@@ -1,7 +1,8 @@
 //! Screen DTO builders translating domain/storage records into presentation DTOs.
 
 use crate::dto::{
-    AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CpuMemoryScreenDto, DeviceSummaryDto,
+    AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CorrelationChainVm, CorrelationReportVm,
+    CorrelationRoleVm, CorrelationStepVm, CpuMemoryScreenDto, DeviceSummaryDto,
     DiagnosticsScreenDto, EvidenceItemDto, FindingDetailDto, FindingListItemDto,
     GpuDisplayScreenDto, HardwareScreenDto, InstalledKernelVm, NetworkScreenDto, NotificationDto,
     OverviewDto, PackagesScreenDto, RecoveryGuideVm, RepairHistoryScreenDto,
@@ -19,6 +20,7 @@ use ld_collectors::{
     InstalledKernel, KernelDowngradeStatus, offline_recovery_guides, plan_kernel_downgrade,
 };
 use ld_config::{AppConfig, redact_text};
+use ld_diagnostics::{CorrelationReport, CorrelationRole, correlate_findings};
 use ld_domain::{
     Device, DiagnosticCategory, Evidence, EvidenceSource, Finding, InitSystem, OsInfo,
     PackageManagerKind, RedactionLevel, RepairPlan, ResultStatus, ScanStatus, ScanSummary,
@@ -172,6 +174,84 @@ pub(crate) fn report_to_dto(preview: &ReportPreview) -> ReportPreviewDto {
     }
 }
 
+/// Converts a [`CorrelationReport`] into a redacted [`CorrelationReportVm`].
+pub(crate) fn correlation_report_to_dto(report: &CorrelationReport) -> CorrelationReportVm {
+    let chains = report
+        .chains
+        .iter()
+        .map(|chain| {
+            let sev = severity_display(chain.severity);
+            let steps = chain
+                .steps
+                .iter()
+                .map(|step| CorrelationStepVm {
+                    order: step.order,
+                    role: map_correlation_role(step.role),
+                    role_label: step.role.label().to_owned(),
+                    finding_id: step.finding_id.map(|id| id.to_string()),
+                    rule_id: step.rule_id.clone(),
+                    evidence_key: step.evidence_key.as_deref().map(|key| redact_text(key).0),
+                    label: redact_text(&step.label).0,
+                    rationale: redact_text(&step.rationale).0,
+                })
+                .collect();
+
+            CorrelationChainVm {
+                id: chain.id.clone(),
+                title: redact_text(&chain.title).0,
+                summary: redact_text(&chain.summary).0,
+                root_hypothesis: redact_text(&chain.root_hypothesis).0,
+                severity_label: sev.label,
+                severity_icon: sev.icon,
+                confidence_label: confidence_label(chain.confidence).to_owned(),
+                uncertainty_label: redact_text(&chain.uncertainty_label).0,
+                steps,
+                supporting_finding_ids: chain
+                    .supporting_finding_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                supporting_evidence_ids: chain
+                    .supporting_evidence_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect(),
+                alternative_explanations: chain
+                    .alternative_explanations
+                    .iter()
+                    .map(|line| redact_text(line).0)
+                    .collect(),
+                limitations: chain
+                    .limitations
+                    .iter()
+                    .map(|line| redact_text(line).0)
+                    .collect(),
+            }
+        })
+        .collect();
+
+    CorrelationReportVm {
+        offline_only: report.offline_only,
+        engine_mode: report.engine_mode.clone(),
+        causation_disclaimer: redact_text(&report.causation_disclaimer).0,
+        chains,
+        uncorrelated_finding_ids: report
+            .uncorrelated_finding_ids
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    }
+}
+
+fn map_correlation_role(role: CorrelationRole) -> CorrelationRoleVm {
+    match role {
+        CorrelationRole::PrimaryTrigger => CorrelationRoleVm::PrimaryTrigger,
+        CorrelationRole::ContributingFactor => CorrelationRoleVm::ContributingFactor,
+        CorrelationRole::DownstreamSymptom => CorrelationRoleVm::DownstreamSymptom,
+        CorrelationRole::SafetyGuard => CorrelationRoleVm::SafetyGuard,
+    }
+}
+
 /// Builds the full 16-screen [`AppSnapshotDto`] from loaded inputs.
 pub(crate) fn build_snapshot(input: &SnapshotInput) -> AppSnapshotDto {
     let ev_map: HashMap<String, &Evidence> = input
@@ -195,6 +275,10 @@ pub(crate) fn build_snapshot(input: &SnapshotInput) -> AppSnapshotDto {
         .iter()
         .map(|f| finding_to_detail(f, &ev_map))
         .collect();
+    let correlations = correlation_report_to_dto(&correlate_findings(
+        &input.latest_findings,
+        &input.latest_evidence,
+    ));
     let devices = build_device_summaries(&input.devices);
     let overview = build_overview(input, finding_items, devices.len());
     let diagnostics = build_diagnostics(input, overview.scan_running);
@@ -206,6 +290,7 @@ pub(crate) fn build_snapshot(input: &SnapshotInput) -> AppSnapshotDto {
         diagnostics,
         selected_finding_detail: finding_details.first().cloned(),
         finding_details,
+        correlations,
         hardware: HardwareScreenDto {
             devices,
             freshness_note: "Hardware metadata comes from bounded read-only procfs/sysfs reads."
@@ -1350,5 +1435,188 @@ mod tests {
             "expected backup blocker in note: {note}"
         );
         assert!(note.contains("Automatic execution is disabled."));
+    }
+
+    #[test]
+    fn correlation_report_to_dto_redacts_secrets_home_paths_and_ips() {
+        use ld_diagnostics::{CorrelationChain, CorrelationStep};
+        use ld_domain::{Confidence, EvidenceId, FindingId};
+
+        let finding_id = FindingId::new();
+        let evidence_id = EvidenceId::new();
+        let report = CorrelationReport {
+            offline_only: true,
+            engine_mode: "deterministic_rules_v1".to_owned(),
+            causation_disclaimer: "Contact /home/alice/notes at 192.0.2.42 token=supersecret123"
+                .to_owned(),
+            chains: vec![CorrelationChain {
+                id: "corr.test.redaction".to_owned(),
+                title: "Chain for /home/alice/project".to_owned(),
+                summary: "Host 198.51.100.7 failed auth".to_owned(),
+                root_hypothesis: "api_key=abc123def caused failure on 2001:db8::1".to_owned(),
+                severity: Severity::High,
+                confidence: Confidence::Medium,
+                uncertainty_label: "Uncertain at /home/alice/.config".to_owned(),
+                steps: vec![CorrelationStep {
+                    order: 1,
+                    role: CorrelationRole::PrimaryTrigger,
+                    finding_id: Some(finding_id),
+                    rule_id: Some("boot.kernel.health".to_owned()),
+                    evidence_key: Some("secret_key=/home/alice/file".to_owned()),
+                    label: "Step /home/alice/app 203.0.113.9".to_owned(),
+                    rationale: "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig seen at 192.0.2.8"
+                        .to_owned(),
+                }],
+                supporting_finding_ids: vec![finding_id],
+                supporting_evidence_ids: vec![evidence_id],
+                alternative_explanations: vec!["Password=hunter2 on /home/bob/work".to_owned()],
+                limitations: vec!["Log missing for 192.0.2.99 secret=topsecret".to_owned()],
+            }],
+            uncorrelated_finding_ids: Vec::new(),
+        };
+
+        let dto = correlation_report_to_dto(&report);
+        assert!(dto.offline_only);
+        assert_eq!(dto.engine_mode, "deterministic_rules_v1");
+        assert!(!dto.causation_disclaimer.contains("/home/alice"));
+        assert!(!dto.causation_disclaimer.contains("192.0.2.42"));
+        assert!(!dto.causation_disclaimer.contains("supersecret123"));
+
+        let chain = &dto.chains[0];
+        assert_eq!(chain.severity_label, "High");
+        assert_eq!(chain.severity_icon, "alert-octagon");
+        assert_eq!(chain.confidence_label, "Medium");
+        assert!(!chain.title.contains("/home/alice"));
+        assert!(!chain.summary.contains("198.51.100.7"));
+        assert!(!chain.root_hypothesis.contains("abc123def"));
+        assert!(!chain.root_hypothesis.contains("2001:db8::1"));
+        assert_eq!(chain.uncertainty_label, "Uncertain at [HOME_PATH]/.config");
+        assert!(!chain.alternative_explanations[0].contains("hunter2"));
+        assert!(!chain.alternative_explanations[0].contains("/home/bob"));
+        assert!(!chain.limitations[0].contains("192.0.2.99"));
+        assert!(!chain.limitations[0].contains("topsecret"));
+        assert_eq!(chain.supporting_finding_ids, vec![finding_id.to_string()]);
+        assert_eq!(chain.supporting_evidence_ids, vec![evidence_id.to_string()]);
+
+        let step = &chain.steps[0];
+        assert_eq!(step.role, CorrelationRoleVm::PrimaryTrigger);
+        assert_eq!(step.role_label, "Primary trigger hypothesis");
+        assert_eq!(
+            step.finding_id.as_deref(),
+            Some(finding_id.to_string().as_str())
+        );
+        assert!(
+            !step
+                .evidence_key
+                .as_deref()
+                .unwrap_or_default()
+                .contains("/home/alice")
+        );
+        assert!(!step.label.contains("/home/alice"));
+        assert!(!step.label.contains("203.0.113.9"));
+        assert!(!step.rationale.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!step.rationale.contains("192.0.2.8"));
+    }
+
+    #[test]
+    fn build_snapshot_populates_correlations_for_empty_and_chained_inputs() {
+        use ld_domain::{Confidence, EvidenceId, FindingId, FindingStatus, ScanId};
+        use serde_json::json;
+
+        let empty_input = SnapshotInput {
+            os_info: None,
+            devices: Vec::new(),
+            scans: Vec::new(),
+            latest_evidence: Vec::new(),
+            latest_findings: Vec::new(),
+            transactions: Vec::new(),
+            notifications: Vec::new(),
+            config: AppConfig::default(),
+            report_preview: None,
+            running_as_root: false,
+        };
+        let empty_snapshot = build_snapshot(&empty_input);
+        assert!(empty_snapshot.correlations.offline_only);
+        assert_eq!(
+            empty_snapshot.correlations.engine_mode,
+            ld_diagnostics::CORRELATION_ENGINE_MODE
+        );
+        assert!(!empty_snapshot.correlations.causation_disclaimer.is_empty());
+        assert!(empty_snapshot.correlations.chains.is_empty());
+        assert!(
+            empty_snapshot
+                .correlations
+                .uncorrelated_finding_ids
+                .is_empty()
+        );
+
+        let scan_id = ScanId::new();
+        let now = UnixMillis(1_760_000_000_000);
+        let oom_ev = Evidence {
+            id: EvidenceId::new(),
+            scan_id,
+            collector_id: "system.cpu_memory".to_owned(),
+            key: "memory.oom_killer_events".to_owned(),
+            value: json!(2),
+            unit: None,
+            observed_at: now,
+            source: EvidenceSource::Journal,
+            redaction: RedactionLevel::Public,
+        };
+        let low_mem_finding = Finding {
+            id: FindingId::new(),
+            scan_id,
+            rule_id: "system.memory.low_available".to_owned(),
+            rule_version: "1.0.0".to_owned(),
+            title: "Low available memory".to_owned(),
+            summary: "Memory pressure detected".to_owned(),
+            explanation: "Available RAM dropped below threshold.".to_owned(),
+            severity: Severity::High,
+            confidence: Confidence::High,
+            result: ResultStatus::Detected,
+            status: FindingStatus::Open,
+            evidence_ids: vec![oom_ev.id],
+            remediation_ids: Vec::new(),
+            limitations: Vec::new(),
+            deduplication_key: "low_mem".to_owned(),
+            detected_at: now,
+            updated_at: now,
+        };
+        let no_swap_finding = Finding {
+            id: FindingId::new(),
+            scan_id,
+            rule_id: "system.memory.no_swap_configured".to_owned(),
+            rule_version: "1.0.0".to_owned(),
+            title: "No swap configured".to_owned(),
+            summary: "Swap space is zero".to_owned(),
+            explanation: "No swap reduces headroom.".to_owned(),
+            severity: Severity::Medium,
+            confidence: Confidence::High,
+            result: ResultStatus::Detected,
+            status: FindingStatus::Open,
+            evidence_ids: Vec::new(),
+            remediation_ids: Vec::new(),
+            limitations: Vec::new(),
+            deduplication_key: "no_swap".to_owned(),
+            detected_at: now,
+            updated_at: now,
+        };
+        let chained_input = SnapshotInput {
+            latest_evidence: vec![oom_ev],
+            latest_findings: vec![low_mem_finding, no_swap_finding],
+            ..empty_input
+        };
+        let chained_snapshot = build_snapshot(&chained_input);
+        assert_eq!(chained_snapshot.correlations.chains.len(), 1);
+        assert_eq!(
+            chained_snapshot.correlations.chains[0].id,
+            "corr.memory.pressure_oom_services"
+        );
+        assert!(
+            chained_snapshot
+                .correlations
+                .uncorrelated_finding_ids
+                .is_empty()
+        );
     }
 }
