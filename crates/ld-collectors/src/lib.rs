@@ -20,6 +20,7 @@ pub mod kernel_boot;
 pub mod network;
 pub mod packages;
 pub mod probe;
+pub mod recovery_plan;
 pub mod services_logs;
 pub mod storage;
 pub mod system_collectors;
@@ -35,6 +36,11 @@ pub use kernel_boot::{
 };
 pub use network::NetworkCollector;
 pub use packages::PackagesCollector;
+pub use recovery_plan::{
+    DriverRecoveryPlan, DriverRecoveryStatus, FilesystemRecoveryPlan, KernelDowngradePlan,
+    KernelDowngradeStatus, RecoveryGuide, offline_recovery_guides, plan_driver_recovery,
+    plan_filesystem_recovery, plan_kernel_downgrade,
+};
 pub use services_logs::ServicesCollector;
 pub use storage::{
     FilesystemRepairPrecondition, StorageCollector, check_filesystem_repair_preconditions,
