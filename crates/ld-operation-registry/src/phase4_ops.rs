@@ -24,13 +24,15 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum proposed configuration edit payload size (`256 KiB`), keeping JSON-escaped
 /// requests comfortably inside `ld-agent-protocol`'s `1 MiB` envelope.
 pub(crate) const MAX_EDIT_CONTENT_BYTES: usize = 256 * 1024;
 const MAX_OS_RELEASE_BYTES: u64 = 64 * 1024;
 const MIN_BOOT_FREE_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_INITRAMFS_LISTING_BYTES: u64 = 16 * 1024 * 1024;
+const INITRAMFS_INSPECT_TIMEOUT_SECS: u64 = 30;
 /// Kept at 118 bytes so `"initramfs:{kernel_version}"` (10-byte prefix) fits
 /// within `ld-backup::validate_resource_id`'s 128-byte ceiling.
 const MAX_KERNEL_VERSION_LEN: usize = 118;
@@ -993,12 +995,218 @@ fn build_initramfs_args(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InitramfsInspectionSummary {
+    entries: usize,
+    module_count: usize,
+    has_fsck: bool,
+    has_mtab: bool,
+}
+
+fn inspector_program(backend: InitramfsBackend) -> &'static str {
+    match backend {
+        InitramfsBackend::UpdateInitramfs => "/usr/bin/lsinitramfs",
+        InitramfsBackend::Dracut => "/usr/bin/lsinitrd",
+    }
+}
+
+fn is_ls_mode_token(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() >= 10
+        && matches!(bytes[0], b'-' | b'd' | b'l' | b'c' | b'b' | b'p' | b's')
+        && bytes[1..10]
+            .iter()
+            .all(|b| matches!(b, b'r' | b'w' | b'x' | b's' | b'S' | b't' | b'T' | b'-'))
+        && bytes[10..].iter().all(|b| matches!(b, b'.' | b'+'))
+}
+
+fn extract_dracut_entry_path(line: &str) -> Option<&str> {
+    let mut fields = line.split_whitespace();
+    let mode = fields.next()?;
+    if !is_ls_mode_token(mode) {
+        return None;
+    }
+    let left = line.split_once(" -> ").map_or(line, |(lhs, _)| lhs);
+    let mut left_fields = left.split_whitespace();
+    let _ = left_fields.next()?;
+    left_fields.last()
+}
+
+fn parse_initramfs_listing(
+    backend: InitramfsBackend,
+    kernel_version: &str,
+    stdout: &str,
+) -> InitramfsInspectionSummary {
+    let usr_modules_prefix = format!("usr/lib/modules/{kernel_version}/");
+    let lib_modules_prefix = format!("lib/modules/{kernel_version}/");
+    let mut summary = InitramfsInspectionSummary {
+        entries: 0,
+        module_count: 0,
+        has_fsck: false,
+        has_mtab: false,
+    };
+
+    for raw_line in stdout.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let raw_path = match backend {
+            InitramfsBackend::Dracut => {
+                let Some(path) = extract_dracut_entry_path(trimmed) else {
+                    continue;
+                };
+                path
+            }
+            InitramfsBackend::UpdateInitramfs => trimmed,
+        };
+        let path = raw_path.strip_prefix("./").unwrap_or(raw_path);
+        summary.entries += 1;
+        if (path.starts_with(&usr_modules_prefix) || path.starts_with(&lib_modules_prefix))
+            && path.contains(".ko")
+        {
+            summary.module_count += 1;
+        }
+        if path == "usr/sbin/fsck" || path == "sbin/fsck" {
+            summary.has_fsck = true;
+        }
+        if path == "etc/mtab" {
+            summary.has_mtab = true;
+        }
+    }
+
+    summary
+}
+
+async fn inspect_initramfs_archive(
+    executor: &dyn HostExecutor,
+    backend: InitramfsBackend,
+    root: &Path,
+    initramfs_rel: &str,
+    kernel_version: &str,
+    remaining_timeout: Duration,
+) -> Result<InitramfsInspectionSummary, AppError> {
+    let max_bytes = max_initramfs_bytes_u64();
+    match inspect_regular_file_nofollow(root, initramfs_rel)? {
+        Some(size) if size > 0 && size <= max_bytes => {}
+        _ => {
+            return Err(op_error(
+                ErrorCode::OperationFailed,
+                "Generated initramfs image is missing, empty, or invalid.",
+            ));
+        }
+    }
+
+    let inspector = inspector_program(backend);
+    let inspector_path = root.join(inspector.trim_start_matches('/'));
+    if !inspector_path.is_file() {
+        return Err(op_error(
+            ErrorCode::CapabilityUnavailable,
+            "Required initramfs inspection tool is unavailable.",
+        ));
+    }
+
+    let inspect_timeout =
+        remaining_timeout.min(Duration::from_secs(INITRAMFS_INSPECT_TIMEOUT_SECS));
+    if inspect_timeout.is_zero() {
+        return Err(op_error(
+            ErrorCode::OperationTimeout,
+            "Initramfs inspection exceeded operation timeout budget.",
+        ));
+    }
+
+    let abs_path = format!("/{initramfs_rel}");
+    let output = executor
+        .run_with_output_limit(
+            inspector,
+            &[abs_path],
+            inspect_timeout,
+            MAX_INITRAMFS_LISTING_BYTES,
+        )
+        .await?;
+    if output.exit_code != 0 {
+        return Err(op_error(
+            ErrorCode::OperationFailed,
+            "Initramfs archive inspection failed.",
+        ));
+    }
+    if u64::try_from(output.stdout.len()).unwrap_or(u64::MAX) >= MAX_INITRAMFS_LISTING_BYTES {
+        return Err(op_error(
+            ErrorCode::OperationFailed,
+            "Initramfs archive listing exceeded inspection limit.",
+        ));
+    }
+
+    let summary = parse_initramfs_listing(backend, kernel_version, &output.stdout);
+    let requires_mtab = backend == InitramfsBackend::UpdateInitramfs;
+    let valid = summary.entries > 0
+        && summary.module_count > 0
+        && summary.has_fsck
+        && (!requires_mtab || summary.has_mtab);
+    if !valid {
+        return Err(AppError {
+            code: ErrorCode::OperationFailed,
+            message: redact_text("Generated initramfs archive is missing required boot content.")
+                .0,
+            retryable: false,
+            user_action: Some(
+                "Inspect the initramfs generator configuration and restore the prior image before rebooting."
+                    .to_owned(),
+            ),
+            correlation_id: "ld-operation-registry".to_owned(),
+            details: Some(json!({
+                "entries": summary.entries,
+                "module_count": summary.module_count,
+                "has_fsck": summary.has_fsck,
+                "has_mtab": summary.has_mtab,
+            })),
+        });
+    }
+
+    Ok(summary)
+}
+
 fn is_valid_initramfs_image(root: &Path, initramfs_rel: &str) -> bool {
     let max_bytes = max_initramfs_bytes_u64();
     matches!(
         inspect_regular_file_nofollow(root, initramfs_rel),
         Ok(Some(size)) if size > 0 && size <= max_bytes
     )
+}
+
+async fn run_and_validate_initramfs_rebuild(
+    executor: &dyn HostExecutor,
+    plan: &InitramfsPlan,
+    root: &Path,
+    kernel_version: &str,
+    has_prior: bool,
+    timeout: Duration,
+) -> Result<InitramfsInspectionSummary, AppError> {
+    let cmd_args = build_initramfs_args(plan.backend, kernel_version, has_prior);
+    let started_at = Instant::now();
+    let output = executor.run(plan.program, &cmd_args, timeout).await?;
+    if output.exit_code != 0 {
+        return Err(op_error(
+            ErrorCode::OperationFailed,
+            "Initramfs rebuild command failed.",
+        ));
+    }
+    if !is_valid_initramfs_image(root, &plan.initramfs_rel) {
+        return Err(op_error(
+            ErrorCode::OperationFailed,
+            "Generated initramfs image is missing, empty, or invalid.",
+        ));
+    }
+    let remaining = timeout.saturating_sub(started_at.elapsed());
+    inspect_initramfs_archive(
+        executor,
+        plan.backend,
+        root,
+        &plan.initramfs_rel,
+        kernel_version,
+        remaining,
+    )
+    .await
 }
 
 fn attach_backup_or_restore(
@@ -1012,6 +1220,12 @@ fn attach_backup_or_restore(
     let Some(backup) = prior_backup else {
         return err;
     };
+    let mut details_map = match err.details.take() {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    details_map.insert("pre_rebuild_backup_id".to_owned(), json!(backup.id));
+
     let matches_prior = sha256_file_nofollow(root, initramfs_rel, MAX_INITRAMFS_BACKUP_BYTES)
         .is_ok_and(|digest| digest == backup.checksum_sha256);
     if matches_prior {
@@ -1020,42 +1234,39 @@ fn attach_backup_or_restore(
             backup.id
         ))
         .0;
-        err.details = Some(json!({
-            "pre_rebuild_backup_id": backup.id,
-            "restored_prior": false,
-        }));
+        details_map.insert("restored_prior".to_owned(), json!(false));
+        err.details = Some(Value::Object(details_map));
         return err;
     }
 
     let restored =
         store.restore_backup_with_limit(backup, root, initramfs_rel, MAX_INITRAMFS_BACKUP_BYTES);
-    let (msg, details) = match restored {
+    let (msg, restored_prior, restore_error_code) = match restored {
         Ok(()) => (
             format!(
                 "Initramfs rebuild failed for {kernel_version}; immediately restored backup {}.",
                 backup.id
             ),
-            json!({
-                "pre_rebuild_backup_id": backup.id,
-                "restored_prior": true,
-            }),
+            true,
+            None,
         ),
         Err(restore_err) => (
             format!(
                 "Initramfs rebuild failed for {kernel_version} and automatic restore of backup {} failed.",
                 backup.id
             ),
-            json!({
-                "pre_rebuild_backup_id": backup.id,
-                "restored_prior": false,
-                "restore_error_code": serde_json::to_value(restore_err.code).unwrap_or(Value::Null),
-            }),
+            false,
+            Some(serde_json::to_value(restore_err.code).unwrap_or(Value::Null)),
         ),
     };
+    details_map.insert("restored_prior".to_owned(), json!(restored_prior));
+    if let Some(code) = restore_error_code {
+        details_map.insert("restore_error_code".to_owned(), code);
+    }
     err.message = redact_text(&msg).0;
     err.user_action =
         Some("Verify /boot contents and backup integrity before rebooting.".to_owned());
-    err.details = Some(details);
+    err.details = Some(Value::Object(details_map));
     err
 }
 
@@ -1145,59 +1356,33 @@ impl RepairOperation for BootInitramfsRebuildOp {
             None
         };
 
-        let cmd_args =
-            build_initramfs_args(prepared.plan.backend, &kernel_version, prepared.has_prior);
         let timeout = Duration::from_secs(u64::from(self.metadata().timeout_seconds));
-        let output = match self
-            .executor
-            .run(prepared.plan.program, &cmd_args, timeout)
-            .await
-        {
-            Ok(out) => out,
-            Err(err) => {
-                return Err(attach_backup_or_restore(
-                    err,
-                    store,
-                    root,
-                    &prepared.plan.initramfs_rel,
-                    prior_backup.as_ref(),
-                    &kernel_version,
-                ));
-            }
-        };
-
-        if output.exit_code != 0 {
-            let err = op_error(
-                ErrorCode::OperationFailed,
-                "Initramfs rebuild command failed.",
-            );
-            return Err(attach_backup_or_restore(
+        let inspection = run_and_validate_initramfs_rebuild(
+            self.executor.as_ref(),
+            &prepared.plan,
+            root,
+            &kernel_version,
+            prepared.has_prior,
+            timeout,
+        )
+        .await
+        .map_err(|err| {
+            attach_backup_or_restore(
                 err,
                 store,
                 root,
                 &prepared.plan.initramfs_rel,
                 prior_backup.as_ref(),
                 &kernel_version,
-            ));
-        }
-
-        if !is_valid_initramfs_image(root, &prepared.plan.initramfs_rel) {
-            return Err(attach_backup_or_restore(
-                op_error(
-                    ErrorCode::OperationFailed,
-                    "Generated initramfs image is missing, empty, or invalid.",
-                ),
-                store,
-                root,
-                &prepared.plan.initramfs_rel,
-                prior_backup.as_ref(),
-                &kernel_version,
-            ));
-        }
+            )
+        })?;
 
         let (summary, rollback_handle) = if let Some(backup) = prior_backup {
             (
-                format!("Rebuilt initramfs for kernel {kernel_version}."),
+                format!(
+                    "Rebuilt initramfs for kernel {kernel_version} ({} entries, {} modules).",
+                    inspection.entries, inspection.module_count
+                ),
                 Some(json!({
                     "pre_rebuild_backup_id": backup.id,
                     "kernel_version": kernel_version,
@@ -1207,7 +1392,8 @@ impl RepairOperation for BootInitramfsRebuildOp {
         } else {
             (
                 format!(
-                    "Created initramfs for kernel {kernel_version} (no prior image available for rollback)."
+                    "Created initramfs for kernel {kernel_version} ({} entries, {} modules; no prior image available for rollback).",
+                    inspection.entries, inspection.module_count
                 ),
                 None,
             )
@@ -1228,10 +1414,26 @@ impl RepairOperation for BootInitramfsRebuildOp {
         };
         let plan = select_initramfs_plan(root, &parsed.kernel_version)?;
         let max_bytes = max_initramfs_bytes_u64();
-        Ok(matches!(
-            inspect_regular_file_nofollow(root, &plan.initramfs_rel)?,
-            Some(size) if size > 0 && size <= max_bytes
-        ))
+        let Some(size) = inspect_regular_file_nofollow(root, &plan.initramfs_rel)? else {
+            return Ok(false);
+        };
+        if size == 0 || size > max_bytes {
+            return Ok(false);
+        }
+        match inspect_initramfs_archive(
+            self.executor.as_ref(),
+            plan.backend,
+            root,
+            &plan.initramfs_rel,
+            &parsed.kernel_version,
+            Duration::from_secs(INITRAMFS_INSPECT_TIMEOUT_SECS),
+        )
+        .await
+        {
+            Ok(_) => Ok(true),
+            Err(err) if err.code == ErrorCode::OperationFailed => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     async fn rollback(&self, handle: &Value, ctx: &OperationContext) -> Result<(), AppError> {
@@ -1280,5 +1482,61 @@ impl RepairOperation for BootInitramfsRebuildOp {
             &parsed.initramfs_rel_path,
             MAX_INITRAMFS_BACKUP_BYTES,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_initramfs_listing_handles_update_initramfs_and_dracut_formats() {
+        let ubuntu_listing = "\
+.
+./usr/lib/modules/6.8.0-155+custom/kernel/fs/ext4/ext4.ko.zst
+lib/modules/6.8.0-155+custom/kernel/drivers/nvme/host/nvme.ko.xz
+usr/lib/modules/6.7.0-other/kernel/fs/ext4/ext4.ko.zst
+./usr/sbin/fsck
+etc/mtab
+";
+        let ubuntu_summary = parse_initramfs_listing(
+            InitramfsBackend::UpdateInitramfs,
+            "6.8.0-155+custom",
+            ubuntu_listing,
+        );
+        assert_eq!(
+            ubuntu_summary,
+            InitramfsInspectionSummary {
+                entries: 6,
+                module_count: 2,
+                has_fsck: true,
+                has_mtab: true,
+            }
+        );
+
+        let dracut_listing = "\
+Image: /boot/initramfs-6.11.4-301.fc41.x86_64.img: 45M
+========================================================================
+Version: dracut-103-1.fc41
+drwxr-xr-x   2 root     root            0 Oct 20 12:00 .
+lrwxrwxrwx   1 root     root           17 Oct 20 12:00 etc/mtab -> /proc/self/mounts
+-rwxr-xr-x   1 root     root        56789 Oct 20 12:00 usr/sbin/fsck
+-rw-r--r--   1 root     root       123456 Oct 20 12:00 usr/lib/modules/6.11.4-301.fc41.x86_64/kernel/fs/ext4/ext4.ko.xz
+-rw-r--r--   1 root     root        65432 Oct 20 12:00 usr/lib/modules/6.11.4-301.fc41.x86_64/kernel/drivers/nvme/nvme.ko.zst
+";
+        let dracut_summary = parse_initramfs_listing(
+            InitramfsBackend::Dracut,
+            "6.11.4-301.fc41.x86_64",
+            dracut_listing,
+        );
+        assert_eq!(
+            dracut_summary,
+            InitramfsInspectionSummary {
+                entries: 5,
+                module_count: 2,
+                has_fsck: true,
+                has_mtab: true,
+            }
+        );
     }
 }

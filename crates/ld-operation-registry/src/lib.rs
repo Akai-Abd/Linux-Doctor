@@ -29,6 +29,7 @@ pub const PROHIBITED_OPERATIONS: &[&str] = &[
 ];
 
 const MAX_COMMAND_OUTPUT_BYTES: u64 = 64 * 1024;
+const MAX_INSPECTION_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 const ALLOWED_BINARIES: &[&str] = &[
     "/usr/bin/systemctl",
     "/usr/bin/apt-get",
@@ -37,6 +38,8 @@ const ALLOWED_BINARIES: &[&str] = &[
     "/usr/bin/nscd",
     "/usr/sbin/update-initramfs",
     "/usr/bin/dracut",
+    "/usr/bin/lsinitramfs",
+    "/usr/bin/lsinitrd",
 ];
 
 /// Polkit action IDs aligned with `packaging/polkit/org.linuxdoctor.agent.policy`.
@@ -147,6 +150,18 @@ pub trait HostExecutor: Send + Sync {
         args: &[String],
         timeout: Duration,
     ) -> Result<CommandOutput, AppError>;
+
+    /// Executes an allowlisted fixed binary with a caller-specified stdout/stderr cap.
+    async fn run_with_output_limit(
+        &self,
+        program: &'static str,
+        args: &[String],
+        timeout: Duration,
+        max_output_bytes: u64,
+    ) -> Result<CommandOutput, AppError> {
+        let _ = max_output_bytes;
+        self.run(program, args, timeout).await
+    }
 }
 
 /// Production fixed-binary executor (no `/bin/sh`, bounded reads, kills child on timeout).
@@ -161,16 +176,30 @@ impl HostExecutor for DirectHostExecutor {
         args: &[String],
         timeout: Duration,
     ) -> Result<CommandOutput, AppError> {
+        self.run_with_output_limit(program, args, timeout, MAX_COMMAND_OUTPUT_BYTES)
+            .await
+    }
+
+    async fn run_with_output_limit(
+        &self,
+        program: &'static str,
+        args: &[String],
+        timeout: Duration,
+        max_output_bytes: u64,
+    ) -> Result<CommandOutput, AppError> {
         if !ALLOWED_BINARIES.contains(&program) {
             return Err(op_error(
                 ErrorCode::UnsafeOperation,
                 "Executable path is not in the compiled binary allowlist.",
             ));
         }
+        let limit = max_output_bytes.clamp(1, MAX_INSPECTION_OUTPUT_BYTES);
         let owned_args = args.to_vec();
-        tokio::task::spawn_blocking(move || run_direct_blocking(program, &owned_args, timeout))
-            .await
-            .map_err(|_| op_error(ErrorCode::OperationFailed, "Command worker task panicked."))?
+        tokio::task::spawn_blocking(move || {
+            run_direct_blocking(program, &owned_args, timeout, limit)
+        })
+        .await
+        .map_err(|_| op_error(ErrorCode::OperationFailed, "Command worker task panicked."))?
     }
 }
 
@@ -178,6 +207,7 @@ fn run_direct_blocking(
     program: &'static str,
     args: &[String],
     timeout: Duration,
+    max_output_bytes: u64,
 ) -> Result<CommandOutput, AppError> {
     let mut child = Command::new(program)
         .args(args)
@@ -192,8 +222,8 @@ fn run_direct_blocking(
             )
         })?;
 
-    let stdout_reader = spawn_bounded_reader(child.stdout.take());
-    let stderr_reader = spawn_bounded_reader(child.stderr.take());
+    let stdout_reader = spawn_bounded_reader(child.stdout.take(), max_output_bytes);
+    let stderr_reader = spawn_bounded_reader(child.stderr.take(), max_output_bytes);
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -236,6 +266,7 @@ fn run_direct_blocking(
 
 fn spawn_bounded_reader<R: Read + Send + 'static>(
     reader: Option<R>,
+    max_output_bytes: u64,
 ) -> (
     std::thread::JoinHandle<()>,
     std::sync::mpsc::Receiver<String>,
@@ -247,10 +278,7 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
             return;
         };
         let mut buf = Vec::new();
-        let _ = r
-            .by_ref()
-            .take(MAX_COMMAND_OUTPUT_BYTES)
-            .read_to_end(&mut buf);
+        let _ = r.by_ref().take(max_output_bytes).read_to_end(&mut buf);
         // Drain excess bytes so the child never deadlocks on a full pipe buffer.
         let _ = io::copy(&mut r, &mut io::sink());
         let _ = tx.send(redact_text(&String::from_utf8_lossy(&buf)).0);
@@ -1644,6 +1672,37 @@ mod tests {
             .await
             .expect_err("shell binary must be rejected");
         assert_eq!(err.code, ErrorCode::UnsafeOperation);
+        let err = exec
+            .run_with_output_limit(
+                "/bin/sh",
+                &["-c".to_owned(), "true".to_owned()],
+                Duration::from_secs(1),
+                MAX_INSPECTION_OUTPUT_BYTES,
+            )
+            .await
+            .expect_err("shell binary must be rejected by run_with_output_limit");
+        assert_eq!(err.code, ErrorCode::UnsafeOperation);
+    }
+
+    #[test]
+    fn spawn_bounded_reader_supports_limits_above_64kib_and_caps_excess() {
+        let payload_len = 128 * 1024;
+        let payload = vec![b'a'; payload_len];
+
+        let full = join_bounded_reader(spawn_bounded_reader(
+            Some(io::Cursor::new(payload.clone())),
+            MAX_INSPECTION_OUTPUT_BYTES,
+        ));
+        assert_eq!(full.len(), payload_len);
+
+        let capped = join_bounded_reader(spawn_bounded_reader(
+            Some(io::Cursor::new(payload)),
+            MAX_COMMAND_OUTPUT_BYTES,
+        ));
+        assert_eq!(
+            capped.len(),
+            usize::try_from(MAX_COMMAND_OUTPUT_BYTES).expect("fits usize")
+        );
     }
 
     #[tokio::test]

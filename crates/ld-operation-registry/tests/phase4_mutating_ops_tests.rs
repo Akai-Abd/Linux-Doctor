@@ -80,10 +80,14 @@ impl Drop for TestHarness {
 }
 
 type RecordedCall = (&'static str, Vec<String>);
+type RecordedLimit = (&'static str, u64);
 type MockHandler = Box<dyn Fn(&str, &[String]) -> Result<CommandOutput, AppError> + Send + Sync>;
+
+const MAX_LISTING_LIMIT: u64 = 16 * 1024 * 1024;
 
 struct MockExecutor {
     calls: Arc<Mutex<Vec<RecordedCall>>>,
+    limits: Arc<Mutex<Vec<RecordedLimit>>>,
     handler: MockHandler,
 }
 
@@ -93,12 +97,17 @@ impl MockExecutor {
     ) -> Self {
         Self {
             calls: Arc::new(Mutex::new(Vec::new())),
+            limits: Arc::new(Mutex::new(Vec::new())),
             handler: Box::new(handler),
         }
     }
 
     fn calls(&self) -> Vec<RecordedCall> {
         self.calls.lock().expect("calls lock").clone()
+    }
+
+    fn limits(&self) -> Vec<RecordedLimit> {
+        self.limits.lock().expect("limits lock").clone()
     }
 }
 
@@ -116,6 +125,20 @@ impl HostExecutor for MockExecutor {
             .push((program, args.to_vec()));
         (self.handler)(program, args)
     }
+
+    async fn run_with_output_limit(
+        &self,
+        program: &'static str,
+        args: &[String],
+        timeout: Duration,
+        max_output_bytes: u64,
+    ) -> Result<CommandOutput, AppError> {
+        self.limits
+            .lock()
+            .expect("limits lock")
+            .push((program, max_output_bytes));
+        self.run(program, args, timeout).await
+    }
 }
 
 fn ok_output() -> CommandOutput {
@@ -124,6 +147,23 @@ fn ok_output() -> CommandOutput {
         stdout: String::new(),
         stderr: String::new(),
     }
+}
+
+fn valid_lsinitramfs_output(ver: &str) -> String {
+    format!(".\nusr/lib/modules/{ver}/kernel/fs/ext4/ext4.ko.zst\nusr/sbin/fsck\netc/mtab\n")
+}
+
+fn valid_lsinitrd_output(ver: &str) -> String {
+    format!(
+        "Image: /boot/initramfs-{ver}.img: 45M\n\
+         ========================================================================\n\
+         Version: dracut-103-1.fc41\n\
+         drwxr-xr-x   2 root     root            0 Oct 20 12:00 .\n\
+         lrwxrwxrwx   1 root     root           17 Oct 20 12:00 etc/mtab -> /proc/self/mounts\n\
+         -rwxr-xr-x   1 root     root        56789 Oct 20 12:00 usr/sbin/fsck\n\
+         -rw-r--r--   1 root     root       123456 Oct 20 12:00 usr/lib/modules/{ver}/kernel/fs/ext4/ext4.ko.xz\n\
+         -rw-r--r--   1 root     root        65432 Oct 20 12:00 usr/lib/modules/{ver}/kernel/drivers/nvme/nvme.ko.zst\n"
+    )
 }
 
 fn read_mode(path: &Path) -> u32 {
@@ -691,12 +731,20 @@ async fn initramfs_rebuild_ubuntu_update_with_plus_version_verify_and_rollback()
     let h = TestHarness::new("initramfs-ubuntu-u");
     h.write_ubuntu_os_release();
     h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h.write_file("usr/bin/lsinitramfs", b"", 0o755);
     h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel-image", 0o644);
     let initrd_rel = format!("boot/initrd.img-{ver}");
     let initrd_path = h.write_file(&initrd_rel, b"old-initrd-bytes", 0o600);
 
     let initrd_for_mock = initrd_path.clone();
-    let mock = Arc::new(MockExecutor::new(move |_program, _args| {
+    let mock = Arc::new(MockExecutor::new(move |program, _args| {
+        if program == "/usr/bin/lsinitramfs" {
+            return Ok(CommandOutput {
+                exit_code: 0,
+                stdout: valid_lsinitramfs_output(ver),
+                stderr: String::new(),
+            });
+        }
         fs::write(&initrd_for_mock, b"rebuilt-initrd-bytes").expect("mock write initrd");
         Ok(ok_output())
     }));
@@ -709,12 +757,20 @@ async fn initramfs_rebuild_ubuntu_update_with_plus_version_verify_and_rollback()
 
     let res = op.execute(&args, &h.ctx).await.expect("execute");
     assert_eq!(res.changed_resources, vec![format!("initramfs:{ver}")]);
+    assert!(res.summary.contains("(4 entries, 1 modules)"));
     assert_eq!(
         mock.calls(),
-        vec![(
-            "/usr/sbin/update-initramfs",
-            vec!["-u".to_owned(), "-k".to_owned(), ver.to_owned()]
-        )]
+        vec![
+            (
+                "/usr/sbin/update-initramfs",
+                vec!["-u".to_owned(), "-k".to_owned(), ver.to_owned()]
+            ),
+            ("/usr/bin/lsinitramfs", vec![format!("/{initrd_rel}")]),
+        ]
+    );
+    assert_eq!(
+        mock.limits(),
+        vec![("/usr/bin/lsinitramfs", MAX_LISTING_LIMIT)]
     );
     assert_eq!(
         fs::read(&initrd_path).expect("read rebuilt"),
@@ -738,11 +794,20 @@ async fn initramfs_rebuild_ubuntu_create_missing_has_no_rollback_handle() {
     let h = TestHarness::new("initramfs-ubuntu-c");
     h.write_ubuntu_os_release();
     h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h.write_file("usr/bin/lsinitramfs", b"", 0o755);
     h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
-    let initrd_path = h.cfg_root.join(format!("boot/initrd.img-{ver}"));
+    let initrd_rel = format!("boot/initrd.img-{ver}");
+    let initrd_path = h.cfg_root.join(&initrd_rel);
 
     let initrd_for_mock = initrd_path.clone();
-    let mock = Arc::new(MockExecutor::new(move |_program, _args| {
+    let mock = Arc::new(MockExecutor::new(move |program, _args| {
+        if program == "/usr/bin/lsinitramfs" {
+            return Ok(CommandOutput {
+                exit_code: 0,
+                stdout: valid_lsinitramfs_output(ver),
+                stderr: String::new(),
+            });
+        }
         fs::write(&initrd_for_mock, b"new-initrd").expect("mock create initrd");
         Ok(ok_output())
     }));
@@ -755,10 +820,13 @@ async fn initramfs_rebuild_ubuntu_create_missing_has_no_rollback_handle() {
     assert_eq!(h.backup_count(), 0);
     assert_eq!(
         mock.calls(),
-        vec![(
-            "/usr/sbin/update-initramfs",
-            vec!["-c".to_owned(), "-k".to_owned(), ver.to_owned()]
-        )]
+        vec![
+            (
+                "/usr/sbin/update-initramfs",
+                vec!["-c".to_owned(), "-k".to_owned(), ver.to_owned()]
+            ),
+            ("/usr/bin/lsinitramfs", vec![format!("/{initrd_rel}")]),
+        ]
     );
     assert!(op.verify(&args, &h.ctx).await.expect("verify"));
 }
@@ -769,11 +837,20 @@ async fn initramfs_rebuild_fedora_uses_dracut_and_arch_is_unavailable() {
     let h = TestHarness::new("initramfs-fedora");
     h.write_os_release("etc/os-release", "ID=fedora\nVERSION_ID=41\n");
     h.write_file("usr/bin/dracut", b"", 0o755);
+    h.write_file("usr/bin/lsinitrd", b"", 0o755);
     h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
-    let img_path = h.write_file(&format!("boot/initramfs-{ver}.img"), b"old-img", 0o644);
+    let img_rel = format!("boot/initramfs-{ver}.img");
+    let img_path = h.write_file(&img_rel, b"old-img", 0o644);
 
     let img_for_mock = img_path.clone();
-    let mock = Arc::new(MockExecutor::new(move |_program, _args| {
+    let mock = Arc::new(MockExecutor::new(move |program, _args| {
+        if program == "/usr/bin/lsinitrd" {
+            return Ok(CommandOutput {
+                exit_code: 0,
+                stdout: valid_lsinitrd_output(ver),
+                stderr: String::new(),
+            });
+        }
         fs::write(&img_for_mock, b"new-dracut-img").expect("mock write dracut");
         Ok(ok_output())
     }));
@@ -783,16 +860,24 @@ async fn initramfs_rebuild_fedora_uses_dracut_and_arch_is_unavailable() {
 
     let res = op.execute(&args, &h.ctx).await.expect("fedora execute");
     assert!(res.rollback_handle.is_some());
+    assert!(res.summary.contains("(5 entries, 2 modules)"));
     assert_eq!(
         mock.calls(),
-        vec![(
-            "/usr/bin/dracut",
-            vec![
-                "--force".to_owned(),
-                format!("/boot/initramfs-{ver}.img"),
-                ver.to_owned()
-            ]
-        )]
+        vec![
+            (
+                "/usr/bin/dracut",
+                vec![
+                    "--force".to_owned(),
+                    format!("/boot/initramfs-{ver}.img"),
+                    ver.to_owned()
+                ]
+            ),
+            ("/usr/bin/lsinitrd", vec![format!("/{img_rel}")]),
+        ]
+    );
+    assert_eq!(
+        mock.limits(),
+        vec![("/usr/bin/lsinitrd", MAX_LISTING_LIMIT)]
     );
     assert!(op.verify(&args, &h.ctx).await.expect("verify dracut"));
 
@@ -1047,11 +1132,19 @@ async fn initramfs_rollback_rejects_cross_distro_filename_and_cross_tx_replay() 
     let h = TestHarness::new("initramfs-cross-distro-tx");
     h.write_ubuntu_os_release();
     h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h.write_file("usr/bin/lsinitramfs", b"", 0o755);
     h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
     let initrd_path = h.write_file(&format!("boot/initrd.img-{ver}"), b"orig-initrd", 0o600);
 
     let initrd_for_mock = initrd_path.clone();
-    let mock = Arc::new(MockExecutor::new(move |_p, _a| {
+    let mock = Arc::new(MockExecutor::new(move |program, _args| {
+        if program == "/usr/bin/lsinitramfs" {
+            return Ok(CommandOutput {
+                exit_code: 0,
+                stdout: valid_lsinitramfs_output(ver),
+                stderr: String::new(),
+            });
+        }
         fs::write(&initrd_for_mock, b"rebuilt-initrd").expect("mock write");
         Ok(ok_output())
     }));
@@ -1135,6 +1228,234 @@ async fn initramfs_rebuild_auto_restores_partial_corrupt_non_empty_output_on_fai
     let details = err.details.expect("details present");
     assert_eq!(details["restored_prior"], json!(true));
     assert_eq!(fs::read(&img).expect("restored image"), b"good-full-initrd");
+}
+
+#[tokio::test]
+async fn initramfs_rebuild_fails_closed_and_auto_restores_on_invalid_lsinitramfs_output() {
+    let ver = "6.8.0-172-generic";
+    let cases = [
+        (
+            "zero-modules",
+            CommandOutput {
+                exit_code: 0,
+                stdout:
+                    ".\nusr/lib/modules/6.7.0-other/kernel/ext4.ko.zst\nusr/sbin/fsck\netc/mtab\n"
+                        .to_owned(),
+                stderr: String::new(),
+            },
+            Some(("module_count", json!(0))),
+        ),
+        (
+            "missing-fsck",
+            CommandOutput {
+                exit_code: 0,
+                stdout: format!(".\nusr/lib/modules/{ver}/kernel/fs/ext4/ext4.ko.zst\netc/mtab\n"),
+                stderr: String::new(),
+            },
+            Some(("has_fsck", json!(false))),
+        ),
+        (
+            "missing-mtab",
+            CommandOutput {
+                exit_code: 0,
+                stdout: format!(
+                    ".\nusr/lib/modules/{ver}/kernel/fs/ext4/ext4.ko.zst\nusr/sbin/fsck\n"
+                ),
+                stderr: String::new(),
+            },
+            Some(("has_mtab", json!(false))),
+        ),
+        (
+            "nonzero-exit",
+            CommandOutput {
+                exit_code: 1,
+                stdout: valid_lsinitramfs_output(ver),
+                stderr: "secret=DO_NOT_LEAK".to_owned(),
+            },
+            None,
+        ),
+    ];
+
+    for (label, inspect_out, expected_detail) in cases {
+        let h = TestHarness::new(label);
+        h.write_ubuntu_os_release();
+        h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+        h.write_file("usr/bin/lsinitramfs", b"", 0o755);
+        h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+        let img = h.write_file(&format!("boot/initrd.img-{ver}"), b"good-initrd", 0o600);
+
+        let img_mock = img.clone();
+        let mock = Arc::new(MockExecutor::new(move |program, _args| {
+            if program == "/usr/bin/lsinitramfs" {
+                return Ok(inspect_out.clone());
+            }
+            fs::write(&img_mock, b"bad-rebuilt").expect("write bad rebuilt initrd");
+            Ok(ok_output())
+        }));
+        let op = OperationRegistry::with_privileged_offline_operations(mock)
+            .get("boot.initramfs.rebuild")
+            .expect("op");
+
+        let err = op
+            .execute(&json!({ "kernel_version": ver }), &h.ctx)
+            .await
+            .expect_err("invalid lsinitramfs output must fail closed");
+        assert_eq!(err.code, ErrorCode::OperationFailed, "case {label}");
+        assert!(!err.message.contains("DO_NOT_LEAK"), "case {label}");
+        let details = err.details.expect("details present");
+        assert!(details["pre_rebuild_backup_id"].is_string(), "case {label}");
+        assert_eq!(details["restored_prior"], json!(true), "case {label}");
+        if let Some((key, val)) = expected_detail {
+            assert_eq!(details[key], val, "case {label}");
+        }
+        assert_eq!(
+            fs::read(&img).expect("restored image"),
+            b"good-initrd",
+            "case {label}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn initramfs_rebuild_fails_closed_on_truncated_lsinitramfs_listing() {
+    let ver = "6.8.0-173-generic";
+    let h = TestHarness::new("initramfs-truncated-listing");
+    h.write_ubuntu_os_release();
+    h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h.write_file("usr/bin/lsinitramfs", b"", 0o755);
+    h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    let img = h.write_file(&format!("boot/initrd.img-{ver}"), b"good-initrd", 0o600);
+
+    let img_mock = img.clone();
+    let mock = Arc::new(MockExecutor::new(move |program, _args| {
+        if program == "/usr/bin/lsinitramfs" {
+            let mut stdout = valid_lsinitramfs_output(ver);
+            stdout.push_str(
+                &"a".repeat(usize::try_from(MAX_LISTING_LIMIT).expect("fits usize") - stdout.len()),
+            );
+            return Ok(CommandOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            });
+        }
+        fs::write(&img_mock, b"rebuilt-oversized-listing").expect("write rebuilt");
+        Ok(ok_output())
+    }));
+    let op = OperationRegistry::with_privileged_offline_operations(mock)
+        .get("boot.initramfs.rebuild")
+        .expect("op");
+
+    let err = op
+        .execute(&json!({ "kernel_version": ver }), &h.ctx)
+        .await
+        .expect_err("truncated listing must fail closed");
+    assert_eq!(err.code, ErrorCode::OperationFailed);
+    let details = err.details.expect("details present");
+    assert_eq!(details["restored_prior"], json!(true));
+    assert_eq!(fs::read(&img).expect("restored image"), b"good-initrd");
+}
+
+#[tokio::test]
+async fn initramfs_verify_checks_archive_content_and_propagates_missing_inspector() {
+    let ver = "6.8.0-174-generic";
+    let h = TestHarness::new("initramfs-verify");
+    h.write_ubuntu_os_release();
+    h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h.write_file("usr/bin/lsinitramfs", b"", 0o755);
+    h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    let img = h.write_file(&format!("boot/initrd.img-{ver}"), b"non-empty", 0o644);
+    let args = json!({ "kernel_version": ver });
+
+    // Non-empty archive missing modules -> verify() returns Ok(false).
+    let stripped_mock = Arc::new(MockExecutor::new(|_program, _args| {
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: ".\nusr/sbin/fsck\netc/mtab\n".to_owned(),
+            stderr: String::new(),
+        })
+    }));
+    let stripped_op = OperationRegistry::with_privileged_offline_operations(stripped_mock)
+        .get("boot.initramfs.rebuild")
+        .expect("op");
+    assert!(!stripped_op.verify(&args, &h.ctx).await.expect("verify"));
+
+    // Valid archive -> verify() returns Ok(true).
+    let valid_mock = Arc::new(MockExecutor::new(move |_program, _args| {
+        Ok(CommandOutput {
+            exit_code: 0,
+            stdout: valid_lsinitramfs_output(ver),
+            stderr: String::new(),
+        })
+    }));
+    let valid_op = OperationRegistry::with_privileged_offline_operations(valid_mock)
+        .get("boot.initramfs.rebuild")
+        .expect("op");
+    assert!(valid_op.verify(&args, &h.ctx).await.expect("verify"));
+
+    // Missing inspector binary -> verify() propagates CapabilityUnavailable and execute() auto-restores.
+    fs::remove_file(h.cfg_root.join("usr/bin/lsinitramfs")).expect("remove lsinitramfs");
+    let err = valid_op
+        .verify(&args, &h.ctx)
+        .await
+        .expect_err("missing inspector must propagate");
+    assert_eq!(err.code, ErrorCode::CapabilityUnavailable);
+
+    let img_mock = img.clone();
+    let rebuild_mock = Arc::new(MockExecutor::new(move |_program, _args| {
+        fs::write(&img_mock, b"new-unverified").expect("write rebuilt");
+        Ok(ok_output())
+    }));
+    let rebuild_op = OperationRegistry::with_privileged_offline_operations(rebuild_mock)
+        .get("boot.initramfs.rebuild")
+        .expect("op");
+    let err = rebuild_op
+        .execute(&args, &h.ctx)
+        .await
+        .expect_err("missing inspector on execute must fail and restore");
+    assert_eq!(err.code, ErrorCode::CapabilityUnavailable);
+    assert_eq!(err.details.expect("details")["restored_prior"], json!(true));
+    assert_eq!(fs::read(&img).expect("restored image"), b"non-empty");
+}
+
+#[tokio::test]
+async fn initramfs_rebuild_dracut_allows_missing_mtab_and_parses_symlinks_and_compressed_modules() {
+    let ver = "6.11.4-302.fc41.x86_64";
+    let h = TestHarness::new("initramfs-dracut-no-mtab");
+    h.write_os_release("etc/os-release", "ID=fedora\nVERSION_ID=41\n");
+    h.write_file("usr/bin/dracut", b"", 0o755);
+    h.write_file("usr/bin/lsinitrd", b"", 0o755);
+    h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    let img_rel = format!("boot/initramfs-{ver}.img");
+    let img_path = h.write_file(&img_rel, b"old-img", 0o644);
+
+    let img_mock = img_path.clone();
+    let mock = Arc::new(MockExecutor::new(move |program, _args| {
+        if program == "/usr/bin/lsinitrd" {
+            return Ok(CommandOutput {
+                exit_code: 0,
+                stdout: format!(
+                    "Image: /boot/initramfs-{ver}.img: 45M\n\
+                     ========================================================================\n\
+                     drwxr-xr-x   2 root     root            0 Oct 20 12:00 .\n\
+                     -rwxr-xr-x   1 root     root        56789 Oct 20 12:00 usr/sbin/fsck\n\
+                     -rw-r--r--   1 root     root       123456 Oct 20 12:00 usr/lib/modules/{ver}/kernel/fs/ext4/ext4.ko.xz\n\
+                     -rw-r--r--   1 root     root        65432 Oct 20 12:00 usr/lib/modules/{ver}/kernel/drivers/nvme/nvme.ko.zst\n"
+                ),
+                stderr: String::new(),
+            });
+        }
+        fs::write(&img_mock, b"rebuilt-dracut").expect("write dracut image");
+        Ok(ok_output())
+    }));
+    let op = OperationRegistry::with_privileged_offline_operations(mock)
+        .get("boot.initramfs.rebuild")
+        .expect("op");
+    let args = json!({ "kernel_version": ver });
+
+    let res = op.execute(&args, &h.ctx).await.expect("dracut execute");
+    assert!(res.summary.contains("(4 entries, 2 modules)"));
+    assert!(op.verify(&args, &h.ctx).await.expect("verify"));
 }
 
 #[tokio::test]
