@@ -938,3 +938,109 @@ async fn verify_operation_denies_mixed_owner_journal_entries() {
         assert_eq!(err.code, ErrorCode::PermissionDenied);
     }
 }
+
+#[tokio::test]
+async fn rejects_non_canonical_uuid_transaction_and_step_ids() {
+    let tmp = TempDir::new("non-canonical-uuid");
+    let (core, _cfg_root, _calls) = setup_live_core(&tmp);
+    let digest = format!("sha256:{}", "a".repeat(64));
+
+    let alice_token = authorize_one(&core, ":1.10", &digest, "file.backup_config").await;
+    let tx_uuid = Uuid::new_v4();
+    let tx_id = tx_uuid.to_string();
+    core.execute_operation(
+        ":1.10",
+        &ExecuteOperationRequest {
+            authorization_token: alice_token,
+            plan_digest: digest.clone(),
+            operation_id: "file.backup_config".to_owned(),
+            arguments: json!({ "config_id": "resolved_conf" }),
+            transaction_id: tx_id.clone(),
+            step_id: Uuid::new_v4().to_string(),
+        },
+    )
+    .await
+    .expect("alice backup executes with canonical tx_id");
+
+    let bob_exec_token = authorize_one(&core, ":1.20", &digest, "file.backup_config").await;
+    let bob_rb_token = authorize_one(&core, ":1.20", &digest, "file.restore_config_backup").await;
+
+    let non_canonical_forms = [
+        ("uppercase", tx_id.to_ascii_uppercase()),
+        ("simple", tx_uuid.simple().to_string()),
+        ("braced", tx_uuid.braced().to_string()),
+        ("urn", tx_uuid.urn().to_string()),
+    ];
+    for (label, variant) in &non_canonical_forms {
+        let exec_err = core
+            .execute_operation(
+                ":1.20",
+                &ExecuteOperationRequest {
+                    authorization_token: bob_exec_token.clone(),
+                    plan_digest: digest.clone(),
+                    operation_id: "file.backup_config".to_owned(),
+                    arguments: json!({ "config_id": "hosts" }),
+                    transaction_id: variant.clone(),
+                    step_id: Uuid::new_v4().to_string(),
+                },
+            )
+            .await
+            .expect_err(&format!("{label} tx_id must fail execute_operation"));
+        assert_eq!(exec_err.code, ErrorCode::InvalidArgument);
+
+        let verify_err = core
+            .verify_operation(
+                ":1.20",
+                &VerifyOperationRequest {
+                    transaction_id: variant.clone(),
+                    operation_id: "file.backup_config".to_owned(),
+                    arguments: json!({ "config_id": "resolved_conf" }),
+                },
+            )
+            .await
+            .expect_err(&format!("{label} tx_id must fail verify_operation"));
+        assert_eq!(verify_err.code, ErrorCode::InvalidArgument);
+
+        let rb_err = core
+            .rollback_operation(
+                ":1.20",
+                &RollbackOperationRequest {
+                    authorization_token: bob_rb_token.clone(),
+                    plan_digest: digest.clone(),
+                    transaction_id: variant.clone(),
+                    operation_id: "file.restore_config_backup".to_owned(),
+                    handle: json!({}),
+                },
+            )
+            .await
+            .expect_err(&format!("{label} tx_id must fail rollback_operation"));
+        assert_eq!(rb_err.code, ErrorCode::InvalidArgument);
+    }
+
+    let step_err = core
+        .execute_operation(
+            ":1.20",
+            &ExecuteOperationRequest {
+                authorization_token: bob_exec_token,
+                plan_digest: digest,
+                operation_id: "file.backup_config".to_owned(),
+                arguments: json!({ "config_id": "hosts" }),
+                transaction_id: Uuid::new_v4().to_string(),
+                step_id: Uuid::new_v4().to_string().to_ascii_uppercase(),
+            },
+        )
+        .await
+        .expect_err("non-canonical step_id must fail execute_operation");
+    assert_eq!(step_err.code, ErrorCode::InvalidArgument);
+
+    let entries = core.journal_entries();
+    assert!(
+        entries
+            .iter()
+            .filter(|e| e.transaction_id == tx_id)
+            .all(|e| e.owner_sender == ":1.10")
+    );
+    for (_, variant) in &non_canonical_forms {
+        assert!(!entries.iter().any(|e| e.transaction_id == *variant));
+    }
+}

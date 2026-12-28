@@ -1200,15 +1200,27 @@ pub use dbus_iface::AgentDbusInterface;
 pub type AuditEventRecord = AgentAuditEvent;
 
 fn parse_transaction_id(raw: &str) -> Result<RepairTransactionId, AppError> {
-    Uuid::parse_str(raw)
-        .map(RepairTransactionId)
-        .map_err(|_| agent_error(ErrorCode::InvalidArgument, "transaction_id must be a UUID."))
+    let uuid = Uuid::parse_str(raw)
+        .map_err(|_| agent_error(ErrorCode::InvalidArgument, "transaction_id must be a UUID."))?;
+    if uuid.to_string() != raw {
+        return Err(agent_error(
+            ErrorCode::InvalidArgument,
+            "transaction_id must be a canonical lowercase hyphenated UUID.",
+        ));
+    }
+    Ok(RepairTransactionId(uuid))
 }
 
 fn parse_step_id(raw: &str) -> Result<RepairStepId, AppError> {
-    Uuid::parse_str(raw)
-        .map(RepairStepId)
-        .map_err(|_| agent_error(ErrorCode::InvalidArgument, "step_id must be a UUID."))
+    let uuid = Uuid::parse_str(raw)
+        .map_err(|_| agent_error(ErrorCode::InvalidArgument, "step_id must be a UUID."))?;
+    if uuid.to_string() != raw {
+        return Err(agent_error(
+            ErrorCode::InvalidArgument,
+            "step_id must be a canonical lowercase hyphenated UUID.",
+        ));
+    }
+    Ok(RepairStepId(uuid))
 }
 
 fn validate_sender(bus_sender: &str) -> Result<(), AppError> {

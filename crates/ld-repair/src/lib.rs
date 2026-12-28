@@ -530,6 +530,16 @@ impl RepairEngine {
             if let Some(rollback) = &step.rollback {
                 self.registry
                     .validate_operation_call(&rollback.operation_id, &rollback.arguments)?;
+                if rollback.operation_id != step.operation_id
+                    && (!self.is_local_user_session_op(&step.operation_id)
+                        || !self.is_local_user_session_op(&rollback.operation_id))
+                {
+                    return Err(repair_error(
+                        ErrorCode::PlaybookInvalid,
+                        "Asymmetric agent rollback operations require separate rollback capability authorization.",
+                        "ld-repair",
+                    ));
+                }
             }
         }
 

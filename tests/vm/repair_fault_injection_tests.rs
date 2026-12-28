@@ -2093,3 +2093,55 @@ async fn remote_backup_delegation_invokes_file_backup_config_over_agent_client_a
     assert_eq!(bad_execs.len(), 1);
     assert_eq!(bad_execs[0].0, "file.backup_config");
 }
+
+#[tokio::test]
+async fn rejects_asymmetric_agent_rollback_before_authorization_or_execution() {
+    let agent = Arc::new(RecordingRemoteAgent::new(true));
+    let (_storage, engine, store) = setup_remote_env(agent.clone());
+
+    let mut pb = restart_playbook(RepairRisk::Low, false);
+    pb.operations = vec![PlaybookStep {
+        id: "backup_with_asymmetric_rollback".to_owned(),
+        operation_id: "file.backup_config".to_owned(),
+        arguments: json!({ "config_id": "resolved_conf" }),
+        timeout_seconds: 30,
+        preconditions: Vec::new(),
+        backup: BackupRequirement::None,
+        verify: None,
+        rollback: Some(StepRollback {
+            operation_id: "file.restore_config_backup".to_owned(),
+            arguments: json!({ "backup_id": Uuid::new_v4() }),
+        }),
+    }];
+    let pb = sign_playbook(pb, &store);
+
+    let err = engine
+        .execute_playbook(
+            &pb,
+            &default_platform(),
+            &approval_for(&pb, RepairRisk::Medium),
+            UnixMillis(NOW_MS),
+        )
+        .await
+        .expect_err("asymmetric agent rollback must fail closed");
+    assert_eq!(err.code, ErrorCode::PlaybookInvalid);
+    assert!(
+        err.message.contains("rollback capability authorization"),
+        "unexpected error message: {}",
+        err.message
+    );
+    assert!(
+        agent
+            .authorized_requests
+            .lock()
+            .expect("lock auth requests")
+            .is_empty()
+    );
+    assert!(
+        agent
+            .executed_requests
+            .lock()
+            .expect("lock exec requests")
+            .is_empty()
+    );
+}
