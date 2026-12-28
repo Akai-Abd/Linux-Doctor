@@ -12,10 +12,12 @@ fn build_qt() {
     use std::path::{Path, PathBuf};
 
     fn collect_qml_files(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
+        let entries = fs::read_dir(dir)
+            .unwrap_or_else(|err| panic!("failed to read QML directory {}: {err}", dir.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|err| {
+                panic!("failed to read directory entry in {}: {err}", dir.display())
+            });
             let path = entry.path();
             if path.is_dir() {
                 collect_qml_files(&path, out);
@@ -30,6 +32,10 @@ fn build_qt() {
 
     let mut qml_files = Vec::new();
     collect_qml_files(Path::new("qml"), &mut qml_files);
+    assert!(
+        !qml_files.is_empty(),
+        "no .qml files found under apps/desktop/qml/"
+    );
     qml_files.sort();
 
     let qml_paths: Vec<String> = qml_files

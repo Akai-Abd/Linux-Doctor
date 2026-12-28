@@ -232,6 +232,24 @@ pub(crate) fn apply_selected_finding(
     shell.finding_detail = detail;
 }
 
+/// Updates the active finding detail on a cached shell view model and serializes it to JSON.
+///
+/// Fails closed with a user-safe error if no snapshot is cached yet or serialization fails.
+pub(crate) fn apply_and_serialize_finding(
+    cached_shell: Option<&DesktopShellViewModel>,
+    detail: Option<FindingDetailViewModel>,
+) -> Result<(DesktopShellViewModel, String), String> {
+    let Some(mut shell) = cached_shell.cloned() else {
+        return Err(
+            "Cannot display finding detail before a diagnostic snapshot is loaded.".to_owned(),
+        );
+    };
+    apply_selected_finding(&mut shell, detail);
+    let json = serde_json::to_string(&shell)
+        .map_err(|_| "Failed to serialize updated finding detail snapshot.".to_owned())?;
+    Ok((shell, json))
+}
+
 /// Evaluates repair approval inputs strictly fail-closed without faking privileged execution.
 pub(crate) fn format_approval_outcome(
     review: Option<&RepairReviewViewModel>,
@@ -343,11 +361,18 @@ impl ffi::LinuxDoctorBridge {
         let id = finding_id.to_string();
         let trimmed = id.trim().to_owned();
         if trimmed.is_empty() {
-            if let Some(mut shell) = self.rust().cached_shell.clone() {
-                apply_selected_finding(&mut shell, None);
-                if let Ok(json) = serde_json::to_string(&shell) {
-                    self.as_mut().rust_mut().cached_shell = Some(shell);
-                    self.as_mut().set_shell_json(QString::from(json.as_str()));
+            if self.rust().cached_shell.is_some() {
+                match apply_and_serialize_finding(self.rust().cached_shell.as_ref(), None) {
+                    Ok((shell, json)) => {
+                        self.as_mut().rust_mut().cached_shell = Some(shell);
+                        self.as_mut().set_shell_json(QString::from(json.as_str()));
+                    }
+                    Err(err_msg) => {
+                        let qmsg = QString::from(err_msg.as_str());
+                        self.as_mut().set_status_message(qmsg.clone());
+                        self.as_mut().error_occurred(qmsg);
+                        return;
+                    }
                 }
             }
             self.as_mut()
@@ -368,21 +393,28 @@ impl ffi::LinuxDoctorBridge {
                 Ok(Some(detail)) => {
                     let _ = qt_thread.queue(move |mut qobject| {
                         let title = detail.header.title.clone();
-                        if let Some(mut shell) = qobject.rust().cached_shell.clone() {
-                            apply_selected_finding(&mut shell, Some(detail));
-                            if let Ok(json) = serde_json::to_string(&shell) {
+                        match apply_and_serialize_finding(
+                            qobject.rust().cached_shell.as_ref(),
+                            Some(detail),
+                        ) {
+                            Ok((shell, json)) => {
                                 qobject.as_mut().rust_mut().cached_shell = Some(shell);
                                 qobject
                                     .as_mut()
                                     .set_shell_json(QString::from(json.as_str()));
+                                qobject
+                                    .as_mut()
+                                    .set_current_page(QString::from("finding_detail"));
+                                qobject.as_mut().set_status_message(QString::from(
+                                    format!("Viewing finding: {title}").as_str(),
+                                ));
+                            }
+                            Err(err_msg) => {
+                                let qmsg = QString::from(err_msg.as_str());
+                                qobject.as_mut().set_status_message(qmsg.clone());
+                                qobject.as_mut().error_occurred(qmsg);
                             }
                         }
-                        qobject
-                            .as_mut()
-                            .set_current_page(QString::from("finding_detail"));
-                        qobject.as_mut().set_status_message(QString::from(
-                            format!("Viewing finding: {title}").as_str(),
-                        ));
                     });
                 }
                 Ok(None) => queue_error(
@@ -762,6 +794,48 @@ mod tests {
 
         apply_selected_finding(&mut shell, original.clone());
         assert_eq!(shell.finding_detail, original);
+    }
+
+    #[tokio::test]
+    async fn apply_and_serialize_finding_fails_when_snapshot_not_loaded() {
+        let err =
+            apply_and_serialize_finding(None, None).expect_err("expected error without cache");
+        assert!(err.contains("before a diagnostic snapshot is loaded"));
+
+        let root = TempRoot::new();
+        root.write("etc/os-release", "ID=ubuntu\nNAME=\"Ubuntu\"\n");
+        root.write("proc/sys/kernel/osrelease", "6.8.0\n");
+        root.write("proc/cpuinfo", "processor : 0\nmodel name : Test CPU\n");
+        root.write(
+            "proc/meminfo",
+            "MemTotal: 1000000 kB\nMemAvailable: 50000 kB\n",
+        );
+
+        let service = AppService::open_in_memory(root.0.clone(), "x86_64").unwrap();
+        let state = service
+            .run_profile_scan(ScanProfile::VerticalSlice, 5_000, None)
+            .await;
+        assert!(matches!(state, AsyncActionState::Success { .. }));
+        let snapshot = service.load_snapshot().await.unwrap();
+        let shell = DesktopShellViewModel::from_snapshot(&snapshot);
+        let detail = shell.finding_detail.clone();
+        assert!(detail.is_some());
+
+        let (updated, json) = apply_and_serialize_finding(Some(&shell), detail.clone())
+            .expect("expected serialized shell");
+        assert_eq!(updated.finding_detail, detail);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(parsed.get("finding_detail").is_some_and(|v| !v.is_null()));
+
+        let (cleared, cleared_json) =
+            apply_and_serialize_finding(Some(&updated), None).expect("expected cleared shell");
+        assert!(cleared.finding_detail.is_none());
+        let cleared_parsed: serde_json::Value = serde_json::from_str(&cleared_json).unwrap();
+        assert!(
+            cleared_parsed
+                .get("finding_detail")
+                .is_some_and(serde_json::Value::is_null)
+        );
     }
 
     #[test]
