@@ -1,21 +1,31 @@
 //! Bounded, read-only diagnostic evidence collectors for Linux Doctor.
 
+use crate::probe::{ProbeOutput, ProbeRequest, ProbeRunner, ProbeStatus};
 use async_trait::async_trait;
 use ld_domain::{
     AppError, DiagnosticCategory, ErrorCode, Evidence, EvidenceId, EvidenceSource, RedactionLevel,
     ScanId, ScanRequest, UnixMillis,
 };
-use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file};
-use serde_json::json;
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use ld_platform::read_bounded_file;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub mod audio;
+pub mod cpu_memory;
+pub mod hardware;
 pub mod probe;
+pub mod storage;
 pub mod system_collectors;
-pub use system_collectors::{
-    AudioCollector, GpuCollector, NetworkCollector, OsCollector, ServicesCollector,
-    StorageCollector,
+
+pub use audio::AudioCollector;
+pub use cpu_memory::{CpuInfo, CpuMemoryCollector, MemoryInfo, parse_cpuinfo, parse_meminfo};
+pub use hardware::HardwareCollector;
+pub use storage::{
+    FilesystemRepairPrecondition, StorageCollector, check_filesystem_repair_preconditions,
 };
+pub use system_collectors::{GpuCollector, NetworkCollector, OsCollector, ServicesCollector};
 
 /// Execution context passed to every collector run (TDD §3.2).
 #[derive(Debug, Clone)]
@@ -45,250 +55,83 @@ pub trait Collector: Send + Sync {
     ) -> Result<Vec<Evidence>, AppError>;
 }
 
-/// Parsed CPU summary from `/proc/cpuinfo`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CpuInfo {
-    /// Reported CPU model name, when present.
-    pub model: Option<String>,
-    /// Number of logical processors enumerated.
-    pub logical_cores: u32,
+pub(crate) enum DirEntries {
+    Ready(Vec<(String, PathBuf)>),
+    NotFound,
+    PermissionDenied,
+    Failed,
 }
 
-/// Parsed memory summary from `/proc/meminfo` (converted from KiB to bytes).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemoryInfo {
-    /// Total physical RAM in bytes.
-    pub total_bytes: u64,
-    /// Available memory estimate in bytes, when exposed by the kernel.
-    pub available_bytes: Option<u64>,
-    /// Total swap space in bytes, when present.
-    pub swap_total_bytes: Option<u64>,
-    /// Free swap space in bytes, when present.
-    pub swap_free_bytes: Option<u64>,
-}
-
-/// Parses bounded `/proc/cpuinfo` text across `x86_64` and `aarch64` layouts.
-///
-/// # Errors
-///
-/// Returns `AppError` with `CollectorFailed` if no processor entries are found.
-pub fn parse_cpuinfo(content: &str) -> Result<CpuInfo, AppError> {
-    let mut logical_cores: u32 = 0;
-    let mut model: Option<String> = None;
-
-    for raw_line in content.lines() {
-        let Some((raw_key, raw_value)) = raw_line.split_once(':') else {
-            continue;
-        };
-        let key = raw_key.trim();
-        let value = raw_value.trim();
-        if key == "processor" {
-            logical_cores = logical_cores.saturating_add(1);
-        } else if model.is_none()
-            && matches!(key, "model name" | "Model" | "Hardware")
-            && !value.is_empty()
-        {
-            model = Some(value.to_owned());
+pub(crate) fn read_dir_sorted(dir: &Path, max_entries: usize) -> DirEntries {
+    let entries = match fs::read_dir(dir) {
+        Ok(iter) => iter,
+        Err(err) if err.kind() == ErrorKind::NotFound => return DirEntries::NotFound,
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            return DirEntries::PermissionDenied;
         }
-    }
-
-    if logical_cores == 0 {
-        return Err(collector_error(
-            ErrorCode::CollectorFailed,
-            "No logical CPU entries could be parsed from /proc/cpuinfo.",
-            false,
-        ));
-    }
-
-    Ok(CpuInfo {
-        model,
-        logical_cores,
-    })
-}
-
-/// Parses bounded `/proc/meminfo` text using checked `KiB -> bytes` arithmetic.
-///
-/// # Errors
-///
-/// Returns `AppError` with `CollectorFailed` if `MemTotal` is absent or malformed.
-pub fn parse_meminfo(content: &str) -> Result<MemoryInfo, AppError> {
-    let mut total_bytes = None;
-    let mut available_bytes = None;
-    let mut swap_total_bytes = None;
-    let mut swap_free_bytes = None;
-
-    for raw_line in content.lines() {
-        let Some((raw_key, raw_value)) = raw_line.split_once(':') else {
-            continue;
-        };
-        let key = raw_key.trim();
-        let parsed = parse_kib_to_bytes(raw_value.trim());
-        match key {
-            "MemTotal" => total_bytes = parsed,
-            "MemAvailable" => available_bytes = parsed,
-            "SwapTotal" => swap_total_bytes = parsed,
-            "SwapFree" => swap_free_bytes = parsed,
-            _ => {}
-        }
-    }
-
-    let Some(total_bytes) = total_bytes else {
-        return Err(collector_error(
-            ErrorCode::CollectorFailed,
-            "Required MemTotal value could not be parsed from /proc/meminfo.",
-            false,
-        ));
+        Err(_) => return DirEntries::Failed,
     };
 
-    Ok(MemoryInfo {
-        total_bytes,
-        available_bytes,
-        swap_total_bytes,
-        swap_free_bytes,
-    })
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        out.push((name, entry.path()));
+    }
+    out.sort_by(|left, right| left.0.cmp(&right.0));
+    out.truncate(max_entries);
+    DirEntries::Ready(out)
 }
 
-/// Read-only collector gathering bounded CPU model and memory observations from `procfs`.
-#[derive(Debug, Clone)]
-pub struct CpuMemoryCollector {
-    root: PathBuf,
-    max_file_bytes: usize,
-}
-
-impl CpuMemoryCollector {
-    /// Creates a collector reading from the live host root (`/`).
-    pub fn new() -> Self {
-        Self::with_root("/", DEFAULT_MAX_FILE_BYTES)
-    }
-
-    /// Creates a collector reading from a custom root directory for fixture tests.
-    pub fn with_root(root: impl Into<PathBuf>, max_file_bytes: usize) -> Self {
-        Self {
-            root: root.into(),
-            max_file_bytes,
+pub(crate) fn read_optional_trimmed(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<String>, AppError> {
+    match read_bounded_file(path, max_bytes) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
         }
-    }
-
-    fn collect_blocking(&self, scan_id: ScanId) -> Result<Vec<Evidence>, AppError> {
-        let cpu_raw = read_bounded_file(&self.root.join("proc/cpuinfo"), self.max_file_bytes)?;
-        let mem_raw = read_bounded_file(&self.root.join("proc/meminfo"), self.max_file_bytes)?;
-
-        let cpu = parse_cpuinfo(&cpu_raw)?;
-        let mem = parse_meminfo(&mem_raw)?;
-        let observed_at = now_unix_millis();
-
-        let mut records = Vec::with_capacity(6);
-        if let Some(model) = cpu.model {
-            records.push(make_evidence(
-                scan_id,
-                "cpu.model",
-                json!(model),
-                None,
-                observed_at,
-            ));
-        }
-        records.push(make_evidence(
-            scan_id,
-            "cpu.logical_cores",
-            json!(cpu.logical_cores),
-            None,
-            observed_at,
-        ));
-        records.push(make_evidence(
-            scan_id,
-            "memory.total_bytes",
-            json!(mem.total_bytes),
-            Some("bytes"),
-            observed_at,
-        ));
-        if let Some(available) = mem.available_bytes {
-            records.push(make_evidence(
-                scan_id,
-                "memory.available_bytes",
-                json!(available),
-                Some("bytes"),
-                observed_at,
-            ));
-        }
-        if let Some(swap_total) = mem.swap_total_bytes {
-            records.push(make_evidence(
-                scan_id,
-                "memory.swap_total_bytes",
-                json!(swap_total),
-                Some("bytes"),
-                observed_at,
-            ));
-        }
-        if let Some(swap_free) = mem.swap_free_bytes {
-            records.push(make_evidence(
-                scan_id,
-                "memory.swap_free_bytes",
-                json!(swap_free),
-                Some("bytes"),
-                observed_at,
-            ));
-        }
-
-        Ok(records)
+        Err(err) if err.code == ErrorCode::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
-impl Default for CpuMemoryCollector {
-    fn default() -> Self {
-        Self::new()
+pub(crate) async fn run_probe_bounded(
+    runner: &dyn ProbeRunner,
+    mut request: ProbeRequest,
+    started: Instant,
+    timeout_ms: u64,
+) -> ProbeOutput {
+    let remaining = Duration::from_millis(timeout_ms).saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return ProbeOutput {
+            status: ProbeStatus::TimedOut,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            duration_ms: 0,
+            tool_version: None,
+            reason: Some("Collector timeout budget exhausted before probe execution.".to_owned()),
+        };
     }
-}
-
-#[async_trait]
-impl Collector for CpuMemoryCollector {
-    fn id(&self) -> &'static str {
-        "system.cpu_memory"
-    }
-
-    fn category(&self) -> DiagnosticCategory {
-        DiagnosticCategory::CpuMemory
-    }
-
-    async fn collect(
-        &self,
-        _request: &ScanRequest,
-        context: &CollectorContext,
-    ) -> Result<Vec<Evidence>, AppError> {
-        if context.timeout_ms == 0 {
-            return Err(collector_error(
-                ErrorCode::InvalidArgument,
-                "Collector timeout must be greater than zero milliseconds.",
-                false,
-            ));
-        }
-
-        let collector = self.clone();
-        let scan_id = context.scan_id;
-        let deadline = Duration::from_millis(context.timeout_ms);
-
-        let result =
-            tokio::time::timeout(deadline, async move { collector.collect_blocking(scan_id) })
-                .await;
-
-        result.unwrap_or_else(|_| {
-            Err(collector_error(
-                ErrorCode::OperationTimeout,
-                "CPU and memory collection exceeded its timeout budget.",
-                true,
-            ))
+    request.timeout = request.timeout.min(remaining);
+    tokio::time::timeout(remaining, runner.run(request))
+        .await
+        .unwrap_or_else(|_| ProbeOutput {
+            status: ProbeStatus::TimedOut,
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            duration_ms: u64::try_from(remaining.as_millis()).unwrap_or(u64::MAX),
+            tool_version: None,
+            reason: Some("Collector timeout budget expired while waiting for probe.".to_owned()),
         })
-    }
-}
-
-fn parse_kib_to_bytes(raw_value: &str) -> Option<u64> {
-    let mut parts = raw_value.split_whitespace();
-    let number = parts.next()?.parse::<u64>().ok()?;
-    let unit = parts.next();
-    match unit {
-        Some("kB" | "KiB") | None => number.checked_mul(1024),
-        Some("B") => Some(number),
-        Some(_) => None,
-    }
 }
 
 pub(crate) fn make_evidence_with_source(
@@ -311,24 +154,6 @@ pub(crate) fn make_evidence_with_source(
         source,
         redaction: RedactionLevel::Public,
     }
-}
-
-fn make_evidence(
-    scan_id: ScanId,
-    key: &str,
-    value: serde_json::Value,
-    unit: Option<&str>,
-    observed_at: UnixMillis,
-) -> Evidence {
-    make_evidence_with_source(
-        scan_id,
-        "system.cpu_memory",
-        key,
-        value,
-        unit,
-        observed_at,
-        EvidenceSource::Procfs,
-    )
 }
 
 pub(crate) fn now_unix_millis() -> UnixMillis {

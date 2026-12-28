@@ -14,7 +14,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-async fn run_bounded<F>(timeout_ms: u64, task: F) -> Result<Vec<Evidence>, AppError>
+pub use crate::audio::AudioCollector;
+pub use crate::storage::StorageCollector;
+
+pub(crate) async fn run_bounded<F>(timeout_ms: u64, task: F) -> Result<Vec<Evidence>, AppError>
 where
     F: FnOnce() -> Result<Vec<Evidence>, AppError> + Send + 'static,
 {
@@ -170,93 +173,6 @@ impl Collector for OsCollector {
     }
 }
 
-/// Collects read-only mount inventory from `/proc/mounts` (never modifies filesystems).
-#[derive(Debug, Clone)]
-pub struct StorageCollector {
-    root: PathBuf,
-    max_file_bytes: usize,
-}
-impl StorageCollector {
-    /// Creates a collector targeting `/`.
-    pub fn new() -> Self {
-        Self::with_root("/", DEFAULT_MAX_FILE_BYTES)
-    }
-    /// Creates a collector targeting a fixture root.
-    pub fn with_root(root: impl Into<PathBuf>, max_file_bytes: usize) -> Self {
-        Self {
-            root: root.into(),
-            max_file_bytes,
-        }
-    }
-}
-impl Default for StorageCollector {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-#[async_trait]
-impl Collector for StorageCollector {
-    fn id(&self) -> &'static str {
-        "system.storage"
-    }
-    fn category(&self) -> DiagnosticCategory {
-        DiagnosticCategory::Storage
-    }
-    async fn collect(
-        &self,
-        _req: &ScanRequest,
-        ctx: &CollectorContext,
-    ) -> Result<Vec<Evidence>, AppError> {
-        let root = self.root.clone();
-        let max_bytes = self.max_file_bytes;
-        let scan_id = ctx.scan_id;
-        run_bounded(ctx.timeout_ms, move || {
-            let raw = read_bounded_file(&root.join("proc/mounts"), max_bytes)?;
-            let mut mount_count: u64 = 0;
-            let mut readonly_mounts: Vec<String> = Vec::new();
-            for line in raw.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() < 4 {
-                    continue;
-                }
-                let (mountpoint, fstype, opts) = (parts[1], parts[2], parts[3]);
-                mount_count += 1;
-                if matches!(
-                    fstype,
-                    "proc" | "sysfs" | "tmpfs" | "squashfs" | "devtmpfs" | "cgroup2" | "overlay"
-                ) {
-                    continue;
-                }
-                if opts.split(',').any(|o| o == "ro") {
-                    readonly_mounts.push(mountpoint.to_owned());
-                }
-            }
-            let ts = now_unix_millis();
-            Ok(vec![
-                make_evidence_with_source(
-                    scan_id,
-                    "system.storage",
-                    "storage.mount_count",
-                    json!(mount_count),
-                    None,
-                    ts,
-                    EvidenceSource::Procfs,
-                ),
-                make_evidence_with_source(
-                    scan_id,
-                    "system.storage",
-                    "storage.readonly_mounts",
-                    json!(readonly_mounts),
-                    None,
-                    ts,
-                    EvidenceSource::Procfs,
-                ),
-            ])
-        })
-        .await
-    }
-}
-
 /// Collects init-system marker state read-only.
 #[derive(Debug, Clone)]
 pub struct ServicesCollector {
@@ -307,75 +223,6 @@ impl Collector for ServicesCollector {
         })
         .await
     }
-}
-
-/// Collects ALSA card count from `/proc/asound/cards` (never claims audible output verified).
-#[derive(Debug, Clone)]
-pub struct AudioCollector {
-    root: PathBuf,
-    max_file_bytes: usize,
-}
-impl AudioCollector {
-    /// Creates a collector targeting `/`.
-    pub fn new() -> Self {
-        Self::with_root("/", DEFAULT_MAX_FILE_BYTES)
-    }
-    /// Creates a collector targeting a fixture root.
-    pub fn with_root(root: impl Into<PathBuf>, max_file_bytes: usize) -> Self {
-        Self {
-            root: root.into(),
-            max_file_bytes,
-        }
-    }
-}
-impl Default for AudioCollector {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-#[async_trait]
-impl Collector for AudioCollector {
-    fn id(&self) -> &'static str {
-        "system.audio"
-    }
-    fn category(&self) -> DiagnosticCategory {
-        DiagnosticCategory::Audio
-    }
-    async fn collect(
-        &self,
-        _req: &ScanRequest,
-        ctx: &CollectorContext,
-    ) -> Result<Vec<Evidence>, AppError> {
-        let root = self.root.clone();
-        let max_bytes = self.max_file_bytes;
-        let scan_id = ctx.scan_id;
-        run_bounded(ctx.timeout_ms, move || {
-            let raw = read_bounded_file(&root.join("proc/asound/cards"), max_bytes)?;
-            let count = raw.lines().filter(|l| is_alsa_card_header(l)).count();
-            let ts = now_unix_millis();
-            Ok(vec![make_evidence_with_source(
-                scan_id,
-                "system.audio",
-                "audio.alsa_cards_count",
-                json!(count),
-                None,
-                ts,
-                EvidenceSource::Procfs,
-            )])
-        })
-        .await
-    }
-}
-
-fn is_alsa_card_header(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
-        return false;
-    }
-    let after_digits = &trimmed[digits..];
-    let after_ws = after_digits.trim_start();
-    after_ws.len() < after_digits.len() && after_ws.starts_with('[')
 }
 
 /// Collects bound GPU drivers and unbound card counts from `/sys/class/drm/card*/device/uevent`.
