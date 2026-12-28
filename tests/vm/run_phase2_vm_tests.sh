@@ -275,6 +275,7 @@ for probe_id in ("dpkg.audit", "dpkg_query.status", "apt_cache.policy", "apt_get
     status = pkg["probe_statuses"][probe_id]["status"]
     assert status == "ok", f"P1 {probe_id} status={status!r}, expected 'ok'"
 assert pkg["preview_supported"] is True, f"P1 preview_supported={pkg['preview_supported']!r}"
+assert pkg["preview_limitations"] == [], f"P1 preview_limitations={pkg['preview_limitations']!r}"
 
 svc = data["services"]
 assert svc["failed_units_status"] == "available", f"P1 failed_units_status={svc['failed_units_status']!r}"
@@ -290,7 +291,8 @@ print(
     f"P1_ASSERT ok: smart_status={sto['smart_status']} "
     f"journal_status={svc['journal_status']} "
     f"disabled_units_count={svc['disabled_units_count']} "
-    f"preview_would_upgrade_count={pkg['preview_would_upgrade_count']}"
+    f"preview_would_upgrade_count={pkg['preview_would_upgrade_count']} "
+    f"preview_limitations={pkg['preview_limitations']}"
 )
 PY_P1
 
@@ -385,10 +387,14 @@ for name, data in (("p2-en-unpriv", unpriv), ("p2-en-root", root)):
         status = pkg["probe_statuses"][probe_id]["status"]
         assert status == "ok", f"{name} {probe_id} status={status!r}, expected 'ok'"
     assert pkg["preview_supported"] is True, f"{name} preview_supported={pkg['preview_supported']!r}"
+    assert pkg["preview_limitations"] == [], f"{name} preview_limitations={pkg['preview_limitations']!r}"
 
     sto = data["storage"]
     smart_probes = sorted(k for k in sto["probes"] if k.startswith("storage.smart."))
     assert smart_probes, f"{name} expected storage.smart.* probe, got probes={sorted(sto['probes'])}"
+    assert not any(p.startswith(("storage.smart.fd", "storage.smart.sr")) for p in smart_probes), (
+        f"{name} unexpectedly probed floppy/optical device: smart_probes={smart_probes}"
+    )
     assert sto["smart_status"] != "hardware_failure", (
         f"{name} FALSE POSITIVE hardware_failure on virtual disk! smart_devices={sto['smart_devices']}"
     )
@@ -418,13 +424,18 @@ if root["services"]["journal_warnings_count"] is not None:
 
 print(
     "P2_ASSERT ok: "
+    f"unpriv_preview_would_upgrade_count={unpriv['packages']['preview_would_upgrade_count']} "
+    f"unpriv_preview_limitations={unpriv['packages']['preview_limitations']} "
+    f"root_preview_would_upgrade_count={root['packages']['preview_would_upgrade_count']} "
+    f"root_preview_limitations={root['packages']['preview_limitations']} "
     f"unpriv_journal={unpriv['services']['journal_status']} "
     f"root_journal={root['services']['journal_status']} "
     f"root_journal_warnings_count={root['services']['journal_warnings_count']} "
     f"root_journal_redaction={root['services']['journal_warnings_redaction']} "
     f"unpriv_smart={unpriv['storage']['smart_status']} "
     f"root_smart={root['storage']['smart_status']} "
-    f"smart_probes={sorted(k for k in root['storage']['probes'] if k.startswith('storage.smart.'))}"
+    f"unpriv_smart_probes={sorted(k for k in unpriv['storage']['probes'] if k.startswith('storage.smart.'))} "
+    f"root_smart_probes={sorted(k for k in root['storage']['probes'] if k.startswith('storage.smart.'))}"
 )
 PY_P2
 
@@ -434,7 +445,7 @@ import os, subprocess, sys
 
 commands = [
     ["apt-get", "-s", "--no-download", "check"],
-    ["apt-get", "-s", "--no-download", "upgrade"],
+    ["apt-get", "-s", "upgrade"],
     ["apt-get", "--help"],
     ["dpkg", "--audit"],
     ["dpkg", "--help"],
@@ -516,6 +527,7 @@ def assert_pair_equal(pair_name, en_data, de_data):
         "preview_supported",
         "preview_would_upgrade_count",
         "preview_would_remove_count",
+        "preview_limitations",
     ):
         assert en_pkg[key] == de_pkg[key], f"{pair_name} packages.{key} mismatch: {en_pkg[key]!r} != {de_pkg[key]!r}"
 
