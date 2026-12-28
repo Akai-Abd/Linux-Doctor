@@ -1,0 +1,7 @@
+# Rust 1.95+ bundles rust-lld and passes `-fuse-ld=lld` by default on
+# x86_64-unknown-linux-gnu. Explicitly declaring `-fuse-ld=lld` here prevents
+# `qt-build-utils` 0.10 from overriding it with GNU `ld.gold` on Ubuntu 24.04
+# (where `binutils` ships `ld.gold`), which fails to resolve `cxx_qt_init_crate_*`
+# symbols across `--whole-archive` boundaries.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]
