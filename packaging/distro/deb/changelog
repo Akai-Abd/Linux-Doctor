@@ -1,3 +1,13 @@
+linux-doctor (0.1.0-2) unstable; urgency=medium
+
+  * Wire native Qt 6/QML desktop build (--features ld-desktop/qt) into
+    Debian/Ubuntu packaging with qt6-base-dev and qt6-declarative-dev
+    Build-Depends and QML runtime dependencies.
+  * Ship freedesktop desktop entry (org.linuxdoctor.Desktop.desktop) and
+    scalable SVG icon (org.linuxdoctor.Desktop.svg).
+
+ -- Abdurrahman <maintainers@linuxdoctor.invalid>  Tue, 29 Dec 2026 00:00:00 +0000
+
 linux-doctor (0.1.0-1) unstable; urgency=medium
 
   * Initial split packaging for linux-doctor-agent (hardened systemd unit,
