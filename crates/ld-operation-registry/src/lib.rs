@@ -151,7 +151,10 @@ pub trait HostExecutor: Send + Sync {
         timeout: Duration,
     ) -> Result<CommandOutput, AppError>;
 
-    /// Executes an allowlisted fixed binary with a caller-specified stdout/stderr cap.
+    /// Executes an allowlisted fixed binary with a caller-specified raw stdout/stderr cap.
+    ///
+    /// Implementations enforcing the raw limit return `OperationFailed` if raw stdout exceeds
+    /// `max_output_bytes` (checked before UTF-8 lossy conversion and redaction).
     async fn run_with_output_limit(
         &self,
         program: &'static str,
@@ -168,24 +171,14 @@ pub trait HostExecutor: Send + Sync {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DirectHostExecutor;
 
-#[async_trait]
-impl HostExecutor for DirectHostExecutor {
-    async fn run(
-        &self,
-        program: &'static str,
-        args: &[String],
-        timeout: Duration,
-    ) -> Result<CommandOutput, AppError> {
-        self.run_with_output_limit(program, args, timeout, MAX_COMMAND_OUTPUT_BYTES)
-            .await
-    }
-
-    async fn run_with_output_limit(
+impl DirectHostExecutor {
+    async fn run_with_limit_impl(
         &self,
         program: &'static str,
         args: &[String],
         timeout: Duration,
         max_output_bytes: u64,
+        fail_on_stdout_overflow: bool,
     ) -> Result<CommandOutput, AppError> {
         if !ALLOWED_BINARIES.contains(&program) {
             return Err(op_error(
@@ -196,10 +189,40 @@ impl HostExecutor for DirectHostExecutor {
         let limit = max_output_bytes.clamp(1, MAX_INSPECTION_OUTPUT_BYTES);
         let owned_args = args.to_vec();
         tokio::task::spawn_blocking(move || {
-            run_direct_blocking(program, &owned_args, timeout, limit)
+            run_direct_blocking(
+                program,
+                &owned_args,
+                timeout,
+                limit,
+                fail_on_stdout_overflow,
+            )
         })
         .await
         .map_err(|_| op_error(ErrorCode::OperationFailed, "Command worker task panicked."))?
+    }
+}
+
+#[async_trait]
+impl HostExecutor for DirectHostExecutor {
+    async fn run(
+        &self,
+        program: &'static str,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<CommandOutput, AppError> {
+        self.run_with_limit_impl(program, args, timeout, MAX_COMMAND_OUTPUT_BYTES, false)
+            .await
+    }
+
+    async fn run_with_output_limit(
+        &self,
+        program: &'static str,
+        args: &[String],
+        timeout: Duration,
+        max_output_bytes: u64,
+    ) -> Result<CommandOutput, AppError> {
+        self.run_with_limit_impl(program, args, timeout, max_output_bytes, true)
+            .await
     }
 }
 
@@ -208,6 +231,7 @@ fn run_direct_blocking(
     args: &[String],
     timeout: Duration,
     max_output_bytes: u64,
+    fail_on_stdout_overflow: bool,
 ) -> Result<CommandOutput, AppError> {
     let mut child = Command::new(program)
         .args(args)
@@ -255,8 +279,8 @@ fn run_direct_blocking(
         }
     };
 
-    let stdout = join_bounded_reader(stdout_reader);
-    let stderr = join_bounded_reader(stderr_reader);
+    let stdout = finalize_stdout(join_bounded_reader(stdout_reader), fail_on_stdout_overflow)?;
+    let stderr = join_bounded_reader(stderr_reader).text;
     Ok(CommandOutput {
         exit_code: status.code().unwrap_or(-1),
         stdout,
@@ -264,24 +288,56 @@ fn run_direct_blocking(
     })
 }
 
+struct BoundedReadOutput {
+    text: String,
+    truncated: bool,
+}
+
+fn finalize_stdout(
+    output: BoundedReadOutput,
+    fail_on_stdout_overflow: bool,
+) -> Result<String, AppError> {
+    if fail_on_stdout_overflow && output.truncated {
+        return Err(op_error(
+            ErrorCode::OperationFailed,
+            "Command output exceeded maximum inspection limit.",
+        ));
+    }
+    Ok(output.text)
+}
+
 fn spawn_bounded_reader<R: Read + Send + 'static>(
     reader: Option<R>,
     max_output_bytes: u64,
 ) -> (
     std::thread::JoinHandle<()>,
-    std::sync::mpsc::Receiver<String>,
+    std::sync::mpsc::Receiver<BoundedReadOutput>,
 ) {
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let handle = std::thread::spawn(move || {
         let Some(mut r) = reader else {
-            let _ = tx.send(String::new());
+            let _ = tx.send(BoundedReadOutput {
+                text: String::new(),
+                truncated: false,
+            });
             return;
         };
         let mut buf = Vec::new();
-        let _ = r.by_ref().take(max_output_bytes).read_to_end(&mut buf);
-        // Drain excess bytes so the child never deadlocks on a full pipe buffer.
-        let _ = io::copy(&mut r, &mut io::sink());
-        let _ = tx.send(redact_text(&String::from_utf8_lossy(&buf)).0);
+        let _ = r
+            .by_ref()
+            .take(max_output_bytes.saturating_add(1))
+            .read_to_end(&mut buf);
+        let truncated = u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_output_bytes;
+        if truncated {
+            let cap = usize::try_from(max_output_bytes).unwrap_or(usize::MAX);
+            buf.truncate(cap);
+            // Drain excess bytes so the child never deadlocks on a full pipe buffer.
+            let _ = io::copy(&mut r, &mut io::sink());
+        }
+        let _ = tx.send(BoundedReadOutput {
+            text: redact_text(&String::from_utf8_lossy(&buf)).0,
+            truncated,
+        });
     });
     (handle, rx)
 }
@@ -289,11 +345,14 @@ fn spawn_bounded_reader<R: Read + Send + 'static>(
 fn join_bounded_reader(
     reader: (
         std::thread::JoinHandle<()>,
-        std::sync::mpsc::Receiver<String>,
+        std::sync::mpsc::Receiver<BoundedReadOutput>,
     ),
-) -> String {
+) -> BoundedReadOutput {
     let _ = reader.0.join();
-    reader.1.try_recv().unwrap_or_default()
+    reader.1.try_recv().unwrap_or(BoundedReadOutput {
+        text: String::new(),
+        truncated: false,
+    })
 }
 
 /// Trait implemented by every compiled, allowlisted repair operation (`ADR-003`).
@@ -1693,16 +1752,59 @@ mod tests {
             Some(io::Cursor::new(payload.clone())),
             MAX_INSPECTION_OUTPUT_BYTES,
         ));
-        assert_eq!(full.len(), payload_len);
+        assert!(!full.truncated);
+        assert_eq!(full.text.len(), payload_len);
 
         let capped = join_bounded_reader(spawn_bounded_reader(
             Some(io::Cursor::new(payload)),
             MAX_COMMAND_OUTPUT_BYTES,
         ));
+        assert!(capped.truncated);
         assert_eq!(
-            capped.len(),
+            capped.text.len(),
             usize::try_from(MAX_COMMAND_OUTPUT_BYTES).expect("fits usize")
         );
+        // Default `run()` path does not error on truncation; `run_with_output_limit()` does.
+        let capped_len = capped.text.len();
+        assert_eq!(
+            finalize_stdout(capped, false)
+                .expect("default run allows cap")
+                .len(),
+            capped_len
+        );
+    }
+
+    #[test]
+    fn spawn_bounded_reader_checks_raw_overflow_before_redaction_and_utf8_expansion() {
+        // Length-shrinking redaction must NOT bypass raw stdout overflow detection.
+        let raw_secret = format!("token={}", "a".repeat(80));
+        let limit = u64::try_from(raw_secret.len() - 1).expect("fits u64");
+        let redacted_overflow = join_bounded_reader(spawn_bounded_reader(
+            Some(io::Cursor::new(raw_secret.into_bytes())),
+            limit,
+        ));
+        assert!(redacted_overflow.truncated);
+        assert!(
+            u64::try_from(redacted_overflow.text.len()).expect("fits u64") < limit,
+            "redaction shrunk text below limit"
+        );
+        let err = finalize_stdout(redacted_overflow, true)
+            .expect_err("raw overflow must fail closed even after shrinking redaction");
+        assert_eq!(err.code, ErrorCode::OperationFailed);
+
+        // Invalid UTF-8 bytes expanded to 3-byte U+FFFD must NOT false-positive under raw limit.
+        let invalid_utf8 = vec![0xff_u8; 50];
+        let utf8_limit = 64_u64;
+        let expanded_ok = join_bounded_reader(spawn_bounded_reader(
+            Some(io::Cursor::new(invalid_utf8)),
+            utf8_limit,
+        ));
+        assert!(!expanded_ok.truncated);
+        assert!(
+            u64::try_from(expanded_ok.text.len()).expect("fits u64") > utf8_limit,
+            "lossy UTF-8 expanded text past raw byte limit"
+        );
+        assert!(finalize_stdout(expanded_ok, true).is_ok());
     }
 
     #[tokio::test]

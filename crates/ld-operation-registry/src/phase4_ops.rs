@@ -1078,6 +1078,21 @@ fn parse_initramfs_listing(
     summary
 }
 
+fn ensure_inspector_available(
+    root: &Path,
+    backend: InitramfsBackend,
+) -> Result<&'static str, AppError> {
+    let inspector = inspector_program(backend);
+    let inspector_path = root.join(inspector.trim_start_matches('/'));
+    if !inspector_path.is_file() {
+        return Err(op_error(
+            ErrorCode::CapabilityUnavailable,
+            "Required initramfs inspection tool is unavailable.",
+        ));
+    }
+    Ok(inspector)
+}
+
 async fn inspect_initramfs_archive(
     executor: &dyn HostExecutor,
     backend: InitramfsBackend,
@@ -1097,14 +1112,7 @@ async fn inspect_initramfs_archive(
         }
     }
 
-    let inspector = inspector_program(backend);
-    let inspector_path = root.join(inspector.trim_start_matches('/'));
-    if !inspector_path.is_file() {
-        return Err(op_error(
-            ErrorCode::CapabilityUnavailable,
-            "Required initramfs inspection tool is unavailable.",
-        ));
-    }
+    let inspector = ensure_inspector_available(root, backend)?;
 
     let inspect_timeout =
         remaining_timeout.min(Duration::from_secs(INITRAMFS_INSPECT_TIMEOUT_SECS));
@@ -1128,12 +1136,6 @@ async fn inspect_initramfs_archive(
         return Err(op_error(
             ErrorCode::OperationFailed,
             "Initramfs archive inspection failed.",
-        ));
-    }
-    if u64::try_from(output.stdout.len()).unwrap_or(u64::MAX) >= MAX_INITRAMFS_LISTING_BYTES {
-        return Err(op_error(
-            ErrorCode::OperationFailed,
-            "Initramfs archive listing exceeded inspection limit.",
         ));
     }
 
@@ -1341,6 +1343,8 @@ impl RepairOperation for BootInitramfsRebuildOp {
                 "Config root is not configured.",
             )
         })?;
+        // Fail fast before backing up or mutating /boot when inspection cannot run.
+        let _ = ensure_inspector_available(root, prepared.plan.backend)?;
 
         let resource_id = format!("initramfs:{kernel_version}");
         let prior_backup = if prepared.has_prior {

@@ -926,6 +926,7 @@ async fn initramfs_rebuild_validation_failures_restore_and_symlink_guards() {
     let h = TestHarness::new("initramfs-fail");
     h.write_ubuntu_os_release();
     h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h.write_file("usr/bin/lsinitramfs", b"", 0o755);
     h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
     h.write_file(&format!("boot/initrd.img-{ver}"), b"good-initrd", 0o644);
 
@@ -982,6 +983,7 @@ async fn initramfs_rebuild_auto_restores_when_executor_clobbers_before_failing()
     let h1 = TestHarness::new("initramfs-nonzero-clobber");
     h1.write_ubuntu_os_release();
     h1.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h1.write_file("usr/bin/lsinitramfs", b"", 0o755);
     h1.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
     let img1 = h1.write_file(&format!("boot/initrd.img-{ver}"), b"orig-nonzero", 0o644);
     let img1_mock = img1.clone();
@@ -1010,6 +1012,7 @@ async fn initramfs_rebuild_auto_restores_when_executor_clobbers_before_failing()
     let h2 = TestHarness::new("initramfs-timeout-clobber");
     h2.write_ubuntu_os_release();
     h2.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h2.write_file("usr/bin/lsinitramfs", b"", 0o755);
     h2.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
     let img2 = h2.write_file(&format!("boot/initrd.img-{ver}"), b"orig-timeout", 0o644);
     let img2_mock = img2.clone();
@@ -1200,6 +1203,7 @@ async fn initramfs_rebuild_auto_restores_partial_corrupt_non_empty_output_on_fai
     let h = TestHarness::new("initramfs-partial-corrupt");
     h.write_ubuntu_os_release();
     h.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h.write_file("usr/bin/lsinitramfs", b"", 0o755);
     h.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
     let img = h.write_file(
         &format!("boot/initrd.img-{ver}"),
@@ -1329,14 +1333,13 @@ async fn initramfs_rebuild_fails_closed_on_truncated_lsinitramfs_listing() {
     let img_mock = img.clone();
     let mock = Arc::new(MockExecutor::new(move |program, _args| {
         if program == "/usr/bin/lsinitramfs" {
-            let mut stdout = valid_lsinitramfs_output(ver);
-            stdout.push_str(
-                &"a".repeat(usize::try_from(MAX_LISTING_LIMIT).expect("fits usize") - stdout.len()),
-            );
-            return Ok(CommandOutput {
-                exit_code: 0,
-                stdout,
-                stderr: String::new(),
+            return Err(AppError {
+                code: ErrorCode::OperationFailed,
+                message: "Command output exceeded maximum inspection limit.".to_owned(),
+                retryable: false,
+                user_action: None,
+                correlation_id: "test".to_owned(),
+                details: None,
             });
         }
         fs::write(&img_mock, b"rebuilt-oversized-listing").expect("write rebuilt");
@@ -1349,11 +1352,47 @@ async fn initramfs_rebuild_fails_closed_on_truncated_lsinitramfs_listing() {
     let err = op
         .execute(&json!({ "kernel_version": ver }), &h.ctx)
         .await
-        .expect_err("truncated listing must fail closed");
+        .expect_err("raw stdout overflow must fail closed");
     assert_eq!(err.code, ErrorCode::OperationFailed);
     let details = err.details.expect("details present");
     assert_eq!(details["restored_prior"], json!(true));
     assert_eq!(fs::read(&img).expect("restored image"), b"good-initrd");
+
+    // Valid listing whose lossy UTF-8 expansion exceeds 16 MiB must NOT false-positive.
+    let h2 = TestHarness::new("initramfs-utf8-expanded-listing");
+    h2.write_ubuntu_os_release();
+    h2.write_file("usr/sbin/update-initramfs", b"", 0o755);
+    h2.write_file("usr/bin/lsinitramfs", b"", 0o755);
+    h2.write_file(&format!("boot/vmlinuz-{ver}"), b"kernel", 0o644);
+    let expanded_img = h2.write_file(&format!("boot/initrd.img-{ver}"), b"old-initrd", 0o600);
+    let expanded_img_path = expanded_img.clone();
+    let expanded_mock = Arc::new(MockExecutor::new(move |program, _args| {
+        if program == "/usr/bin/lsinitramfs" {
+            let mut stdout = valid_lsinitramfs_output(ver);
+            let pad_bytes = usize::try_from(MAX_LISTING_LIMIT).expect("fits usize") + 1024;
+            let fffd_count = pad_bytes.div_ceil('\u{fffd}'.len_utf8());
+            stdout.push_str(&"\u{fffd}".repeat(fffd_count));
+            stdout.push('\n');
+            return Ok(CommandOutput {
+                exit_code: 0,
+                stdout,
+                stderr: String::new(),
+            });
+        }
+        fs::write(&expanded_img_path, b"rebuilt-utf8-expanded").expect("write rebuilt");
+        Ok(ok_output())
+    }));
+    let expanded_op = OperationRegistry::with_privileged_offline_operations(expanded_mock)
+        .get("boot.initramfs.rebuild")
+        .expect("op");
+    expanded_op
+        .execute(&json!({ "kernel_version": ver }), &h2.ctx)
+        .await
+        .expect("expanded UTF-8 output under raw limit must succeed");
+    assert_eq!(
+        fs::read(&expanded_img).expect("rebuilt image"),
+        b"rebuilt-utf8-expanded"
+    );
 }
 
 #[tokio::test]
@@ -1393,7 +1432,8 @@ async fn initramfs_verify_checks_archive_content_and_propagates_missing_inspecto
         .expect("op");
     assert!(valid_op.verify(&args, &h.ctx).await.expect("verify"));
 
-    // Missing inspector binary -> verify() propagates CapabilityUnavailable and execute() auto-restores.
+    // Missing inspector binary -> verify() propagates CapabilityUnavailable and execute()
+    // fails fast before taking a backup or mutating /boot.
     fs::remove_file(h.cfg_root.join("usr/bin/lsinitramfs")).expect("remove lsinitramfs");
     let err = valid_op
         .verify(&args, &h.ctx)
@@ -1406,16 +1446,37 @@ async fn initramfs_verify_checks_archive_content_and_propagates_missing_inspecto
         fs::write(&img_mock, b"new-unverified").expect("write rebuilt");
         Ok(ok_output())
     }));
-    let rebuild_op = OperationRegistry::with_privileged_offline_operations(rebuild_mock)
+    let rebuild_op = OperationRegistry::with_privileged_offline_operations(rebuild_mock.clone())
         .get("boot.initramfs.rebuild")
         .expect("op");
     let err = rebuild_op
         .execute(&args, &h.ctx)
         .await
-        .expect_err("missing inspector on execute must fail and restore");
+        .expect_err("missing inspector on execute must fail before rebuild");
     assert_eq!(err.code, ErrorCode::CapabilityUnavailable);
-    assert_eq!(err.details.expect("details")["restored_prior"], json!(true));
-    assert_eq!(fs::read(&img).expect("restored image"), b"non-empty");
+    assert_eq!(h.backup_count(), 0);
+    assert!(rebuild_mock.calls().is_empty());
+    assert_eq!(fs::read(&img).expect("prior image untouched"), b"non-empty");
+
+    // Missing inspector on -c create also fails fast without creating an unverified image.
+    let new_ver = "6.8.0-175-generic";
+    h.write_file(&format!("boot/vmlinuz-{new_ver}"), b"kernel", 0o644);
+    let new_img = h.cfg_root.join(format!("boot/initrd.img-{new_ver}"));
+    let new_img_mock = new_img.clone();
+    let create_mock = Arc::new(MockExecutor::new(move |_program, _args| {
+        fs::write(&new_img_mock, b"new-unverified").expect("write created");
+        Ok(ok_output())
+    }));
+    let create_op = OperationRegistry::with_privileged_offline_operations(create_mock.clone())
+        .get("boot.initramfs.rebuild")
+        .expect("op");
+    let err = create_op
+        .execute(&json!({ "kernel_version": new_ver }), &h.ctx)
+        .await
+        .expect_err("missing inspector on -c create must fail before rebuild");
+    assert_eq!(err.code, ErrorCode::CapabilityUnavailable);
+    assert!(create_mock.calls().is_empty());
+    assert!(!new_img.exists());
 }
 
 #[tokio::test]
