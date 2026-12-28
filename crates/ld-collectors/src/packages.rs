@@ -14,7 +14,10 @@ use ld_domain::{
     AppError, DiagnosticCategory, ErrorCode, Evidence, EvidenceSource, OsInfo, PackageManagerKind,
     RedactionLevel, ScanRequest,
 };
-use ld_platform::{LinuxPlatformProvider, PlatformProvider, read_bounded_file};
+use ld_platform::{
+    DEFAULT_MAX_FILE_BYTES, detect_init_system, detect_package_managers, parse_os_release,
+    read_bounded_file,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -34,6 +37,7 @@ pub const STALE_APT_METADATA_SECONDS: u64 = 7 * 86_400;
 pub const MAX_DPKG_STATUS_BYTES: usize = 8 * 1024 * 1024;
 
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_ADAPTER_TIMEOUT_MS: u64 = 20_000;
 const MAX_APT_SOURCE_FILES: usize = 64;
 const MAX_APT_SOURCE_BYTES: usize = 64 * 1024;
 const MAX_DPKG_UPDATE_ENTRIES: usize = 256;
@@ -344,28 +348,198 @@ impl PackageManagerAdapter for AptDpkgAdapter {
     }
 
     async fn inspect_health(&self, os: &OsInfo) -> Result<PackageHealth, AppError> {
+        self.inspect_health_with_budget(os, Instant::now(), DEFAULT_ADAPTER_TIMEOUT_MS)
+            .await
+    }
+
+    async fn preview_transaction(
+        &self,
+        os: &OsInfo,
+        request: &PackageChangeRequest,
+    ) -> Result<PackageTransactionPreview, AppError> {
+        self.preview_transaction_with_budget(
+            os,
+            request,
+            Instant::now(),
+            DEFAULT_ADAPTER_TIMEOUT_MS,
+        )
+        .await
+    }
+}
+
+struct AptBinaries {
+    dpkg: Option<&'static str>,
+    dpkg_query: Option<&'static str>,
+    apt_cache: Option<&'static str>,
+    apt_get: Option<&'static str>,
+}
+
+struct AptFsSnapshot {
+    interrupted_transactions: bool,
+    broken: BTreeSet<String>,
+    held: BTreeSet<String>,
+    stale_metadata_detected: Option<bool>,
+    metadata_age_seconds: Option<u64>,
+    repository_warnings: Vec<String>,
+    limitations: Vec<String>,
+    bins: AptBinaries,
+}
+
+fn remaining_budget(started: Instant, timeout_ms: u64) -> Duration {
+    Duration::from_millis(timeout_ms).saturating_sub(started.elapsed())
+}
+
+async fn run_fs_step<T, F>(
+    started: Instant,
+    timeout_ms: u64,
+    timeout_msg: &str,
+    task: F,
+) -> Result<T, AppError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let remaining = remaining_budget(started, timeout_ms);
+    if remaining.is_zero() {
+        return Err(package_error(ErrorCode::OperationTimeout, timeout_msg));
+    }
+    match tokio::time::timeout(remaining, tokio::task::spawn_blocking(task)).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(_)) => Err(package_error(
+            ErrorCode::CollectorFailed,
+            "Package inspection worker task terminated unexpectedly.",
+        )),
+        Err(_) => Err(package_error(ErrorCode::OperationTimeout, timeout_msg)),
+    }
+}
+
+fn collect_apt_fs_snapshot(root: &Path, max_status_bytes: usize) -> AptFsSnapshot {
+    let mut limitations = Vec::new();
+    let interrupted_transactions = has_interrupted_dpkg_updates(root, &mut limitations);
+    let status_info = read_dpkg_status(root, max_status_bytes, &mut limitations);
+    let (stale_metadata_detected, metadata_age_seconds) =
+        check_apt_metadata_age(root, &mut limitations);
+    let repository_warnings = scan_apt_repositories(root, &mut limitations);
+    let bins = AptBinaries {
+        dpkg: resolve_allowlisted_binary(root, &["/usr/bin/dpkg"]),
+        dpkg_query: resolve_allowlisted_binary(root, &["/usr/bin/dpkg-query"]),
+        apt_cache: resolve_allowlisted_binary(root, &["/usr/bin/apt-cache"]),
+        apt_get: resolve_allowlisted_binary(root, &["/usr/bin/apt-get"]),
+    };
+    AptFsSnapshot {
+        interrupted_transactions,
+        broken: status_info.broken,
+        held: status_info.held,
+        stale_metadata_detected,
+        metadata_age_seconds,
+        repository_warnings,
+        limitations,
+        bins,
+    }
+}
+
+fn discover_os_info_sync(root: &Path) -> Result<OsInfo, AppError> {
+    let primary = root.join("etc/os-release");
+    let content = match read_bounded_file(&primary, DEFAULT_MAX_FILE_BYTES) {
+        Ok(data) => data,
+        Err(err) if err.code == ErrorCode::NotFound => {
+            read_bounded_file(&root.join("usr/lib/os-release"), DEFAULT_MAX_FILE_BYTES)?
+        }
+        Err(err) => return Err(err),
+    };
+    let release = parse_os_release(&content)?;
+    let raw_kernel = read_bounded_file(&root.join("proc/sys/kernel/osrelease"), 256)?;
+    let kernel_release = raw_kernel.trim().to_owned();
+    if kernel_release.is_empty() {
+        return Err(package_error(
+            ErrorCode::CapabilityUnavailable,
+            "Kernel release string was empty.",
+        ));
+    }
+    Ok(OsInfo {
+        id: release.id,
+        name: release.name,
+        version_id: release.version_id,
+        pretty_name: release.pretty_name,
+        kernel_release,
+        architecture: std::env::consts::ARCH.to_owned(),
+        init_system: detect_init_system(root),
+        package_managers: detect_package_managers(root),
+    })
+}
+
+impl AptDpkgAdapter {
+    pub(crate) async fn inspect_health_with_budget(
+        &self,
+        os: &OsInfo,
+        started: Instant,
+        timeout_ms: u64,
+    ) -> Result<PackageHealth, AppError> {
         Self::ensure_debian_family(os)?;
 
-        let started = Instant::now();
-        let timeout_ms = 20_000;
-        let mut limitations = Vec::new();
-        let mut broken = BTreeSet::new();
-        let mut held = BTreeSet::new();
+        let root = self.root.clone();
+        let max_status_bytes = self.max_status_bytes;
+        let snapshot = run_fs_step(
+            started,
+            timeout_ms,
+            "Package health inspection exceeded its timeout budget.",
+            move || collect_apt_fs_snapshot(&root, max_status_bytes),
+        )
+        .await?;
+
+        let mut broken = snapshot.broken;
+        let mut held = snapshot.held;
+        let mut limitations = snapshot.limitations;
         let mut unmet = BTreeSet::new();
         let mut signatures = BTreeSet::new();
         let mut downgrades = BTreeSet::new();
         let mut probe_statuses = Vec::new();
 
-        let interrupted_transactions = has_interrupted_dpkg_updates(&self.root, &mut limitations);
-        let status_info = read_dpkg_status(&self.root, self.max_status_bytes, &mut limitations);
-        broken.extend(status_info.broken);
-        held.extend(status_info.held);
+        self.run_health_probes(
+            &snapshot.bins,
+            started,
+            timeout_ms,
+            &mut broken,
+            &mut held,
+            &mut unmet,
+            &mut signatures,
+            &mut downgrades,
+            &mut probe_statuses,
+            &mut limitations,
+        )
+        .await;
 
-        let (stale_metadata_detected, metadata_age_seconds) =
-            check_apt_metadata_age(&self.root, &mut limitations);
-        let repository_warnings = scan_apt_repositories(&self.root, &mut limitations);
+        Ok(PackageHealth {
+            kind: PackageManagerKind::Apt,
+            interrupted_transactions: snapshot.interrupted_transactions,
+            broken_packages: broken.into_iter().collect(),
+            held_packages: held.into_iter().collect(),
+            unmet_dependencies: unmet.into_iter().collect(),
+            stale_metadata_detected: snapshot.stale_metadata_detected,
+            metadata_age_seconds: snapshot.metadata_age_seconds,
+            signature_errors: signatures.into_iter().collect(),
+            repository_warnings: snapshot.repository_warnings,
+            downgrade_warnings: downgrades.into_iter().collect(),
+            probe_statuses,
+            limitations,
+        })
+    }
 
-        if let Some(dpkg) = resolve_allowlisted_binary(&self.root, &["/usr/bin/dpkg"]) {
+    #[allow(clippy::too_many_arguments)]
+    async fn run_health_probes(
+        &self,
+        bins: &AptBinaries,
+        started: Instant,
+        timeout_ms: u64,
+        broken: &mut BTreeSet<String>,
+        held: &mut BTreeSet<String>,
+        unmet: &mut BTreeSet<String>,
+        signatures: &mut BTreeSet<String>,
+        downgrades: &mut BTreeSet<String>,
+        probe_statuses: &mut Vec<ProbeSummary>,
+        limitations: &mut Vec<String>,
+    ) {
+        if let Some(dpkg) = bins.dpkg {
             let (out, summary) = self
                 .run_apt_probe(
                     "dpkg.audit",
@@ -377,10 +551,10 @@ impl PackageManagerAdapter for AptDpkgAdapter {
                 )
                 .await;
             probe_statuses.push(summary);
-            parse_dpkg_audit(&out, &mut broken, &mut limitations);
+            parse_dpkg_audit(&out, broken, limitations);
         }
 
-        if let Some(dpkg_query) = resolve_allowlisted_binary(&self.root, &["/usr/bin/dpkg-query"]) {
+        if let Some(dpkg_query) = bins.dpkg_query {
             let (out, summary) = self
                 .run_apt_probe(
                     "dpkg_query.status",
@@ -395,10 +569,10 @@ impl PackageManagerAdapter for AptDpkgAdapter {
                 )
                 .await;
             probe_statuses.push(summary);
-            parse_dpkg_query(&out, &mut broken, &mut held, &mut limitations);
+            parse_dpkg_query(&out, broken, held, limitations);
         }
 
-        if let Some(apt_cache) = resolve_allowlisted_binary(&self.root, &["/usr/bin/apt-cache"]) {
+        if let Some(apt_cache) = bins.apt_cache {
             let (out, summary) = self
                 .run_apt_probe(
                     "apt_cache.policy",
@@ -410,10 +584,10 @@ impl PackageManagerAdapter for AptDpkgAdapter {
                 )
                 .await;
             probe_statuses.push(summary);
-            parse_apt_cache_policy(&out, &mut downgrades);
+            parse_apt_cache_policy(&out, downgrades);
         }
 
-        if let Some(apt_get) = resolve_allowlisted_binary(&self.root, &["/usr/bin/apt-get"]) {
+        if let Some(apt_get) = bins.apt_get {
             let (out, summary) = self
                 .run_apt_probe(
                     "apt_get.check",
@@ -429,40 +603,30 @@ impl PackageManagerAdapter for AptDpkgAdapter {
                 )
                 .await;
             probe_statuses.push(summary);
-            parse_apt_check_output(
-                &out,
-                &mut unmet,
-                &mut signatures,
-                &mut downgrades,
-                &mut limitations,
-            );
+            parse_apt_check_output(&out, unmet, signatures, downgrades, limitations);
         }
-
-        Ok(PackageHealth {
-            kind: PackageManagerKind::Apt,
-            interrupted_transactions,
-            broken_packages: broken.into_iter().collect(),
-            held_packages: held.into_iter().collect(),
-            unmet_dependencies: unmet.into_iter().collect(),
-            stale_metadata_detected,
-            metadata_age_seconds,
-            signature_errors: signatures.into_iter().collect(),
-            repository_warnings,
-            downgrade_warnings: downgrades.into_iter().collect(),
-            probe_statuses,
-            limitations,
-        })
     }
 
-    async fn preview_transaction(
+    pub(crate) async fn preview_transaction_with_budget(
         &self,
         os: &OsInfo,
         request: &PackageChangeRequest,
+        started: Instant,
+        timeout_ms: u64,
     ) -> Result<PackageTransactionPreview, AppError> {
         Self::ensure_debian_family(os)?;
         let args = build_apt_simulation_args(request)?;
 
-        let Some(apt_get) = resolve_allowlisted_binary(&self.root, &["/usr/bin/apt-get"]) else {
+        let root_for_bin = self.root.clone();
+        let apt_get_opt = run_fs_step(
+            started,
+            timeout_ms,
+            "Package simulation exceeded its timeout budget.",
+            move || resolve_allowlisted_binary(&root_for_bin, &["/usr/bin/apt-get"]),
+        )
+        .await?;
+
+        let Some(apt_get) = apt_get_opt else {
             return Ok(PackageTransactionPreview {
                 kind: PackageManagerKind::Apt,
                 supported: false,
@@ -477,8 +641,6 @@ impl PackageManagerAdapter for AptDpkgAdapter {
             });
         };
 
-        let mut limitations = Vec::new();
-        let started = Instant::now();
         let (out, _summary) = self
             .run_apt_probe(
                 "apt_get.simulate",
@@ -486,7 +648,7 @@ impl PackageManagerAdapter for AptDpkgAdapter {
                 args,
                 Some(&["--version"]),
                 started,
-                20_000,
+                timeout_ms,
             )
             .await;
 
@@ -497,7 +659,28 @@ impl PackageManagerAdapter for AptDpkgAdapter {
         };
         let (would_install, would_upgrade, would_remove) = parse_apt_simulation(&out.stdout);
 
-        let status_info = read_dpkg_status(&self.root, self.max_status_bytes, &mut limitations);
+        let root_for_status = self.root.clone();
+        let max_status_bytes = self.max_status_bytes;
+        let (status_info, mut limitations) = match run_fs_step(
+            started,
+            timeout_ms,
+            "Package status check exceeded its timeout budget.",
+            move || {
+                let mut lims = Vec::new();
+                let info = read_dpkg_status(&root_for_status, max_status_bytes, &mut lims);
+                (info, lims)
+            },
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) if err.code == ErrorCode::OperationTimeout => (
+                DpkgStatusSummary::default(),
+                vec!["Skipped /var/lib/dpkg/status essential check because timeout budget was exhausted.".to_owned()],
+            ),
+            Err(err) => return Err(err),
+        };
+
         let requested_removal = match request {
             PackageChangeRequest::Remove { packages } => packages.as_slice(),
             _ => &[],
@@ -696,6 +879,7 @@ impl Collector for PackagesCollector {
             ));
         }
 
+        let started = Instant::now();
         let scan_id = ctx.scan_id;
         let observed_at = now_unix_millis();
         let unsupported_json = json!(
@@ -705,16 +889,14 @@ impl Collector for PackagesCollector {
                 .collect::<Vec<_>>()
         );
 
-        let provider = LinuxPlatformProvider::with_root(&self.root, std::env::consts::ARCH);
-        let os_res =
-            tokio::time::timeout(Duration::from_millis(ctx.timeout_ms), provider.os_info())
-                .await
-                .map_err(|_| {
-                    package_error(
-                        ErrorCode::OperationTimeout,
-                        "Package OS discovery exceeded its timeout budget.",
-                    )
-                })?;
+        let os_root = self.root.clone();
+        let os_res = run_fs_step(
+            started,
+            ctx.timeout_ms,
+            "Package OS discovery exceeded its timeout budget.",
+            move || discover_os_info_sync(&os_root),
+        )
+        .await?;
 
         let mut records = vec![make_evidence_with_source(
             scan_id,
@@ -752,14 +934,12 @@ impl Collector for PackagesCollector {
 
         let adapter =
             AptDpkgAdapter::with_limits(&self.root, self.max_status_bytes, self.runner.clone());
-        let health = match tokio::time::timeout(
-            Duration::from_millis(ctx.timeout_ms),
-            adapter.inspect_health(&os),
-        )
-        .await
+        let health = match adapter
+            .inspect_health_with_budget(&os, started, ctx.timeout_ms)
+            .await
         {
-            Ok(Ok(health)) => health,
-            Ok(Err(err)) if err.code == ErrorCode::PlatformUnsupported => {
+            Ok(health) => health,
+            Err(err) if err.code == ErrorCode::PlatformUnsupported => {
                 push_unsupported_package_status(
                     &mut records,
                     scan_id,
@@ -769,13 +949,7 @@ impl Collector for PackagesCollector {
                 );
                 return Ok(records);
             }
-            Ok(Err(err)) => return Err(err),
-            Err(_) => {
-                return Err(package_error(
-                    ErrorCode::OperationTimeout,
-                    "Package health inspection exceeded its timeout budget.",
-                ));
-            }
+            Err(err) => return Err(err),
         };
 
         push_package_health_evidence(&mut records, scan_id, observed_at, &health);
@@ -1364,7 +1538,11 @@ fn parse_apt_simulation(stdout: &str) -> (Vec<String>, Vec<String>, Vec<String>)
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Inst ") {
             if let Some(pkg) = rest.split_whitespace().next() {
-                if rest.contains('[') {
+                let is_upgrade = rest
+                    .split('(')
+                    .next()
+                    .is_some_and(|head| head.contains('['));
+                if is_upgrade {
                     upgrade.insert(pkg.to_owned());
                 } else {
                     install.insert(pkg.to_owned());

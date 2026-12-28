@@ -752,35 +752,25 @@ impl NetworkCollector {
             return;
         }
 
-        let probe_budget = || {
-            Duration::from_millis(timeout_ms)
-                .saturating_sub(started.elapsed())
-                .min(DEFAULT_PROBE_TIMEOUT)
-        };
-
-        let gw_res = if let Some(gateway) = default_gateway {
-            let budget = probe_budget();
-            if budget.is_zero() {
-                None
-            } else {
-                Some(self.network_probe.probe_gateway(gateway, budget).await)
-            }
-        } else {
-            None
-        };
-
-        let dns_target = self.dns_target.as_deref().unwrap_or("");
-        let dns_budget = probe_budget();
-        let dns_res = (!dns_budget.is_zero())
-            .then_some(self.network_probe.probe_dns(dns_target, dns_budget).await);
-
-        let ext_target = self.external_target.as_deref().unwrap_or("");
-        let ext_budget = probe_budget();
-        let ext_res = (!ext_budget.is_zero()).then_some(
-            self.network_probe
-                .probe_external(ext_target, ext_budget)
-                .await,
-        );
+        let gw_res = self
+            .run_layer_if_budget(default_gateway, started, timeout_ms, "gateway")
+            .await;
+        let dns_res = self
+            .run_layer_if_budget(
+                Some(self.dns_target.as_deref().unwrap_or("")),
+                started,
+                timeout_ms,
+                "dns",
+            )
+            .await;
+        let ext_res = self
+            .run_layer_if_budget(
+                Some(self.external_target.as_deref().unwrap_or("")),
+                started,
+                timeout_ms,
+                "external",
+            )
+            .await;
 
         emit_layer_evidence(
             records,
@@ -817,6 +807,28 @@ impl NetworkCollector {
             observed_at,
             EvidenceSource::Command,
         ));
+    }
+
+    async fn run_layer_if_budget(
+        &self,
+        target: Option<&str>,
+        started: Instant,
+        timeout_ms: u64,
+        layer: &str,
+    ) -> Option<LayerProbeResult> {
+        let target = target?;
+        let budget = Duration::from_millis(timeout_ms)
+            .saturating_sub(started.elapsed())
+            .min(DEFAULT_PROBE_TIMEOUT);
+        if budget.is_zero() {
+            return None;
+        }
+        let result = match layer {
+            "gateway" => self.network_probe.probe_gateway(target, budget).await,
+            "dns" => self.network_probe.probe_dns(target, budget).await,
+            _ => self.network_probe.probe_external(target, budget).await,
+        };
+        Some(result)
     }
 }
 

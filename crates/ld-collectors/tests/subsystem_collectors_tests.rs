@@ -389,6 +389,83 @@ async fn network_opt_in_probes_layers_and_classifies_fault_domains() {
 }
 
 #[tokio::test]
+async fn network_zero_remaining_budget_skips_dns_and_external_probes() {
+    struct SlowGatewayProbe {
+        dns_calls: AtomicUsize,
+        external_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl NetworkProbe for SlowGatewayProbe {
+        async fn probe_gateway(&self, gateway: &str, _timeout: Duration) -> LayerProbeResult {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            LayerProbeResult {
+                layer: "gateway".to_owned(),
+                reachable: true,
+                latency_ms: Some(90),
+                packet_loss_pct: Some(0.0),
+                measurement_context: format!("slow_gateway:{gateway}"),
+                error_reason: None,
+            }
+        }
+
+        async fn probe_dns(&self, _hostname: &str, _timeout: Duration) -> LayerProbeResult {
+            self.dns_calls.fetch_add(1, Ordering::Relaxed);
+            LayerProbeResult {
+                layer: "dns".to_owned(),
+                reachable: true,
+                latency_ms: Some(1),
+                packet_loss_pct: Some(0.0),
+                measurement_context: "should_not_run".to_owned(),
+                error_reason: None,
+            }
+        }
+
+        async fn probe_external(&self, _target: &str, _timeout: Duration) -> LayerProbeResult {
+            self.external_calls.fetch_add(1, Ordering::Relaxed);
+            LayerProbeResult {
+                layer: "external".to_owned(),
+                reachable: true,
+                latency_ms: Some(1),
+                packet_loss_pct: Some(0.0),
+                measurement_context: "should_not_run".to_owned(),
+                error_reason: None,
+            }
+        }
+    }
+
+    let root = TempRoot::new("net-zero-budget");
+    make_network_fixture(&root);
+    let probe = Arc::new(SlowGatewayProbe {
+        dns_calls: AtomicUsize::new(0),
+        external_calls: AtomicUsize::new(0),
+    });
+    let runner = Arc::new(RecordingProbeRunner::new(|_| ok_output("")));
+    let mut short_ctx = ctx(true);
+    short_ctx.timeout_ms = 60;
+
+    let evidence = NetworkCollector::with_probes(&root.0, 64 * 1024, runner, probe.clone())
+        .collect(&req(DiagnosticCategory::Network, true), &short_ctx)
+        .await
+        .unwrap();
+
+    assert_eq!(probe.dns_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(probe.external_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        find_evidence(&evidence, "network.layer.dns.status").value,
+        "not_detected"
+    );
+    assert_eq!(
+        find_evidence(&evidence, "network.layer.external.status").value,
+        "not_detected"
+    );
+    assert_eq!(
+        find_evidence(&evidence, "network.fault_domain").value,
+        "unknown"
+    );
+}
+
+#[tokio::test]
 async fn network_disabled_probe_reports_skipped_disabled_and_unknown_without_network() {
     let root = TempRoot::new("net-disabled");
     make_network_fixture(&root);
@@ -596,6 +673,77 @@ async fn apt_adapter_detects_health_issues_redacts_repo_creds_and_simulates_only
             .any(|msg| msg.to_ascii_lowercase().contains("limit")
                 || msg.to_ascii_lowercase().contains("oversized"))
     );
+}
+
+#[tokio::test]
+async fn apt_install_simulation_distinguishes_fresh_install_with_arch_from_upgrade() {
+    let root = TempRoot::new("apt-install-arch");
+    root.write("usr/bin/apt-get", "");
+    root.write("var/lib/dpkg/status", "");
+    let runner = Arc::new(RecordingProbeRunner::new(|req| {
+        if req.program == "/usr/bin/apt-get" && req.args.iter().any(|a| a == "install") {
+            ok_output(
+                "Inst jq (1.7.1-3build1 Ubuntu:24.04/noble [amd64])\n\
+                 Inst curl [8.5.0-2ubuntu10] (8.5.0-2ubuntu10.1 Ubuntu:24.04/noble [amd64])\n",
+            )
+        } else {
+            ok_output("")
+        }
+    }));
+
+    let adapter = AptDpkgAdapter::with_root(&root.0, runner);
+    let ubuntu = os_info("ubuntu", vec![PackageManagerKind::Apt]);
+    let preview = adapter
+        .preview_transaction(
+            &ubuntu,
+            &PackageChangeRequest::Install {
+                packages: vec!["jq".to_owned(), "curl".to_owned()],
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(preview.supported);
+    assert_eq!(preview.would_install, vec!["jq".to_owned()]);
+    assert_eq!(preview.would_upgrade, vec!["curl".to_owned()]);
+    assert!(preview.would_remove.is_empty());
+}
+
+#[tokio::test]
+async fn packages_collector_propagates_timeout_budget_to_apt_probes() {
+    let root = TempRoot::new("pkg-budget");
+    root.write(
+        "etc/os-release",
+        "ID=ubuntu\nNAME=Ubuntu\nVERSION_ID=24.04\n",
+    );
+    root.write("proc/sys/kernel/osrelease", "6.8.0-generic\n");
+    root.write(
+        "var/lib/dpkg/status",
+        "Package: curl\nStatus: install ok installed\n",
+    );
+    root.write("usr/bin/dpkg", "");
+    root.write("usr/bin/apt-get", "");
+
+    let runner = Arc::new(RecordingProbeRunner::new(|_| ok_output("")));
+    let mut short_ctx = ctx(false);
+    short_ctx.timeout_ms = 250;
+
+    let _evidence =
+        PackagesCollector::with_probe_runner(&root.0, MAX_DPKG_STATUS_BYTES, runner.clone())
+            .collect(&req(DiagnosticCategory::Packages, false), &short_ctx)
+            .await
+            .unwrap();
+
+    let calls = runner.calls();
+    assert!(!calls.is_empty());
+    for call in calls {
+        assert!(
+            call.timeout <= Duration::from_millis(250),
+            "probe {:?} received timeout {:?} exceeding collector budget 250ms",
+            call.program,
+            call.timeout
+        );
+    }
 }
 
 #[tokio::test]
