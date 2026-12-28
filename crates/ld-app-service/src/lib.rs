@@ -6,6 +6,7 @@
 pub mod dto;
 mod knowledge;
 pub mod labels;
+mod recommendations;
 pub mod screens;
 pub mod service;
 pub mod state;
@@ -16,7 +17,9 @@ pub use dto::{
     DiagnosticsScreenDto, EvidenceItemDto, FindingDetailDto, FindingListItemDto,
     GpuDisplayScreenDto, HardwareScreenDto, InstalledKernelVm, KnowledgeSearchResponseVm,
     KnowledgeSearchResultVm, KnowledgeSourceKind, NetworkScreenDto, NotificationDto, OverviewDto,
-    PackagesScreenDto, RecoveryGuideVm, RepairApprovalDto, RepairHistoryScreenDto,
+    PackagesScreenDto, RecommendationBundleVm, RecommendationCompatibility,
+    RecommendationTargetKind, RecommendationsReportVm, RecommendedArticleVm, RecommendedGuideVm,
+    RecommendedPlaybookVm, RecoveryGuideVm, RepairApprovalDto, RepairHistoryScreenDto,
     RepairProgressScreenDto, RepairReviewDto, RepairStepDisplayDto, RepairTransactionDto,
     ReportPreviewDto, ReportsScreenDto, ScanHistoryItemDto, ScanRunDto, ScreenId,
     SettingsScreenDto, StorageScreenDto, SystemFileCheckVm, TrustedKeyDto,
