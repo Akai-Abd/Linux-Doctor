@@ -11,7 +11,7 @@ ApplicationWindow {
     minimumHeight: 640
     title: qsTr("Linux Doctor")
 
-    function parseShellViewModel(rawJson) {
+    function parseJsonObject(rawJson) {
         if (!rawJson || typeof rawJson !== "string") {
             return ({})
         }
@@ -23,12 +23,17 @@ ApplicationWindow {
         }
     }
 
+    property string lastErrorMessage: ""
+
     LinuxDoctorBridge {
         id: bridge
+        onError_occurred: function(message) {
+            root.lastErrorMessage = message
+        }
     }
 
     // Backed by the cxx-qt LinuxDoctorBridge over ld-app-service DTOs.
-    property var shellViewModel: root.parseShellViewModel(bridge.shell_json)
+    property var shellViewModel: root.parseJsonObject(bridge.shell_json)
     property string currentPage: bridge.current_page
 
     Component.onCompleted: bridge.refresh_snapshot()
@@ -37,6 +42,12 @@ ApplicationWindow {
         anchors.fill: parent
         shellViewModel: root.shellViewModel
         currentPage: root.currentPage
+        isScanning: bridge.is_scanning
+        statusMessage: bridge.status_message
+        searchResults: root.parseJsonObject(bridge.search_results_json)
+        reportPreview: root.parseJsonObject(bridge.report_preview_json)
+        approvalMessage: bridge.approval_message
+        errorMessage: root.lastErrorMessage
 
         Accessible.role: Accessible.Window
         Accessible.name: qsTr("Linux Doctor Desktop")
@@ -58,5 +69,7 @@ ApplicationWindow {
         onCancelScanRequested: bridge.cancel_scan()
         onExportReportRequested: bridge.export_report_preview()
         onSearchQueryChanged: bridge.search_knowledge(searchQuery)
+        onDismissErrorRequested: root.lastErrorMessage = ""
+        onClearSearchResultsRequested: bridge.search_knowledge("")
     }
 }

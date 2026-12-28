@@ -6,6 +6,8 @@ import "../components"
 ScrollView {
     id: page
     property var viewModel: ({})
+    property bool isScanning: false
+    readonly property bool scanActive: page.isScanning || Boolean(page.viewModel.can_cancel)
     property var selectedCategories: []
     property bool categoriesInitialized: false
     signal startScanClicked(var categories)
@@ -51,15 +53,18 @@ ScrollView {
         }
 
         ScanControls {
-            canCancel: Boolean(page.viewModel.can_cancel)
+            isScanning: page.scanActive
+            canCancel: page.scanActive
             onStartRequested: page.startScanClicked(page.selectedCategories)
             onCancelRequested: page.cancelScanClicked()
         }
 
         ScanProgress {
             Layout.fillWidth: true
-            running: Boolean(page.viewModel.can_cancel)
-            progress: page.viewModel.progress || ({ mode: "indeterminate", label: "Ready" })
+            running: page.scanActive
+            progress: page.isScanning
+                ? ({ mode: "indeterminate", label: qsTr("Running diagnostic scan…") })
+                : (page.viewModel.progress || ({ mode: "indeterminate", label: "Ready" }))
         }
 
         Label { text: qsTr("Scan history"); font.bold: true }

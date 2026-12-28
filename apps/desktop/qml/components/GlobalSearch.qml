@@ -3,7 +3,7 @@ import QtQuick.Controls
 
 TextField {
     id: searchField
-    placeholderText: qsTr("Search offline knowledge, guides, findings...")
+    placeholderText: qsTr("Search offline knowledge and findings...")
     activeFocusOnTab: true
     signal queryChanged(string query)
 

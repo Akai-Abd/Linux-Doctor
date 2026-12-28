@@ -5,6 +5,7 @@ import QtQuick.Layouts
 RowLayout {
     id: controls
     property bool canCancel: false
+    property bool isScanning: false
     signal startRequested()
     signal cancelRequested()
     spacing: 12
@@ -15,6 +16,7 @@ RowLayout {
 
     Button {
         text: qsTr("Run diagnostic scan")
+        enabled: !controls.isScanning
         activeFocusOnTab: true
         onClicked: controls.startRequested()
         Accessible.name: qsTr("Run diagnostic scan")

@@ -30,7 +30,7 @@ ToolBar {
         Item { Layout.fillWidth: true }
 
         GlobalSearch {
-            Layout.preferredWidth: 260
+            Layout.preferredWidth: 320
             text: bar.searchQuery
             onQueryChanged: function(q) { bar.searchTextChanged(q) }
         }

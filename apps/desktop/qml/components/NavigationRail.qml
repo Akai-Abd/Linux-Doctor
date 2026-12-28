@@ -29,7 +29,7 @@ Rectangle {
 
                 ItemDelegate {
                     Layout.fillWidth: true
-                    text: modelData.title || ""
+                    text: String(modelData.title || "").replace(/&/g, "&&")
                     highlighted: rail.currentPage === modelData.screen
                     activeFocusOnTab: true
                     onClicked: rail.pageSelected(modelData.screen)
