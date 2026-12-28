@@ -62,114 +62,13 @@ jobs:
           RUSTFLAGS="-D warnings --remap-path-prefix=${GITHUB_WORKSPACE}=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
             cargo build --release --locked --target "${{ matrix.target }}" --package privileged-agent --package ld-desktop
 
-      - name: Stage separate reproducible agent and desktop release bundles
-        run: |
-          VERSION="${GITHUB_REF_NAME:-0.1.0-manual}"
-
-          AGENT_NAME="linux-doctor-agent-${VERSION}-${{ matrix.target }}"
-          AGENT_STAGE="dist/${AGENT_NAME}"
-          mkdir -p "${AGENT_STAGE}/libexec/linux-doctor" \
-                   "${AGENT_STAGE}/lib/systemd/system" \
-                   "${AGENT_STAGE}/share/dbus-1/system.d" \
-                   "${AGENT_STAGE}/share/dbus-1/system-services" \
-                   "${AGENT_STAGE}/share/polkit-1/actions" \
-                   "${AGENT_STAGE}/share/linux-doctor/rules"
-          install -m0755 "target/${{ matrix.target }}/release/privileged-agent" \
-            "${AGENT_STAGE}/libexec/linux-doctor/privileged-agent"
-          install -m0644 packaging/systemd/linux-doctor-agent.service "${AGENT_STAGE}/lib/systemd/system/"
-          install -m0644 packaging/dbus/org.linuxdoctor.Agent1.conf "${AGENT_STAGE}/share/dbus-1/system.d/"
-          install -m0644 packaging/dbus/org.linuxdoctor.Agent1.service "${AGENT_STAGE}/share/dbus-1/system-services/"
-          install -m0644 packaging/polkit/org.linuxdoctor.agent.policy "${AGENT_STAGE}/share/polkit-1/actions/"
-          cp -r rules/catalog rules/schemas "${AGENT_STAGE}/share/linux-doctor/rules/"
-          install -m0644 LICENSE README.md "${AGENT_STAGE}/"
-          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
-            -C dist -cf - "${AGENT_NAME}" \
-            | gzip -n > "dist/${AGENT_NAME}.tar.gz"
-          rm -rf "${AGENT_STAGE}"
-
-          DESKTOP_NAME="linux-doctor-desktop-${VERSION}-${{ matrix.target }}"
-          DESKTOP_STAGE="dist/${DESKTOP_NAME}"
-          mkdir -p "${DESKTOP_STAGE}/bin" \
-                   "${DESKTOP_STAGE}/share/linux-doctor/qml" \
-                   "${DESKTOP_STAGE}/share/linux-doctor/rules"
-          install -m0755 "target/${{ matrix.target }}/release/linux-doctor-desktop" \
-            "${DESKTOP_STAGE}/bin/linux-doctor-desktop"
-          cp -r apps/desktop/qml/. "${DESKTOP_STAGE}/share/linux-doctor/qml/"
-          cp -r rules/catalog rules/schemas "${DESKTOP_STAGE}/share/linux-doctor/rules/"
-          install -m0644 LICENSE README.md "${DESKTOP_STAGE}/"
-          tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
-            -C dist -cf - "${DESKTOP_NAME}" \
-            | gzip -n > "dist/${DESKTOP_NAME}.tar.gz"
-          rm -rf "${DESKTOP_STAGE}"
-
-      - name: Generate CycloneDX SBOMs for privileged-agent and ld-desktop dependency graphs
+      - name: Stage reproducible release bundles, CycloneDX SBOMs, and SHA256SUMS
         env:
           TARGET: ${{ matrix.target }}
-          VERSION: ${{ github.ref_name }}
-        run: |
-          python3 - <<'EOF'
-          import datetime, json, os, subprocess
-
-          target = os.environ["TARGET"]
-          meta = json.loads(subprocess.check_output(
-              ["cargo", "metadata", "--format-version", "1", "--locked", "--filter-platform", target]
-          ))
-          pkgs = {p["id"]: p for p in meta["packages"]}
-          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
-          epoch = int(os.environ["SOURCE_DATE_EPOCH"])
-          ts = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-          version = os.environ.get("VERSION") or "0.1.0-manual"
-
-          def write_sbom(root_pkg: str, component_name: str) -> None:
-              root = next(p["id"] for p in meta["packages"] if p["name"] == root_pkg)
-              seen = set()
-              stack = [root]
-              while stack:
-                  cid = stack.pop()
-                  if cid in seen:
-                      continue
-                  seen.add(cid)
-                  for dep in nodes[cid].get("deps", []):
-                      kinds = [dk.get("kind") for dk in dep.get("dep_kinds", [])]
-                      if any(k in (None, "build") for k in kinds) or not kinds:
-                          stack.append(dep["pkg"])
-              components = [
-                  {
-                      "type": "library",
-                      "name": pkg["name"],
-                      "version": pkg["version"],
-                      "purl": f"pkg:cargo/{pkg['name']}@{pkg['version']}",
-                      "licenses": [{"license": {"id": pkg["license"]}}] if pkg.get("license") else [],
-                  }
-                  for pkg in sorted((pkgs[i] for i in seen), key=lambda p: (p["name"], p["version"]))
-              ]
-              sbom = {
-                  "bomFormat": "CycloneDX",
-                  "specVersion": "1.5",
-                  "version": 1,
-                  "metadata": {
-                      "timestamp": ts,
-                      "component": {"type": "application", "name": component_name, "version": version},
-                  },
-                  "components": components,
-              }
-              out_path = os.path.join("dist", f"{component_name}-{version}-{target}.cdx.json")
-              with open(out_path, "w", encoding="utf-8") as fh:
-                  json.dump(sbom, fh, indent=2, sort_keys=True)
-                  fh.write("\n")
-
-          for root_pkg, component_name in (
-              ("privileged-agent", "linux-doctor-agent"),
-              ("ld-desktop", "linux-doctor-desktop"),
-          ):
-              write_sbom(root_pkg, component_name)
-          EOF
-
-      - name: Generate SHA256SUMS
-        run: |
-          cd dist
-          sha256sum *.tar.gz *.cdx.json > "SHA256SUMS-${{ matrix.target }}.txt"
-          sha256sum -c "SHA256SUMS-${{ matrix.target }}.txt"
+          VERSION: ${{ github.ref_name || '0.1.0-manual' }}
+          SKIP_BUILD: "1"
+          OUT_DIR: dist
+        run: ./scripts/build-release-bundles.sh
 
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2

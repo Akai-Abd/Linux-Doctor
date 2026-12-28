@@ -1048,6 +1048,8 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "packaging/distro/flatpak/org.linuxdoctor.Desktop.yml",
         "packaging/distro/flatpak/README.md",
         ".github/workflows/release.yml",
+        "scripts/build-release-bundles.sh",
+        "scripts/build-deb-packages.sh",
     ];
     for rel in required {
         assert!(root.join(rel).is_file(), "missing required file: {rel}");
@@ -1124,6 +1126,26 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
 
     let release_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
         .expect("read release.yml");
+    let bundle_script = std::fs::read_to_string(root.join("scripts/build-release-bundles.sh"))
+        .expect("read scripts/build-release-bundles.sh");
+    let deb_script = std::fs::read_to_string(root.join("scripts/build-deb-packages.sh"))
+        .expect("read scripts/build-deb-packages.sh");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for rel in [
+            "scripts/build-release-bundles.sh",
+            "scripts/build-deb-packages.sh",
+        ] {
+            let mode = std::fs::metadata(root.join(rel))
+                .expect("stat script")
+                .permissions()
+                .mode();
+            assert_ne!(mode & 0o111, 0, "{rel} must be executable");
+        }
+    }
+
     assert!(!release_yml.contains("curl | sh"));
     assert!(!release_yml.contains("curl -fsSL") || !release_yml.contains("| sh"));
     assert!(!release_yml.contains("dtolnay/rust-toolchain@master"));
@@ -1143,21 +1165,81 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "--passphrase-fd 0",
         "GNUPGHOME=",
         "allow_unsigned",
-        "meta[\"resolve\"][\"nodes\"]",
-        "(\"privileged-agent\", \"linux-doctor-agent\")",
-        "(\"ld-desktop\", \"linux-doctor-desktop\")",
-        "f\"{component_name}-{version}-{target}.cdx.json\"",
-        "linux-doctor-agent-${VERSION}-${{ matrix.target }}",
-        "linux-doctor-desktop-${VERSION}-${{ matrix.target }}",
         "--remap-path-prefix=${GITHUB_WORKSPACE}=/build",
         "--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo",
-        "\"--filter-platform\", target",
+        "./scripts/build-release-bundles.sh",
+        "SKIP_BUILD: \"1\"",
     ] {
         assert!(
             release_yml.contains(needle),
             "release.yml missing required token: {needle}"
         );
     }
+    assert!(
+        !release_yml.contains("meta[\"resolve\"][\"nodes\"]"),
+        "release.yml should delegate SBOM generation to scripts/build-release-bundles.sh"
+    );
+
+    assert!(!bundle_script.contains("curl | sh"));
+    assert!(!bundle_script.contains("chmod 777"));
+    for needle in [
+        "set -euo pipefail",
+        "SOURCE_DATE_EPOCH",
+        "--locked",
+        "--package privileged-agent --package ld-desktop",
+        "--remap-path-prefix=",
+        "tar --sort=name --mtime=\"@${SOURCE_DATE_EPOCH}\" --owner=0 --group=0 --numeric-owner",
+        "gzip -n",
+        "SHA256SUMS-${TARGET}.txt",
+        "sha256sum -c",
+        "meta[\"resolve\"][\"nodes\"]",
+        "(\"privileged-agent\", \"linux-doctor-agent\")",
+        "(\"ld-desktop\", \"linux-doctor-desktop\")",
+        "f\"{component_name}-{version}-{target}.cdx.json\"",
+        "linux-doctor-agent-${VERSION}-${TARGET}",
+        "linux-doctor-desktop-${VERSION}-${TARGET}",
+        "\"--filter-platform\", target",
+    ] {
+        assert!(
+            bundle_script.contains(needle),
+            "scripts/build-release-bundles.sh missing required token: {needle}"
+        );
+    }
+
+    assert!(!deb_script.contains("curl | sh"));
+    assert!(!deb_script.contains("chmod 777"));
+    for needle in [
+        "set -euo pipefail",
+        "SOURCE_DATE_EPOCH",
+        "linux-doctor-agent_${VERSION}_${DEB_ARCH}.deb",
+        "linux-doctor-desktop_${VERSION}_${DEB_ARCH}.deb",
+        "dpkg-deb",
+        "--root-owner-group --build",
+        "comm -12",
+        "install -m0755 packaging/distro/deb/postinst",
+        "install -m0755 packaging/distro/deb/prerm",
+        "install -m0755 packaging/distro/deb/postrm",
+        "if \"${\" in rendered:",
+        "\"${misc:Depends}\"",
+        "\"${shlibs:Depends}\"",
+    ] {
+        assert!(
+            deb_script.contains(needle),
+            "scripts/build-deb-packages.sh missing required token: {needle}"
+        );
+    }
+    let desktop_deb_code: String = deb_script
+        .split("# Stage linux-doctor-desktop")
+        .nth(1)
+        .expect("linux-doctor-desktop staging section")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !desktop_deb_code.contains("/usr/share/linux-doctor/rules"),
+        "linux-doctor-desktop .deb must not stage /usr/share/linux-doctor/rules"
+    );
 
     let deb_postinst =
         std::fs::read_to_string(root.join("packaging/distro/deb/postinst")).expect("read postinst");
@@ -1181,6 +1263,8 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         ),
         ("flatpak/README.md", flatpak_readme.as_str()),
         (".github/workflows/release.yml", release_yml.as_str()),
+        ("scripts/build-release-bundles.sh", bundle_script.as_str()),
+        ("scripts/build-deb-packages.sh", deb_script.as_str()),
     ] {
         let lower = content.to_ascii_lowercase();
         assert!(

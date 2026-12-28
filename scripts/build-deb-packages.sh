@@ -1,0 +1,257 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+export LC_ALL=C
+export TZ=UTC
+umask 022
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CALLER_PWD="$(pwd)"
+
+resolve_path() {
+  case "$1" in
+    /*) printf '%s\n' "$1" ;;
+    *) printf '%s/%s\n' "${CALLER_PWD}" "$1" ;;
+  esac
+}
+
+require_safe_token() {
+  local label="$1"
+  local value="$2"
+  if [[ ! "${value}" =~ ^[A-Za-z0-9.+~_-]+$ ]] || [[ "${value}" == *".."* ]]; then
+    echo "ERROR: Invalid ${label}: '${value}'" >&2
+    exit 1
+  fi
+}
+
+map_deb_arch() {
+  case "$1" in
+    x86_64|amd64) printf 'amd64\n' ;;
+    aarch64|arm64) printf 'arm64\n' ;;
+    *)
+      echo "ERROR: Unsupported architecture for Debian packaging: '$1'" >&2
+      exit 1
+      ;;
+  esac
+}
+
+TARGET="${TARGET:-}"
+VERSION="${VERSION:-0.1.0}"
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "${REPO_ROOT}" log -1 --format=%ct)}"
+OUT_DIR="$(resolve_path "${OUT_DIR:-dist/deb}")"
+
+if [[ -n "${BIN_DIR:-}" ]]; then
+  BIN_DIR="$(resolve_path "${BIN_DIR}")"
+elif [[ -n "${TARGET}" ]]; then
+  BIN_DIR="${REPO_ROOT}/target/${TARGET}/release"
+else
+  BIN_DIR="${REPO_ROOT}/target/release"
+fi
+
+if [[ -z "${DEB_ARCH:-}" ]]; then
+  if [[ -n "${TARGET}" ]]; then
+    DEB_ARCH="$(map_deb_arch "${TARGET%%-*}")"
+  else
+    DEB_ARCH="$(map_deb_arch "$(uname -m)")"
+  fi
+else
+  DEB_ARCH="$(map_deb_arch "${DEB_ARCH}")"
+fi
+
+if [[ -n "${TARGET}" ]]; then
+  require_safe_token "TARGET" "${TARGET}"
+fi
+require_safe_token "VERSION" "${VERSION}"
+require_safe_token "DEB_ARCH" "${DEB_ARCH}"
+if [[ ! "${SOURCE_DATE_EPOCH}" =~ ^[0-9]+$ ]]; then
+  echo "ERROR: Invalid SOURCE_DATE_EPOCH: '${SOURCE_DATE_EPOCH}'" >&2
+  exit 1
+fi
+
+export SOURCE_DATE_EPOCH
+
+DPKG_DEB="${DPKG_DEB:-dpkg-deb}"
+if ! command -v "${DPKG_DEB}" >/dev/null 2>&1; then
+  echo "ERROR: dpkg-deb not found (set DPKG_DEB or add dpkg-deb to PATH)." >&2
+  exit 1
+fi
+
+cd "${REPO_ROOT}"
+
+for bin in privileged-agent linux-doctor-desktop; do
+  if [[ ! -f "${BIN_DIR}/${bin}" || ! -x "${BIN_DIR}/${bin}" ]]; then
+    echo "ERROR: Expected executable binary not found: ${BIN_DIR}/${bin}" >&2
+    echo "Hint: run cargo build --release --locked --package privileged-agent --package ld-desktop or set BIN_DIR." >&2
+    exit 1
+  fi
+done
+
+mkdir -p "${OUT_DIR}"
+OUT_DIR="$(cd "${OUT_DIR}" && pwd)"
+
+STAGE_ROOT="$(mktemp -d)"
+trap 'rm -rf "${STAGE_ROOT}"' EXIT
+
+normalize_tree_modes() {
+  local dir="$1"
+  find "${dir}" -type d -exec chmod 0755 {} +
+  find "${dir}" -type f -exec chmod 0644 {} +
+}
+
+write_deb_control() {
+  local package_name="$1"
+  local pkg_dir="$2"
+  local shlibs_deps="$3"
+  local installed_size
+
+  installed_size="$(du -sk "${pkg_dir}" | awk '{ print $1 }')"
+
+  python3 - "${REPO_ROOT}/packaging/distro/deb/control" \
+    "${pkg_dir}/DEBIAN/control" \
+    "${package_name}" \
+    "${VERSION}" \
+    "${DEB_ARCH}" \
+    "${installed_size}" \
+    "${shlibs_deps}" <<'EOF'
+import sys
+
+src_path, dst_path, pkg_name, version, deb_arch, installed_size, shlibs_deps = sys.argv[1:8]
+
+with open(src_path, "r", encoding="utf-8") as fh:
+    raw = fh.read().strip()
+
+stanzas = []
+for block in raw.split("\n\n"):
+    lines = block.splitlines()
+    fields = []
+    for line in lines:
+        if line.startswith((" ", "\t")):
+            if not fields:
+                raise SystemExit(f"Unexpected continuation line in {src_path}: {line!r}")
+            fields[-1] = (fields[-1][0], fields[-1][1] + "\n" + line)
+        else:
+            key, sep, value = line.partition(":")
+            if not sep:
+                raise SystemExit(f"Malformed control line in {src_path}: {line!r}")
+            fields.append((key.strip(), value.lstrip()))
+    stanzas.append(fields)
+
+if not stanzas:
+    raise SystemExit(f"No stanzas found in {src_path}")
+
+source_map = dict(stanzas[0])
+pkg_fields = next((s for s in stanzas[1:] if dict(s).get("Package") == pkg_name), None)
+if pkg_fields is None:
+    raise SystemExit(f"Package stanza '{pkg_name}' not found in {src_path}")
+pkg_map = dict(pkg_fields)
+
+def resolve_depends(raw_depends: str) -> str:
+    items = []
+    for token in raw_depends.split(","):
+        dep = token.strip()
+        if not dep or dep == "${misc:Depends}":
+            continue
+        if dep == "${shlibs:Depends}":
+            for resolved in shlibs_deps.split(","):
+                r = resolved.strip()
+                if r and r not in items:
+                    items.append(r)
+        elif dep not in items:
+            items.append(dep)
+    return ", ".join(items)
+
+out_lines = [
+    f"Package: {pkg_name}",
+    f"Version: {version}",
+    f"Architecture: {deb_arch}",
+    f"Section: {pkg_map.get('Section', source_map['Section'])}",
+    f"Priority: {pkg_map.get('Priority', source_map['Priority'])}",
+    f"Maintainer: {source_map['Maintainer']}",
+    f"Installed-Size: {installed_size}",
+]
+
+depends = resolve_depends(pkg_map.get("Depends", ""))
+if depends:
+    out_lines.append(f"Depends: {depends}")
+if "Recommends" in pkg_map:
+    out_lines.append(f"Recommends: {pkg_map['Recommends']}")
+if "Homepage" in source_map:
+    out_lines.append(f"Homepage: {source_map['Homepage']}")
+out_lines.append(f"Description: {pkg_map['Description']}")
+
+rendered = "\n".join(out_lines) + "\n"
+if "${" in rendered:
+    raise SystemExit(f"Unresolved substitution variable in generated control for {pkg_name}:\n{rendered}")
+
+with open(dst_path, "w", encoding="utf-8") as fh:
+    fh.write(rendered)
+EOF
+  chmod 0644 "${pkg_dir}/DEBIAN/control"
+}
+
+# Stage linux-doctor-agent (matches packaging/distro/deb/rules).
+AGENT_STAGE="${STAGE_ROOT}/linux-doctor-agent"
+mkdir -p "${AGENT_STAGE}/usr/libexec/linux-doctor" \
+         "${AGENT_STAGE}/usr/lib/systemd/system" \
+         "${AGENT_STAGE}/usr/share/dbus-1/system.d" \
+         "${AGENT_STAGE}/usr/share/dbus-1/system-services" \
+         "${AGENT_STAGE}/usr/share/polkit-1/actions" \
+         "${AGENT_STAGE}/usr/share/linux-doctor/rules" \
+         "${AGENT_STAGE}/usr/share/doc/linux-doctor-agent"
+install -m0755 "${BIN_DIR}/privileged-agent" \
+  "${AGENT_STAGE}/usr/libexec/linux-doctor/privileged-agent"
+install -m0644 packaging/systemd/linux-doctor-agent.service \
+  "${AGENT_STAGE}/usr/lib/systemd/system/linux-doctor-agent.service"
+install -m0644 packaging/dbus/org.linuxdoctor.Agent1.conf \
+  "${AGENT_STAGE}/usr/share/dbus-1/system.d/org.linuxdoctor.Agent1.conf"
+install -m0644 packaging/dbus/org.linuxdoctor.Agent1.service \
+  "${AGENT_STAGE}/usr/share/dbus-1/system-services/org.linuxdoctor.Agent1.service"
+install -m0644 packaging/polkit/org.linuxdoctor.agent.policy \
+  "${AGENT_STAGE}/usr/share/polkit-1/actions/org.linuxdoctor.agent.policy"
+cp -r rules/catalog rules/schemas "${AGENT_STAGE}/usr/share/linux-doctor/rules/"
+normalize_tree_modes "${AGENT_STAGE}/usr/share/linux-doctor/rules"
+install -m0644 LICENSE "${AGENT_STAGE}/usr/share/doc/linux-doctor-agent/copyright"
+install -m0644 README.md "${AGENT_STAGE}/usr/share/doc/linux-doctor-agent/README.md"
+
+mkdir -p "${AGENT_STAGE}/DEBIAN"
+write_deb_control "linux-doctor-agent" "${AGENT_STAGE}" "libc6, libgcc-s1"
+install -m0755 packaging/distro/deb/postinst "${AGENT_STAGE}/DEBIAN/postinst"
+install -m0755 packaging/distro/deb/prerm "${AGENT_STAGE}/DEBIAN/prerm"
+install -m0755 packaging/distro/deb/postrm "${AGENT_STAGE}/DEBIAN/postrm"
+
+# Stage linux-doctor-desktop (rules are embedded via include_str! in ld-app-service;
+# omit /usr/share/linux-doctor/rules/ so agent and desktop .debs have zero overlap).
+DESKTOP_STAGE="${STAGE_ROOT}/linux-doctor-desktop"
+mkdir -p "${DESKTOP_STAGE}/usr/bin" \
+         "${DESKTOP_STAGE}/usr/share/linux-doctor/qml" \
+         "${DESKTOP_STAGE}/usr/share/doc/linux-doctor-desktop"
+install -m0755 "${BIN_DIR}/linux-doctor-desktop" \
+  "${DESKTOP_STAGE}/usr/bin/linux-doctor-desktop"
+cp -r apps/desktop/qml/. "${DESKTOP_STAGE}/usr/share/linux-doctor/qml/"
+normalize_tree_modes "${DESKTOP_STAGE}/usr/share/linux-doctor/qml"
+install -m0644 LICENSE "${DESKTOP_STAGE}/usr/share/doc/linux-doctor-desktop/copyright"
+install -m0644 README.md "${DESKTOP_STAGE}/usr/share/doc/linux-doctor-desktop/README.md"
+
+mkdir -p "${DESKTOP_STAGE}/DEBIAN"
+write_deb_control "linux-doctor-desktop" "${DESKTOP_STAGE}" "libc6, libgcc-s1"
+
+AGENT_DEB="${OUT_DIR}/linux-doctor-agent_${VERSION}_${DEB_ARCH}.deb"
+DESKTOP_DEB="${OUT_DIR}/linux-doctor-desktop_${VERSION}_${DEB_ARCH}.deb"
+
+"${DPKG_DEB}" --root-owner-group --build "${AGENT_STAGE}" "${AGENT_DEB}"
+"${DPKG_DEB}" --root-owner-group --build "${DESKTOP_STAGE}" "${DESKTOP_DEB}"
+
+AGENT_PATHS="${STAGE_ROOT}/agent-paths.txt"
+DESKTOP_PATHS="${STAGE_ROOT}/desktop-paths.txt"
+"${DPKG_DEB}" --contents "${AGENT_DEB}" | awk '$1 !~ /^d/ { print $6 }' | sort -u > "${AGENT_PATHS}"
+"${DPKG_DEB}" --contents "${DESKTOP_DEB}" | awk '$1 !~ /^d/ { print $6 }' | sort -u > "${DESKTOP_PATHS}"
+OVERLAP="$(comm -12 "${AGENT_PATHS}" "${DESKTOP_PATHS}")"
+if [[ -n "${OVERLAP}" ]]; then
+  echo "ERROR: Overlapping file paths between linux-doctor-agent and linux-doctor-desktop .deb packages:" >&2
+  echo "${OVERLAP}" >&2
+  exit 1
+fi
+
+echo "Built split Debian packages (zero overlapping file paths verified):"
+echo "  ${AGENT_DEB}"
+echo "  ${DESKTOP_DEB}"
