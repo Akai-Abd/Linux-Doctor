@@ -102,7 +102,7 @@ fn rejects_nul_and_control_characters_in_args() {
 }
 
 #[test]
-fn enforces_apt_get_simulate_and_dpkg_read_only_guards() {
+fn enforces_apt_get_simulate_and_override_guards() {
     assert!(
         validate_probe_request(&make_request("/usr/bin/apt-get", &["install", "vim"])).is_err()
     );
@@ -116,11 +116,60 @@ fn enforces_apt_get_simulate_and_dpkg_read_only_guards() {
     assert!(
         validate_probe_request(&make_request(
             "/usr/bin/apt-get",
-            &["-s", "--simulate=false", "check"]
+            &["-s", "-qoAPT::Get::Simulate=false", "install", "vim"]
         ))
         .is_err()
     );
+    assert!(
+        validate_probe_request(&make_request(
+            "/usr/bin/apt-get",
+            &["-s", "-c", "/tmp/override.conf", "check"]
+        ))
+        .is_err()
+    );
+    assert!(
+        validate_probe_request(&make_request(
+            "/usr/bin/apt-get",
+            &["-s", "--config-file=/tmp/override.conf", "check"]
+        ))
+        .is_err()
+    );
+    assert!(
+        validate_probe_request(&make_request(
+            "/usr/bin/apt-get",
+            &["-s", "-qc/tmp/override.conf", "check"]
+        ))
+        .is_err()
+    );
+    assert!(
+        validate_probe_request(&make_request("/usr/bin/apt-get", &["install", "--", "-s"]))
+            .is_err()
+    );
+    for neg_flag in [
+        "--no-simulate",
+        "--simulate=false",
+        "--dry-run=false",
+        "--no-dry-run",
+        "--just-print=false",
+        "--no-just-print",
+        "--recon=false",
+        "--no-recon",
+        "--no-act=false",
+        "--no-no-act",
+    ] {
+        assert!(
+            validate_probe_request(&make_request(
+                "/usr/bin/apt-get",
+                &["-s", neg_flag, "check"]
+            ))
+            .is_err(),
+            "{neg_flag} must be rejected"
+        );
+    }
     assert!(validate_probe_request(&make_request("/usr/bin/apt-get", &["-s", "update"])).is_err());
+    assert!(
+        validate_probe_request(&make_request("/usr/bin/apt-get", &["-s", "--", "update"])).is_err()
+    );
     assert!(validate_probe_request(&make_request("/usr/bin/apt-get", &["-s", "check"])).is_ok());
     assert!(
         validate_probe_request(&make_request("/usr/bin/apt-get", &["--simulate", "check"])).is_ok()
@@ -139,13 +188,31 @@ fn enforces_apt_get_simulate_and_dpkg_read_only_guards() {
         })
         .is_ok()
     );
+}
 
+#[test]
+fn enforces_dpkg_read_only_allowlist_and_terminator_guards() {
     assert!(
         validate_probe_request(&make_request("/usr/bin/dpkg", &["--configure", "-a"])).is_err()
     );
     assert!(validate_probe_request(&make_request("/usr/bin/dpkg", &["--audit", "-i"])).is_err());
     assert!(validate_probe_request(&make_request("/usr/bin/dpkg", &["-l", "--remove"])).is_err());
     assert!(validate_probe_request(&make_request("/usr/bin/dpkg", &["-is", "bash"])).is_err());
+    for bad_dpkg in [
+        &["--clear-selections", "--", "--audit"][..],
+        &["--clear-avail", "--", "--audit"][..],
+        &["--forget-old-unavail", "--", "--audit"][..],
+        &["--set-selections", "--audit"][..],
+        &["--merge-avail", "--audit"][..],
+        &["--update-avail", "--audit"][..],
+        &["--triggers-only", "--audit"][..],
+        &["--", "--audit"][..],
+    ] {
+        assert!(
+            validate_probe_request(&make_request("/usr/bin/dpkg", bad_dpkg)).is_err(),
+            "{bad_dpkg:?} must be rejected"
+        );
+    }
     assert!(validate_probe_request(&make_request("/usr/bin/dpkg", &["--audit"])).is_ok());
     assert!(validate_probe_request(&make_request("/usr/bin/dpkg", &["-l"])).is_ok());
     assert!(validate_probe_request(&make_request("/usr/bin/dpkg", &["--list"])).is_ok());

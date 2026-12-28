@@ -146,33 +146,13 @@ impl ProbeRunner for SystemProbeRunner {
         }
 
         let join = tokio::task::spawn_blocking(move || {
-            let mut output = run_command_bounded(
+            run_with_optional_version(
                 request.program,
                 &request.args,
                 request.timeout,
                 request.max_output_bytes,
-            );
-            if let Some(version_args) = request.capture_version_args
-                && !matches!(
-                    output.status,
-                    ProbeStatus::ToolMissing | ProbeStatus::PermissionDenied
-                )
-            {
-                let owned_args: Vec<String> =
-                    version_args.iter().map(|s| (*s).to_owned()).collect();
-                let ver_timeout = request.timeout.min(VERSION_CAPTURE_TIMEOUT);
-                let ver_out = run_command_bounded(
-                    request.program,
-                    &owned_args,
-                    ver_timeout,
-                    VERSION_CAPTURE_MAX_BYTES,
-                );
-                if ver_out.status == ProbeStatus::Ok {
-                    output.tool_version = first_non_empty_line(&ver_out.stdout)
-                        .or_else(|| first_non_empty_line(&ver_out.stderr));
-                }
-            }
-            output
+                request.capture_version_args,
+            )
         })
         .await;
 
@@ -380,31 +360,58 @@ fn has_forbidden_char(value: &str) -> bool {
     value.chars().any(|c| c == '\0' || c.is_control())
 }
 
+fn option_args_before_terminator(args: &[String]) -> &[String] {
+    args.iter()
+        .position(|arg| arg == "--")
+        .map_or(args, |idx| &args[..idx])
+}
+
 fn validate_apt_get_args(args: &[String]) -> Result<(), String> {
-    let has_simulate = args.iter().any(|arg| arg == "-s" || arg == "--simulate");
+    let option_args = option_args_before_terminator(args);
+    let has_simulate = option_args
+        .iter()
+        .any(|arg| arg == "-s" || arg == "--simulate");
     if !has_simulate {
-        return Err("apt-get probes must include -s or --simulate.".to_owned());
+        return Err("apt-get probes must include -s or --simulate before --.".to_owned());
     }
-    for arg in args {
+    for arg in option_args {
         let is_option_override = arg == "--option"
             || arg.starts_with("--option=")
-            || (arg.starts_with("-o") && !arg.starts_with("--"));
-        let disables_simulate = arg == "--no-simulate"
-            || (arg.starts_with("--simulate=") && arg != "--simulate=true")
-            || (arg.starts_with("--no-act=") && arg != "--no-act=true");
-        let is_unsafe_subcommand = matches!(
+            || arg == "--config-file"
+            || arg.starts_with("--config-file=")
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.chars().skip(1).any(|c| matches!(c, 'o' | 'c')));
+        let disables_simulate = matches!(
             arg.as_str(),
-            "update" | "source" | "download" | "changelog" | "clean" | "autoclean"
-        );
-        if is_option_override || disables_simulate || is_unsafe_subcommand {
+            "--no-simulate" | "--no-dry-run" | "--no-just-print" | "--no-recon" | "--no-no-act"
+        ) || [
+            "--simulate=",
+            "--dry-run=",
+            "--just-print=",
+            "--recon=",
+            "--no-act=",
+        ]
+        .iter()
+        .any(|prefix| arg.strip_prefix(prefix).is_some_and(|val| val != "true"));
+        if is_option_override || disables_simulate {
             return Err("apt-get argument is not permitted for read-only simulation.".to_owned());
         }
+    }
+    if args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "update" | "source" | "download" | "changelog" | "clean" | "autoclean"
+        )
+    }) {
+        return Err("apt-get subcommand is not permitted for read-only simulation.".to_owned());
     }
     Ok(())
 }
 
 fn validate_dpkg_args(args: &[String]) -> Result<(), String> {
-    let has_read_only = args.iter().any(|arg| {
+    let option_args = option_args_before_terminator(args);
+    let has_read_only = option_args.iter().any(|arg| {
         matches!(
             arg.as_str(),
             "--audit" | "-l" | "--list" | "-s" | "--status"
@@ -412,28 +419,18 @@ fn validate_dpkg_args(args: &[String]) -> Result<(), String> {
     });
     if !has_read_only {
         return Err(
-            "dpkg probes must include one of --audit, -l, --list, -s, or --status.".to_owned(),
+            "dpkg probes must include one of --audit, -l, --list, -s, or --status before --."
+                .to_owned(),
         );
     }
-    for arg in args {
-        let is_mutating_exact = matches!(
-            arg.as_str(),
-            "-i" | "--install" | "--configure" | "-r" | "--remove" | "-P" | "--purge" | "--unpack"
-        );
-        let is_mutating_prefixed = [
-            "--install=",
-            "--configure=",
-            "--remove=",
-            "--purge=",
-            "--unpack=",
-        ]
-        .iter()
-        .any(|prefix| arg.starts_with(prefix));
-        let is_mutating_short_cluster = arg.starts_with('-')
-            && !arg.starts_with("--")
-            && arg.chars().skip(1).any(|c| matches!(c, 'i' | 'r' | 'P'));
-        if is_mutating_exact || is_mutating_prefixed || is_mutating_short_cluster {
-            return Err("Mutating dpkg arguments are not permitted.".to_owned());
+    for arg in option_args {
+        if arg.starts_with('-')
+            && !matches!(
+                arg.as_str(),
+                "--audit" | "-l" | "--list" | "-s" | "--status"
+            )
+        {
+            return Err("dpkg flag is not permitted for read-only inspection.".to_owned());
         }
     }
     Ok(())
@@ -451,12 +448,65 @@ fn elapsed_millis(started: Instant) -> u64 {
 }
 
 fn join_reader(
+    stream_name: &str,
     handle: Option<std::thread::JoinHandle<io::Result<(String, bool)>>>,
-) -> (String, bool) {
-    handle
-        .and_then(|thread| thread.join().ok())
-        .and_then(Result::ok)
-        .unwrap_or_default()
+) -> Result<(String, bool), String> {
+    let Some(thread) = handle else {
+        return Ok((String::new(), false));
+    };
+    match thread.join() {
+        Ok(Ok(data)) => Ok(data),
+        Ok(Err(err)) => Err(format!(
+            "Failed to read probe {stream_name}: {}",
+            redact_text(&err.to_string()).0
+        )),
+        Err(_) => Err(format!("Probe {stream_name} reader panicked.")),
+    }
+}
+
+fn combine_reader_errors(
+    stdout_error: Option<String>,
+    stderr_error: Option<String>,
+) -> Option<String> {
+    match (stdout_error, stderr_error) {
+        (Some(out_err), Some(err_err)) => Some(format!("{out_err} {err_err}")),
+        (Some(err), None) | (None, Some(err)) => Some(err),
+        (None, None) => None,
+    }
+}
+
+fn append_reason(base: String, extra: Option<String>) -> String {
+    match extra {
+        Some(note) => format!("{base} {note}"),
+        None => base,
+    }
+}
+
+pub(crate) fn run_with_optional_version(
+    program: &str,
+    args: &[String],
+    timeout: Duration,
+    max_output_bytes: usize,
+    capture_version_args: Option<&[&str]>,
+) -> ProbeOutput {
+    let started = Instant::now();
+    let mut output = run_command_bounded(program, args, timeout, max_output_bytes);
+    if let Some(version_args) = capture_version_args
+        && matches!(output.status, ProbeStatus::Ok | ProbeStatus::NonZeroExit)
+    {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if !remaining.is_zero() {
+            let owned_args: Vec<String> = version_args.iter().map(|s| (*s).to_owned()).collect();
+            let ver_timeout = VERSION_CAPTURE_TIMEOUT.min(remaining);
+            let ver_out =
+                run_command_bounded(program, &owned_args, ver_timeout, VERSION_CAPTURE_MAX_BYTES);
+            if ver_out.status == ProbeStatus::Ok {
+                output.tool_version = first_non_empty_line(&ver_out.stdout)
+                    .or_else(|| first_non_empty_line(&ver_out.stderr));
+            }
+        }
+    }
+    output
 }
 
 fn reap_child(child: &mut Child) {
@@ -535,22 +585,62 @@ pub(crate) fn run_command_bounded(
         .map(|stream| std::thread::spawn(move || read_stream_bounded(stream, max_output_bytes)));
 
     let wait_result = wait_with_timeout(&mut child, started, timeout);
-    let (stdout, stdout_truncated) = join_reader(stdout_handle);
-    let (stderr, stderr_truncated) = join_reader(stderr_handle);
+    let (stdout, stdout_truncated, stdout_error) = match join_reader("stdout", stdout_handle) {
+        Ok((text, trunc)) => (text, trunc, None),
+        Err(msg) => (String::new(), false, Some(msg)),
+    };
+    let (stderr, stderr_truncated, stderr_error) = match join_reader("stderr", stderr_handle) {
+        Ok((text, trunc)) => (text, trunc, None),
+        Err(msg) => (String::new(), false, Some(msg)),
+    };
     let truncated = stdout_truncated || stderr_truncated;
+    let reader_error = combine_reader_errors(stdout_error, stderr_error);
     let duration_ms = elapsed_millis(started);
 
+    finalize_probe_output(
+        wait_result,
+        stdout,
+        stderr,
+        truncated,
+        duration_ms,
+        reader_error,
+    )
+}
+
+fn finalize_probe_output(
+    wait_result: WaitOutcome,
+    stdout: String,
+    stderr: String,
+    truncated: bool,
+    duration_ms: u64,
+    reader_error: Option<String>,
+) -> ProbeOutput {
     match wait_result {
-        WaitOutcome::Exited(status) if status.success() => ProbeOutput {
-            status: ProbeStatus::Ok,
-            exit_code: status.code(),
-            stdout,
-            stderr,
-            truncated,
-            duration_ms,
-            tool_version: None,
-            reason: None,
-        },
+        WaitOutcome::Exited(status) if status.success() => {
+            if let Some(err_reason) = reader_error {
+                ProbeOutput {
+                    status: ProbeStatus::Failed,
+                    exit_code: status.code(),
+                    stdout,
+                    stderr,
+                    truncated,
+                    duration_ms,
+                    tool_version: None,
+                    reason: Some(err_reason),
+                }
+            } else {
+                ProbeOutput {
+                    status: ProbeStatus::Ok,
+                    exit_code: status.code(),
+                    stdout,
+                    stderr,
+                    truncated,
+                    duration_ms,
+                    tool_version: None,
+                    reason: None,
+                }
+            }
+        }
         WaitOutcome::Exited(status) => {
             let exit_code = status.code();
             let code_label = exit_code.map_or_else(|| "signal".to_owned(), |code| code.to_string());
@@ -562,7 +652,10 @@ pub(crate) fn run_command_bounded(
                 truncated,
                 duration_ms,
                 tool_version: None,
-                reason: Some(format!("Probe exited with status {code_label}.")),
+                reason: Some(append_reason(
+                    format!("Probe exited with status {code_label}."),
+                    reader_error,
+                )),
             }
         }
         WaitOutcome::TimedOut => ProbeOutput {
@@ -573,7 +666,10 @@ pub(crate) fn run_command_bounded(
             truncated,
             duration_ms,
             tool_version: None,
-            reason: Some("Probe exceeded its timeout budget and was terminated.".to_owned()),
+            reason: Some(append_reason(
+                "Probe exceeded its timeout budget and was terminated.".to_owned(),
+                reader_error,
+            )),
         },
         WaitOutcome::Failed(err) => ProbeOutput {
             status: ProbeStatus::Failed,
@@ -583,9 +679,12 @@ pub(crate) fn run_command_bounded(
             truncated,
             duration_ms,
             tool_version: None,
-            reason: Some(format!(
-                "Failed while waiting for probe: {}",
-                redact_text(&err.to_string()).0
+            reason: Some(append_reason(
+                format!(
+                    "Failed while waiting for probe: {}",
+                    redact_text(&err.to_string()).0
+                ),
+                reader_error,
             )),
         },
     }
@@ -712,5 +811,101 @@ mod tests {
                 .unwrap_or("")
                 .contains("greater than zero")
         );
+    }
+
+    #[test]
+    fn run_with_optional_version_skips_after_timeout_and_respects_remaining_budget() {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ld-probe-ver-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("probe.sh");
+        let count_file = dir.join("count");
+        let body = format!(
+            "#!/bin/sh\necho x >> '{}'\nif [ \"$1\" = \"--version\" ]; then\n  exec sleep \"$2\"\nelse\n  exec sleep \"$1\"\nfi\n",
+            count_file.display()
+        );
+        fs::write(&script, body).unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+
+        // Primary times out -> version capture must not run at all.
+        let started = Instant::now();
+        let timed_out = run_with_optional_version(
+            script.to_str().unwrap(),
+            &["2".to_owned()],
+            Duration::from_millis(80),
+            1024,
+            Some(&["--version", "1"]),
+        );
+        assert_eq!(timed_out.status, ProbeStatus::TimedOut);
+        assert_eq!(timed_out.tool_version, None);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
+
+        // Primary succeeds after ~100ms of a 220ms budget -> version sleep of 1s must be cut off
+        // by remaining budget rather than getting a fresh 2s timeout.
+        fs::write(&count_file, "").unwrap();
+        let started = Instant::now();
+        let capped = run_with_optional_version(
+            script.to_str().unwrap(),
+            &["0.1".to_owned()],
+            Duration::from_millis(220),
+            1024,
+            Some(&["--version", "1"]),
+        );
+        let elapsed = started.elapsed();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(capped.status, ProbeStatus::Ok);
+        assert_eq!(capped.tool_version, None);
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "version capture exceeded remaining budget: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn join_reader_and_finalize_surface_io_errors_and_panics() {
+        let io_thread = std::thread::spawn(|| {
+            Err::<(String, bool), io::Error>(io::Error::other("read failed /home/alice token=abc"))
+        });
+        let io_err = join_reader("stdout", Some(io_thread)).unwrap_err();
+        assert!(io_err.contains("Failed to read probe stdout"));
+        assert!(!io_err.contains("/home/alice"));
+        assert!(!io_err.contains("token=abc"));
+        assert!(io_err.contains("[HOME_PATH]"));
+        assert!(io_err.contains("[REDACTED]"));
+
+        let panic_thread = std::thread::spawn(|| -> io::Result<(String, bool)> {
+            panic!("reader boom");
+        });
+        let panic_err = join_reader("stderr", Some(panic_thread)).unwrap_err();
+        assert_eq!(panic_err, "Probe stderr reader panicked.");
+
+        let true_bin = first_existing(&["/bin/true", "/usr/bin/true"]);
+        let ok_exit = Command::new(true_bin).status().unwrap();
+        let failed = finalize_probe_output(
+            WaitOutcome::Exited(ok_exit),
+            String::new(),
+            String::new(),
+            false,
+            5,
+            Some(panic_err.clone()),
+        );
+        assert_eq!(failed.status, ProbeStatus::Failed);
+        assert_eq!(failed.reason.as_deref(), Some(panic_err.as_str()));
+
+        let false_bin = first_existing(&["/bin/false", "/usr/bin/false"]);
+        let nonzero_exit = Command::new(false_bin).status().unwrap();
+        let nonzero = finalize_probe_output(
+            WaitOutcome::Exited(nonzero_exit),
+            String::new(),
+            String::new(),
+            false,
+            5,
+            Some(panic_err.clone()),
+        );
+        assert_eq!(nonzero.status, ProbeStatus::NonZeroExit);
+        assert!(nonzero.reason.as_deref().unwrap_or("").contains(&panic_err));
     }
 }
