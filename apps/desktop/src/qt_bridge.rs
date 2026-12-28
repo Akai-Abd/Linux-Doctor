@@ -500,6 +500,7 @@ async fn run_repair_background(
     let _ = qt_thread.queue(move |mut qobject| {
         let _ = qobject.rust().requests.begin_snapshot();
         qobject.rust().requests.invalidate_finding();
+        qobject.rust().requests.invalidate_repair_review();
         qobject.as_mut().rust_mut().active_repair_cancel = None;
         qobject.as_mut().set_is_repairing(false);
 
@@ -591,9 +592,10 @@ impl ffi::LinuxDoctorBridge {
                         if !qobject.rust().requests.is_latest_snapshot(req_id) {
                             return;
                         }
-                        // Prevent any in-flight finding lookup from an earlier snapshot from
-                        // splicing stale detail into this replacement snapshot.
+                        // Prevent any in-flight finding or repair review lookup from an earlier
+                        // snapshot from splicing stale detail into this replacement snapshot.
                         qobject.rust().requests.invalidate_finding();
+                        qobject.rust().requests.invalidate_repair_review();
                         qobject.as_mut().rust_mut().cached_shell = Some(shell);
                         qobject
                             .as_mut()
@@ -624,6 +626,9 @@ impl ffi::LinuxDoctorBridge {
         if let Some(valid) = validate_page_id(&raw) {
             if valid != "finding_detail" {
                 self.rust().requests.invalidate_finding();
+            }
+            if valid != "repair_review" {
+                self.rust().requests.invalidate_repair_review();
             }
             self.as_mut().set_current_page(QString::from(valid));
             let title = ScreenId::ALL
@@ -773,10 +778,12 @@ impl ffi::LinuxDoctorBridge {
                         };
                         let findings_count = data.findings.len();
                         let _ = qt_thread.queue(move |mut qobject| {
-                            // Advance snapshot sequence and invalidate finding lookups so older
-                            // refresh_snapshot or select_finding work cannot corrupt post-scan state.
+                            // Advance snapshot sequence and invalidate dependent lookups so older
+                            // refresh_snapshot, select_finding, or select_repair_playbook work
+                            // cannot corrupt post-scan state.
                             let _ = qobject.rust().requests.begin_snapshot();
                             qobject.rust().requests.invalidate_finding();
+                            qobject.rust().requests.invalidate_repair_review();
                             qobject.as_mut().rust_mut().active_cancel = None;
                             qobject.as_mut().rust_mut().cached_shell = Some(shell);
                             qobject.as_mut().set_is_scanning(false);
@@ -900,6 +907,12 @@ impl ffi::LinuxDoctorBridge {
 
     /// Loads a playbook repair review from `ld-app-service` and navigates to `repair_review`.
     pub fn select_repair_playbook(mut self: Pin<&mut Self>, playbook_id: &QString) {
+        if self.rust().is_repairing {
+            self.as_mut().set_status_message(QString::from(
+                "Cannot open a different repair plan while a repair is running.",
+            ));
+            return;
+        }
         let req_id = self.rust().requests.begin_repair_review();
         let trimmed = playbook_id.to_string().trim().to_owned();
         if trimmed.is_empty() {
@@ -928,7 +941,9 @@ impl ffi::LinuxDoctorBridge {
             match service.prepare_repair_review(&trimmed).await {
                 Ok(review) => {
                     let _ = qt_thread.queue(move |mut qobject| {
-                        if !qobject.rust().requests.is_latest_repair_review(req_id) {
+                        if !qobject.rust().requests.is_latest_repair_review(req_id)
+                            || qobject.rust().is_repairing
+                        {
                             return;
                         }
                         let title = review.title.clone();
@@ -1398,16 +1413,19 @@ mod tests {
         let in_flight_refresh = counters.begin_snapshot();
         assert!(counters.is_latest_snapshot(in_flight_refresh));
 
-        // Simulates run_scan completion advancing the snapshot counter and invalidating any
-        // in-flight finding lookup before applying fresh post-scan state.
+        // Simulates run_scan / repair completion advancing the snapshot counter and invalidating
+        // any in-flight finding or repair review lookup before applying fresh post-scan state.
         let in_flight_finding = counters.begin_finding();
+        let in_flight_review = counters.begin_repair_review();
         let in_flight_search = counters.begin_search();
         let post_scan = counters.begin_snapshot();
         counters.invalidate_finding();
+        counters.invalidate_repair_review();
         assert!(post_scan > in_flight_refresh);
         assert!(!counters.is_latest_snapshot(in_flight_refresh));
         assert!(counters.is_latest_snapshot(post_scan));
         assert!(!counters.is_latest_finding(in_flight_finding));
+        assert!(!counters.is_latest_repair_review(in_flight_review));
         assert!(counters.is_latest_search(in_flight_search));
     }
 
