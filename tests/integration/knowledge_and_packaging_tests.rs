@@ -1222,12 +1222,26 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "if \"${\" in rendered:",
         "\"${misc:Depends}\"",
         "\"${shlibs:Depends}\"",
+        "resolve_shlibs_depends",
+        "readelf -d",
+        "(NEEDED)",
+        "dpkg-shlibdeps",
+        "Unexpected NEEDED shared library",
     ] {
         assert!(
             deb_script.contains(needle),
             "scripts/build-deb-packages.sh missing required token: {needle}"
         );
     }
+    assert!(
+        !deb_script.contains("write_deb_control \"linux-doctor-agent\" \"${AGENT_STAGE}\" \"libc6"),
+        "scripts/build-deb-packages.sh must resolve agent shlibs from ELF instead of hardcoding deps"
+    );
+    assert!(
+        !deb_script
+            .contains("write_deb_control \"linux-doctor-desktop\" \"${DESKTOP_STAGE}\" \"libc6"),
+        "scripts/build-deb-packages.sh must resolve desktop shlibs from ELF instead of hardcoding deps"
+    );
     let desktop_deb_code: String = deb_script
         .split("# Stage linux-doctor-desktop")
         .nth(1)

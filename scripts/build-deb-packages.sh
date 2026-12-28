@@ -98,12 +98,92 @@ normalize_tree_modes() {
   find "${dir}" -type f -exec chmod 0644 {} +
 }
 
+resolve_shlibs_depends() {
+  local binary_path="$1"
+  local readelf_out
+  local -a needed_libs=()
+  local -a unique_pkgs=()
+  local lib pkg
+
+  if ! command -v readelf >/dev/null 2>&1; then
+    echo "ERROR: readelf not found; required to inspect ELF NEEDED dependencies." >&2
+    exit 1
+  fi
+
+  readelf_out="$(readelf -d "${binary_path}")"
+  mapfile -t needed_libs < <(
+    printf '%s\n' "${readelf_out}" | sed -n 's/.*(NEEDED).*Shared library: \[\([^]]*\)\].*/\1/p'
+  )
+
+  if [[ "${#needed_libs[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  # Fail fast on any unexpected shared library (including cross-arch builds).
+  for lib in "${needed_libs[@]}"; do
+    case "${lib}" in
+      libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|ld-linux-*.so.*)
+        pkg="libc6"
+        ;;
+      libgcc_s.so.1)
+        pkg="libgcc-s1"
+        ;;
+      *)
+        echo "ERROR: Unexpected NEEDED shared library '${lib}' in ${binary_path}." >&2
+        echo "Update resolve_shlibs_depends in scripts/build-deb-packages.sh before packaging." >&2
+        exit 1
+        ;;
+    esac
+    if [[ " ${unique_pkgs[*]-} " != *" ${pkg} "* ]]; then
+      unique_pkgs+=("${pkg}")
+    fi
+  done
+
+  if command -v dpkg-shlibdeps >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1 \
+    && [[ "$(dpkg --print-architecture)" == "${DEB_ARCH}" ]]; then
+    local shlib_dir="${STAGE_ROOT}/shlibdeps"
+    local shlib_out shlib_deps
+    mkdir -p "${shlib_dir}/debian"
+    cp "${REPO_ROOT}/packaging/distro/deb/control" "${shlib_dir}/debian/control"
+    shlib_out="$(cd "${shlib_dir}" && dpkg-shlibdeps -O "${binary_path}")"
+    shlib_deps="$(printf '%s\n' "${shlib_out}" | sed -n 's/^shlibs:Depends=//p' | head -n 1)"
+    if [[ -z "${shlib_deps}" ]]; then
+      echo "ERROR: dpkg-shlibdeps returned empty shlibs:Depends for ${binary_path}." >&2
+      exit 1
+    fi
+    printf '%s\n' "${shlib_deps}"
+    return 0
+  fi
+
+  # Cross-arch / non-dpkg-shlibdeps fallback: derive minimum versions from ELF symbol versions.
+  local readelf_ver max_glibc max_gcc
+  local -a resolved=()
+  readelf_ver="$(readelf -V "${binary_path}")"
+  max_glibc="$(printf '%s\n' "${readelf_ver}" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1 || true)"
+  max_gcc="$(printf '%s\n' "${readelf_ver}" | grep -oE 'GCC_[0-9]+(\.[0-9]+)*' | sed 's/^GCC_//' | sort -Vu | tail -n 1 | sed -E 's/^([0-9]+\.[0-9]+)\.0$/\1/' || true)"
+
+  mapfile -t unique_pkgs < <(printf '%s\n' "${unique_pkgs[@]}" | sort)
+  for pkg in "${unique_pkgs[@]}"; do
+    if [[ "${pkg}" == "libc6" && -n "${max_glibc}" ]]; then
+      resolved+=("libc6 (>= ${max_glibc})")
+    elif [[ "${pkg}" == "libgcc-s1" && -n "${max_gcc}" ]]; then
+      resolved+=("libgcc-s1 (>= ${max_gcc})")
+    else
+      resolved+=("${pkg}")
+    fi
+  done
+
+  local IFS=,
+  printf '%s\n' "${resolved[*]}" | sed 's/,/, /g'
+}
+
 write_deb_control() {
   local package_name="$1"
   local pkg_dir="$2"
-  local shlibs_deps="$3"
-  local installed_size
+  local binary_path="$3"
+  local shlibs_deps installed_size
 
+  shlibs_deps="$(resolve_shlibs_depends "${binary_path}")"
   installed_size="$(du -sk "${pkg_dir}" | awk '{ print $1 }')"
 
   python3 - "${REPO_ROOT}/packaging/distro/deb/control" \
@@ -214,7 +294,7 @@ install -m0644 LICENSE "${AGENT_STAGE}/usr/share/doc/linux-doctor-agent/copyrigh
 install -m0644 README.md "${AGENT_STAGE}/usr/share/doc/linux-doctor-agent/README.md"
 
 mkdir -p "${AGENT_STAGE}/DEBIAN"
-write_deb_control "linux-doctor-agent" "${AGENT_STAGE}" "libc6, libgcc-s1"
+write_deb_control "linux-doctor-agent" "${AGENT_STAGE}" "${AGENT_STAGE}/usr/libexec/linux-doctor/privileged-agent"
 install -m0755 packaging/distro/deb/postinst "${AGENT_STAGE}/DEBIAN/postinst"
 install -m0755 packaging/distro/deb/prerm "${AGENT_STAGE}/DEBIAN/prerm"
 install -m0755 packaging/distro/deb/postrm "${AGENT_STAGE}/DEBIAN/postrm"
@@ -233,7 +313,7 @@ install -m0644 LICENSE "${DESKTOP_STAGE}/usr/share/doc/linux-doctor-desktop/copy
 install -m0644 README.md "${DESKTOP_STAGE}/usr/share/doc/linux-doctor-desktop/README.md"
 
 mkdir -p "${DESKTOP_STAGE}/DEBIAN"
-write_deb_control "linux-doctor-desktop" "${DESKTOP_STAGE}" "libc6, libgcc-s1"
+write_deb_control "linux-doctor-desktop" "${DESKTOP_STAGE}" "${DESKTOP_STAGE}/usr/bin/linux-doctor-desktop"
 
 AGENT_DEB="${OUT_DIR}/linux-doctor-agent_${VERSION}_${DEB_ARCH}.deb"
 DESKTOP_DEB="${OUT_DIR}/linux-doctor-desktop_${VERSION}_${DEB_ARCH}.deb"
