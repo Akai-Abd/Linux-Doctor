@@ -210,6 +210,8 @@ pub struct ScanRunDto {
     pub finding_details: Vec<FindingDetailDto>,
     /// Deterministic offline root-cause correlation report.
     pub correlations: CorrelationReportVm,
+    /// Deterministic offline evidence-based recommendations report.
+    pub recommendations: RecommendationsReportVm,
     /// Whether process was running as unprivileged user.
     pub running_as_root: bool,
 }
@@ -964,6 +966,8 @@ pub struct AppSnapshotDto {
     pub finding_details: Vec<FindingDetailDto>,
     /// Deterministic offline root-cause correlation report for the latest scan.
     pub correlations: CorrelationReportVm,
+    /// Deterministic offline evidence-based recommendations report for the latest scan.
+    pub recommendations: RecommendationsReportVm,
     /// Hardware screen DTO.
     pub hardware: HardwareScreenDto,
     /// CPU & Memory screen DTO.

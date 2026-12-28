@@ -1,9 +1,11 @@
 //! Unprivileged application service orchestrating platform discovery, scans, storage, and reporting.
 
 use crate::dto::{
-    AppSnapshotDto, CorrelationReportVm, KnowledgeSearchResponseVm, RepairApprovalDto,
-    RepairReviewDto, RepairTransactionDto, ReportPreviewDto, ScanRunDto, TrustedKeyDto,
+    AppSnapshotDto, CorrelationReportVm, KnowledgeSearchResponseVm, RecommendationsReportVm,
+    RepairApprovalDto, RepairReviewDto, RepairTransactionDto, ReportPreviewDto, ScanRunDto,
+    TrustedKeyDto,
 };
+use crate::recommendations::build_recommendations;
 use crate::screens::{
     REPAIR_BACKEND_STATUS, SnapshotInput, build_snapshot, correlation_report_to_dto,
     finding_to_detail, finding_to_list_item, plan_to_review_dto, report_to_dto,
@@ -224,11 +226,10 @@ impl AppService {
             };
         }
 
-        let platform_id = self
-            .platform
-            .os_info()
-            .await
-            .map_or_else(|_| "unknown".to_owned(), |os| os.id);
+        let os_info = self.platform.os_info().await.ok();
+        let platform_id = os_info
+            .as_ref()
+            .map_or_else(|| "unknown".to_owned(), |os| os.id.clone());
 
         if cancel.is_some_and(CancellationHandle::is_cancelled) {
             return AsyncActionState::Cancelled {
@@ -280,8 +281,10 @@ impl AppService {
             .iter()
             .map(|f| finding_to_detail(f, &ev_map))
             .collect();
-        let correlations =
-            correlation_report_to_dto(&correlate_findings(&output.findings, &evidence));
+        let correlation_report = correlate_findings(&output.findings, &evidence);
+        let correlations = correlation_report_to_dto(&correlation_report);
+        let recommendations =
+            build_recommendations(&correlation_report, &output.findings, os_info.as_ref());
 
         AsyncActionState::Success {
             data: ScanRunDto {
@@ -291,6 +294,7 @@ impl AppService {
                 findings,
                 finding_details,
                 correlations,
+                recommendations,
                 running_as_root: is_running_as_root(),
             },
         }
@@ -435,6 +439,51 @@ impl AppService {
         Ok(correlation_report_to_dto(&correlate_findings(
             &findings, &evidence,
         )))
+    }
+
+    /// Computes deterministic, redacted offline recommendations for the latest scan.
+    ///
+    /// Returns an empty offline report preserving `offline_only: true`, `engine_mode`,
+    /// `disclaimer`, and catalog totals (`15` articles, `7` guides, `3` playbooks) when
+    /// no scan exists yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns a safe [`SafeUiError`] if local storage queries fail.
+    pub async fn recommend_for_latest_scan(&self) -> Result<RecommendationsReportVm, SafeUiError> {
+        let os_info = self.platform.os_info().await.ok();
+        let Some(latest) = self
+            .storage
+            .list_scans(1)
+            .await
+            .map_err(SafeUiError::from_app_error)?
+            .into_iter()
+            .next()
+        else {
+            return Ok(build_recommendations(
+                &correlate_findings(&[], &[]),
+                &[],
+                os_info.as_ref(),
+            ));
+        };
+
+        let findings = self
+            .storage
+            .list_findings(latest.id)
+            .await
+            .map_err(SafeUiError::from_app_error)?;
+        let evidence = self
+            .storage
+            .list_evidence(latest.id)
+            .await
+            .map_err(SafeUiError::from_app_error)?;
+        let correlation = correlate_findings(&findings, &evidence);
+
+        Ok(build_recommendations(
+            &correlation,
+            &findings,
+            os_info.as_ref(),
+        ))
     }
 
     /// Searches all 4 offline knowledge sources (bundled guides, bundled articles,
@@ -1278,5 +1327,90 @@ mod tests {
                 .all(|step| !step.label.contains("/home/alice"))
         );
         assert!(report.uncorrelated_finding_ids.is_empty());
+    }
+
+    #[tokio::test]
+    async fn recommend_for_latest_scan_returns_empty_report_on_empty_db() {
+        let service = AppService::open_in_memory(PathBuf::from("/nonexistent"), "x86_64")
+            .expect("open in-memory service");
+
+        let empty = service
+            .recommend_for_latest_scan()
+            .await
+            .expect("recommend empty db");
+        assert!(empty.offline_only);
+        assert_eq!(empty.engine_mode, "deterministic_evidence_links_v1");
+        assert!(!empty.disclaimer.is_empty());
+        assert!(empty.chain_recommendations.is_empty());
+        assert!(empty.finding_recommendations.is_empty());
+        assert_eq!(empty.catalog_articles_total, 15);
+        assert_eq!(empty.catalog_guides_total, 7);
+        assert_eq!(empty.catalog_playbooks_total, 3);
+    }
+
+    #[tokio::test]
+    async fn recommend_for_latest_scan_returns_redacted_bundles_after_scan() {
+        let service = AppService::open_in_memory(PathBuf::from("/nonexistent"), "x86_64")
+            .expect("open in-memory service");
+        let scan_id = ScanId::new();
+        let now = UnixMillis(1_760_000_000_000);
+        let summary = ScanSummary {
+            id: scan_id,
+            status: ScanStatus::Completed,
+            started_at: now,
+            completed_at: Some(now),
+            collectors_total: 1,
+            collectors_completed: 1,
+            findings_total: 2,
+            errors_total: 0,
+        };
+        service
+            .storage
+            .create_scan(&summary)
+            .await
+            .expect("create scan");
+        let low_mem = sample_finding(
+            scan_id,
+            "system.memory.low_available",
+            "Low memory for /home/alice",
+            Severity::High,
+            Vec::new(),
+            "low_mem",
+            now,
+        );
+        let no_swap = sample_finding(
+            scan_id,
+            "system.memory.no_swap_configured",
+            "No swap configured",
+            Severity::Medium,
+            Vec::new(),
+            "no_swap",
+            now,
+        );
+        service
+            .storage
+            .save_findings(&[low_mem, no_swap])
+            .await
+            .expect("save findings");
+        service
+            .storage
+            .finish_scan(&summary)
+            .await
+            .expect("finish scan");
+
+        let report = service
+            .recommend_for_latest_scan()
+            .await
+            .expect("recommend post-scan db");
+        assert!(report.offline_only);
+        assert_eq!(report.chain_recommendations.len(), 1);
+        assert_eq!(
+            report.chain_recommendations[0].target_id,
+            "corr.memory.pressure_oom_services"
+        );
+        assert_eq!(report.finding_recommendations.len(), 2);
+        let rendered = serde_json::to_string(&report).expect("serialize recommendations");
+        assert!(!rendered.contains("/home/alice"));
+        assert!(rendered.contains("[HOME_PATH]"));
     }
 }

@@ -4,8 +4,9 @@ use crate::view_models::overview::OverviewViewModel;
 use ld_app_service::{
     AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CorrelationReportVm, CpuMemoryScreenDto,
     DiagnosticsScreenDto, FindingDetailDto, GpuDisplayScreenDto, HardwareScreenDto,
-    NetworkScreenDto, PackagesScreenDto, RepairHistoryScreenDto, RepairProgressScreenDto,
-    RepairReviewDto, ReportsScreenDto, ScreenId, SettingsScreenDto, StorageScreenDto,
+    NetworkScreenDto, PackagesScreenDto, RecommendationsReportVm, RepairHistoryScreenDto,
+    RepairProgressScreenDto, RepairReviewDto, ReportsScreenDto, ScreenId, SettingsScreenDto,
+    StorageScreenDto,
 };
 use serde::{Deserialize, Serialize};
 
@@ -88,6 +89,8 @@ pub struct DesktopShellViewModel {
     pub settings: SettingsViewModel,
     /// Deterministic offline root-cause correlation report (metadata attached to existing screens; does not add a 17th screen).
     pub correlations: CorrelationReportVm,
+    /// Deterministic offline evidence-based recommendations report (metadata attached to existing screens; does not add a 17th screen).
+    pub recommendations: RecommendationsReportVm,
 }
 
 impl DesktopShellViewModel {
@@ -119,6 +122,7 @@ impl DesktopShellViewModel {
             reports: snapshot.reports.clone(),
             settings: snapshot.settings.clone(),
             correlations: snapshot.correlations.clone(),
+            recommendations: snapshot.recommendations.clone(),
         }
     }
 }
@@ -192,6 +196,13 @@ mod tests {
         assert!(shell.correlations.offline_only);
         assert_eq!(shell.correlations.engine_mode, "deterministic_rules_v1");
         assert!(!shell.correlations.causation_disclaimer.is_empty());
+        assert_eq!(shell.recommendations, snapshot.recommendations);
+        assert!(shell.recommendations.offline_only);
+        assert_eq!(
+            shell.recommendations.engine_mode,
+            "deterministic_evidence_links_v1"
+        );
+        assert!(!shell.recommendations.disclaimer.is_empty());
     }
 
     #[tokio::test]
@@ -240,6 +251,12 @@ mod tests {
         assert_eq!(shell.navigation.len(), 16);
         assert_eq!(shell.correlations, snapshot.correlations);
         assert_eq!(shell.correlations, correlated);
+        assert_eq!(shell.recommendations, snapshot.recommendations);
+        assert!(shell.recommendations.offline_only);
+        assert_eq!(
+            shell.recommendations.engine_mode,
+            "deterministic_evidence_links_v1"
+        );
         assert!(shell.correlations.offline_only);
         assert_eq!(shell.correlations.engine_mode, "deterministic_rules_v1");
         assert!(!shell.correlations.causation_disclaimer.is_empty());

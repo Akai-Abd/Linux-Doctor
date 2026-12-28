@@ -15,6 +15,7 @@ use crate::labels::{
     finding_status_label, repair_outcome_label, required_confirmation_phrase, result_status_label,
     risk_display, severity_display, step_state_label,
 };
+use crate::recommendations::build_recommendations;
 use crate::state::ProgressState;
 use ld_collectors::{
     InstalledKernel, KernelDowngradeStatus, offline_recovery_guides, plan_kernel_downgrade,
@@ -275,10 +276,13 @@ pub(crate) fn build_snapshot(input: &SnapshotInput) -> AppSnapshotDto {
         .iter()
         .map(|f| finding_to_detail(f, &ev_map))
         .collect();
-    let correlations = correlation_report_to_dto(&correlate_findings(
+    let correlation_report = correlate_findings(&input.latest_findings, &input.latest_evidence);
+    let correlations = correlation_report_to_dto(&correlation_report);
+    let recommendations = build_recommendations(
+        &correlation_report,
         &input.latest_findings,
-        &input.latest_evidence,
-    ));
+        input.os_info.as_ref(),
+    );
     let devices = build_device_summaries(&input.devices);
     let overview = build_overview(input, finding_items, devices.len());
     let diagnostics = build_diagnostics(input, overview.scan_running);
@@ -291,6 +295,7 @@ pub(crate) fn build_snapshot(input: &SnapshotInput) -> AppSnapshotDto {
         selected_finding_detail: finding_details.first().cloned(),
         finding_details,
         correlations,
+        recommendations,
         hardware: HardwareScreenDto {
             devices,
             freshness_note: "Hardware metadata comes from bounded read-only procfs/sysfs reads."
@@ -1617,6 +1622,52 @@ mod tests {
                 .correlations
                 .uncorrelated_finding_ids
                 .is_empty()
+        );
+        assert_snapshot_recommendations(&empty_snapshot, &chained_snapshot);
+    }
+
+    fn assert_snapshot_recommendations(
+        empty_snapshot: &AppSnapshotDto,
+        chained_snapshot: &AppSnapshotDto,
+    ) {
+        assert!(empty_snapshot.recommendations.offline_only);
+        assert_eq!(
+            empty_snapshot.recommendations.engine_mode,
+            "deterministic_evidence_links_v1"
+        );
+        assert!(
+            empty_snapshot
+                .recommendations
+                .chain_recommendations
+                .is_empty()
+        );
+        assert!(
+            empty_snapshot
+                .recommendations
+                .finding_recommendations
+                .is_empty()
+        );
+        assert_eq!(empty_snapshot.recommendations.catalog_articles_total, 15);
+        assert_eq!(empty_snapshot.recommendations.catalog_guides_total, 7);
+        assert_eq!(empty_snapshot.recommendations.catalog_playbooks_total, 3);
+
+        assert_eq!(
+            chained_snapshot
+                .recommendations
+                .chain_recommendations
+                .len(),
+            1
+        );
+        assert_eq!(
+            chained_snapshot.recommendations.chain_recommendations[0].target_id,
+            "corr.memory.pressure_oom_services"
+        );
+        assert_eq!(
+            chained_snapshot
+                .recommendations
+                .finding_recommendations
+                .len(),
+            2
         );
     }
 }
