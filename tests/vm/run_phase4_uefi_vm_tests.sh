@@ -709,7 +709,7 @@ echo "--- bootctl status key lines ---"
 sudo bootctl status --no-pager 2>&1 | grep -E '^[[:space:]]*(Product|Firmware|Secure Boot|Setup Mode|TPM2 Support|Current Boot Loader|Default Boot Loader):' || true
 echo "--- bootctl list entry summary ---"
 LIST_OUT="$(sudo bootctl list --no-pager 2>&1 || true)"
-ENTRY_IDS="$(printf '%s\n' "$LIST_OUT" | awk '/^[[:space:]]*id:/{print $2}' | paste -sd',' -)"
+ENTRY_IDS="$(printf '%s\n' "$LIST_OUT" | awk '/^[[:space:]]*id:/{print $2}' | sed -E 's/[0-9a-fA-F]{32}/<machine-id>/g' | paste -sd',' -)"
 ENTRY_COUNT="$(printf '%s\n' "$LIST_OUT" | grep -c '^[[:space:]]*id:' || true)"
 echo "BOOTCTL_LIST_ENTRY_COUNT=$ENTRY_COUNT"
 echo "BOOTCTL_LIST_ENTRY_IDS=$ENTRY_IDS"
