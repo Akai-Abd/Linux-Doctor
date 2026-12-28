@@ -125,6 +125,57 @@ pub struct RepairOutcome {
     pub failure_code: Option<String>,
 }
 
+/// Snapshot of a single repair step's durable state emitted in a [`RepairProgressEvent`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairProgressStepSnapshot {
+    /// Step identifier.
+    pub step_id: RepairStepId,
+    /// Zero-based execution order within the transaction.
+    pub ordinal: u32,
+    /// Registered operation identifier executed by this step.
+    pub operation_id: String,
+    /// Current durable step state.
+    pub state: RepairStepState,
+    /// Redacted summary of step output, if available.
+    pub output_summary: Option<String>,
+    /// Postcondition verification result, if verification has run.
+    pub verification_passed: Option<bool>,
+    /// Whether this step declares a rollback operation.
+    pub rollback_supported: bool,
+    /// Identifier of the verified pre-mutation backup, if created.
+    pub backup_id: Option<BackupId>,
+}
+
+/// Durable progress snapshot pushed immediately after transaction or step persistence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairProgressEvent {
+    /// Transaction identifier.
+    pub transaction_id: RepairTransactionId,
+    /// Associated repair plan identifier.
+    pub plan_id: RepairPlanId,
+    /// Playbook identifier.
+    pub playbook_id: String,
+    /// Playbook version string.
+    pub playbook_version: String,
+    /// Effective risk classification for the transaction.
+    pub risk_level: RepairRisk,
+    /// Current durable transaction state.
+    pub state: RepairTransactionState,
+    /// Transaction creation timestamp.
+    pub created_at: UnixMillis,
+    /// Timestamp of the latest durable update.
+    pub updated_at: UnixMillis,
+    /// Correlation identifier linking audit events.
+    pub audit_correlation_id: String,
+    /// Ordered snapshots of all steps in the transaction.
+    pub steps: Vec<RepairProgressStepSnapshot>,
+    /// Whether cooperative cancellation is currently possible at the next safe boundary.
+    pub can_cancel: bool,
+}
+
+/// Non-blocking callback invoked after each durable transaction or step write.
+pub type RepairProgressSink = Arc<dyn Fn(RepairProgressEvent) + Send + Sync>;
+
 /// Validates canonical `ADR-009` transaction state transitions.
 ///
 /// Terminal states are strictly immutable (only appended audit/recovery events are allowed).
@@ -220,6 +271,12 @@ struct ReversibleHandle {
     step_record: RepairStepRecord,
     rollback_op_id: String,
     rollback_handle: Value,
+}
+
+#[derive(Clone, Copy)]
+struct ProgressContext<'a> {
+    sink: Option<&'a RepairProgressSink>,
+    has_cancel_flag: bool,
 }
 
 /// Orchestrator implementing the 17-step TDD §8.4 repair execution algorithm.
@@ -402,7 +459,7 @@ impl RepairEngine {
         approval: &RepairApprovalInput,
         now: UnixMillis,
     ) -> Result<RepairOutcome, AppError> {
-        self.execute_playbook_inner(playbook, platform, approval, now, None, None)
+        self.execute_playbook_inner(playbook, platform, approval, now, None, None, None)
             .await
     }
 
@@ -435,8 +492,16 @@ impl RepairEngine {
                 &prior.audit_correlation_id,
             ));
         }
-        self.execute_playbook_inner(playbook, platform, approval, now, Some(prior_tx_id), None)
-            .await
+        self.execute_playbook_inner(
+            playbook,
+            platform,
+            approval,
+            now,
+            Some(prior_tx_id),
+            None,
+            None,
+        )
+        .await
     }
 
     /// Variant accepting a cooperative cancellation flag checked only at safe step boundaries.
@@ -452,8 +517,44 @@ impl RepairEngine {
         now: UnixMillis,
         cancel_flag: &AtomicBool,
     ) -> Result<RepairOutcome, AppError> {
-        self.execute_playbook_inner(playbook, platform, approval, now, None, Some(cancel_flag))
-            .await
+        self.execute_playbook_inner(
+            playbook,
+            platform,
+            approval,
+            now,
+            None,
+            Some(cancel_flag),
+            None,
+        )
+        .await
+    }
+
+    /// Variant accepting an optional cooperative cancellation flag and non-blocking progress sink.
+    ///
+    /// The sink is invoked immediately after each durable transaction or step persistence write.
+    ///
+    /// # Errors
+    ///
+    /// Returns safe, token-redacted [`AppError`] on validation/policy rejection or simulated crash.
+    pub async fn execute_playbook_with_progress(
+        &self,
+        playbook: &Playbook,
+        platform: &PlatformTarget,
+        approval: &RepairApprovalInput,
+        now: UnixMillis,
+        cancel_flag: Option<&AtomicBool>,
+        progress_sink: Option<RepairProgressSink>,
+    ) -> Result<RepairOutcome, AppError> {
+        self.execute_playbook_inner(
+            playbook,
+            platform,
+            approval,
+            now,
+            None,
+            cancel_flag,
+            progress_sink.as_ref(),
+        )
+        .await
     }
 
     /// Marks any in-flight (`Executing`, `Verifying`, `RollingBack`) transaction as `NeedsRecovery`.
@@ -500,7 +601,7 @@ impl RepairEngine {
         Ok(recovered)
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     async fn execute_playbook_inner(
         &self,
         playbook: &Playbook,
@@ -509,7 +610,12 @@ impl RepairEngine {
         now: UnixMillis,
         retry_of: Option<RepairTransactionId>,
         cancel_flag: Option<&AtomicBool>,
+        progress_sink: Option<&RepairProgressSink>,
     ) -> Result<RepairOutcome, AppError> {
+        let progress = ProgressContext {
+            sink: progress_sink,
+            has_cancel_flag: cancel_flag.is_some(),
+        };
         // Steps 1–3: Validate signature, trust store, schema, platform, allowlist, and plan digest.
         let allowed_ids = self.registry.ids();
         let validated = validate_playbook(
@@ -613,6 +719,7 @@ impl RepairEngine {
         for rec in &step_records {
             self.repository.upsert_step(rec).await?;
         }
+        emit_progress(progress, &tx, &step_records);
 
         // Fault point 1: BeforePreflight
         if let Some(outcome) = self
@@ -627,6 +734,7 @@ impl RepairEngine {
                 None,
                 None,
                 now,
+                progress,
             )
             .await?
         {
@@ -634,11 +742,17 @@ impl RepairEngine {
         }
 
         // Step 5: Non-mutating preflight for every step (and delegated remote backup ops).
-        self.transition_tx(&mut tx, RepairTransactionState::Preflight, now)
-            .await?;
+        self.transition_tx(
+            &mut tx,
+            RepairTransactionState::Preflight,
+            now,
+            &step_records,
+            progress,
+        )
+        .await?;
         for (idx, step) in validated.playbook.operations.iter().enumerate() {
             step_records[idx].state = RepairStepState::Checking;
-            self.repository.upsert_step(&step_records[idx]).await?;
+            self.persist_step(&tx, &step_records, idx, progress).await?;
             let pre = if let BackupRequirement::Required { config_id } = &step.backup
                 && self.backup_store.is_none()
             {
@@ -680,14 +794,14 @@ impl RepairEngine {
             match pre {
                 Ok(resp) if resp.allowed => {
                     step_records[idx].state = RepairStepState::Ready;
-                    self.repository.upsert_step(&step_records[idx]).await?;
+                    self.persist_step(&tx, &step_records, idx, progress).await?;
                 }
                 Ok(resp) => {
                     step_records[idx].state = RepairStepState::Failed;
                     step_records[idx].error_code = Some("PRECONDITION_FAILED".to_owned());
                     step_records[idx].output_summary =
                         Some(redact_summary(&resp.reasons.join("; ")));
-                    self.repository.upsert_step(&step_records[idx]).await?;
+                    self.persist_step(&tx, &step_records, idx, progress).await?;
                     return self
                         .finalize_failed(
                             &mut tx,
@@ -697,6 +811,8 @@ impl RepairEngine {
                             false,
                             None,
                             now,
+                            &step_records,
+                            progress,
                         )
                         .await;
                 }
@@ -704,7 +820,7 @@ impl RepairEngine {
                     let code_str = error_code_label(err.code);
                     step_records[idx].state = RepairStepState::Failed;
                     step_records[idx].error_code = Some(code_str.clone());
-                    self.repository.upsert_step(&step_records[idx]).await?;
+                    self.persist_step(&tx, &step_records, idx, progress).await?;
                     return self
                         .finalize_failed(
                             &mut tx,
@@ -714,6 +830,8 @@ impl RepairEngine {
                             false,
                             None,
                             now,
+                            &step_records,
+                            progress,
                         )
                         .await;
                 }
@@ -721,8 +839,14 @@ impl RepairEngine {
         }
 
         // Step 6: Persist AwaitingApproval.
-        self.transition_tx(&mut tx, RepairTransactionState::AwaitingApproval, now)
-            .await?;
+        self.transition_tx(
+            &mut tx,
+            RepairTransactionState::AwaitingApproval,
+            now,
+            &step_records,
+            progress,
+        )
+        .await?;
 
         // Fault point 2: AfterPreflightBeforeAuthorization
         if let Some(outcome) = self
@@ -737,6 +861,7 @@ impl RepairEngine {
                 None,
                 None,
                 now,
+                progress,
             )
             .await?
         {
@@ -770,6 +895,8 @@ impl RepairEngine {
                             false,
                             None,
                             now,
+                            &step_records,
+                            progress,
                         )
                         .await;
                 }
@@ -792,8 +919,14 @@ impl RepairEngine {
                 expires_at: UnixMillis(token_expires_ms.min(now.0.saturating_add(300_000))),
             })
             .await?;
-        self.transition_tx(&mut tx, RepairTransactionState::Approved, now)
-            .await?;
+        self.transition_tx(
+            &mut tx,
+            RepairTransactionState::Approved,
+            now,
+            &step_records,
+            progress,
+        )
+        .await?;
 
         let result = self
             .run_steps(
@@ -808,6 +941,7 @@ impl RepairEngine {
                 approval.recovery_guidance.as_deref(),
                 cancel_flag,
                 now,
+                progress,
             )
             .await;
 
@@ -830,6 +964,7 @@ impl RepairEngine {
         recovery_guidance: Option<&str>,
         cancel_flag: Option<&AtomicBool>,
         now: UnixMillis,
+        progress: ProgressContext<'_>,
     ) -> Result<RepairOutcome, AppError> {
         let mut reversible_stack: Vec<ReversibleHandle> = Vec::new();
         let mut mutated_any = false;
@@ -837,9 +972,16 @@ impl RepairEngine {
 
         for (idx, step) in playbook.operations.iter().enumerate() {
             if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-                mark_remaining_skipped(self.repository.as_ref(), step_records, idx).await?;
-                self.transition_tx(tx, RepairTransactionState::Cancelled, now)
+                mark_remaining_skipped(self.repository.as_ref(), tx, step_records, idx, progress)
                     .await?;
+                self.transition_tx(
+                    tx,
+                    RepairTransactionState::Cancelled,
+                    now,
+                    step_records,
+                    progress,
+                )
+                .await?;
                 self.append_audit(
                     Some(tx.id),
                     &tx.audit_correlation_id,
@@ -867,10 +1009,12 @@ impl RepairEngine {
 
             // Step 9: Re-check authorization expiry and preconditions before each side effect.
             if has_agent_ops && now.0 >= token_expires_ms {
-                mark_remaining_skipped(self.repository.as_ref(), step_records, idx).await?;
+                mark_remaining_skipped(self.repository.as_ref(), tx, step_records, idx, progress)
+                    .await?;
                 return self
                     .settle_failure(
                         tx,
+                        step_records,
                         plan_digest,
                         &reversible_stack,
                         active_token,
@@ -883,6 +1027,7 @@ impl RepairEngine {
                         mutated_any,
                         recovery_guidance,
                         now,
+                        progress,
                     )
                     .await;
             }
@@ -899,6 +1044,7 @@ impl RepairEngine {
                     Some(active_token),
                     recovery_guidance,
                     now,
+                    progress,
                 )
                 .await?
             {
@@ -919,6 +1065,7 @@ impl RepairEngine {
                         Some(active_token),
                         recovery_guidance,
                         now,
+                        progress,
                     )
                     .await?
                 {
@@ -937,19 +1084,26 @@ impl RepairEngine {
                 {
                     Ok(backup_id) => {
                         step_records[idx].backup_id = Some(backup_id);
-                        self.repository.upsert_step(&step_records[idx]).await?;
+                        self.persist_step(tx, step_records, idx, progress).await?;
                     }
                     Err(err) => {
                         let code_str = error_code_label(err.code);
                         step_records[idx].state = RepairStepState::Failed;
                         step_records[idx].error_code = Some(code_str.clone());
                         step_records[idx].completed_at = Some(now);
-                        self.repository.upsert_step(&step_records[idx]).await?;
-                        mark_remaining_skipped(self.repository.as_ref(), step_records, idx + 1)
-                            .await?;
+                        self.persist_step(tx, step_records, idx, progress).await?;
+                        mark_remaining_skipped(
+                            self.repository.as_ref(),
+                            tx,
+                            step_records,
+                            idx + 1,
+                            progress,
+                        )
+                        .await?;
                         return self
                             .settle_failure(
                                 tx,
+                                step_records,
                                 plan_digest,
                                 &reversible_stack,
                                 active_token,
@@ -962,6 +1116,7 @@ impl RepairEngine {
                                 mutated_any,
                                 recovery_guidance,
                                 now,
+                                progress,
                             )
                             .await;
                     }
@@ -981,6 +1136,7 @@ impl RepairEngine {
                     Some(active_token),
                     recovery_guidance,
                     now,
+                    progress,
                 )
                 .await?
             {
@@ -989,12 +1145,18 @@ impl RepairEngine {
 
             // Step 11: Persist Executing BEFORE calling the mutating operation.
             if tx.state != RepairTransactionState::Executing {
-                self.transition_tx(tx, RepairTransactionState::Executing, now)
-                    .await?;
+                self.transition_tx(
+                    tx,
+                    RepairTransactionState::Executing,
+                    now,
+                    step_records,
+                    progress,
+                )
+                .await?;
             }
             step_records[idx].state = RepairStepState::Executing;
             step_records[idx].started_at = Some(now);
-            self.repository.upsert_step(&step_records[idx]).await?;
+            self.persist_step(tx, step_records, idx, progress).await?;
 
             // Step 12: Execute one registered operation (locally for user-session mode or via agent).
             let exec_res = if self.is_local_user_session_op(&step.operation_id) {
@@ -1067,11 +1229,19 @@ impl RepairEngine {
                     step_records[idx].state = RepairStepState::Failed;
                     step_records[idx].error_code = Some(code_str.clone());
                     step_records[idx].completed_at = Some(now);
-                    self.repository.upsert_step(&step_records[idx]).await?;
-                    mark_remaining_skipped(self.repository.as_ref(), step_records, idx + 1).await?;
+                    self.persist_step(tx, step_records, idx, progress).await?;
+                    mark_remaining_skipped(
+                        self.repository.as_ref(),
+                        tx,
+                        step_records,
+                        idx + 1,
+                        progress,
+                    )
+                    .await?;
                     return self
                         .settle_failure(
                             tx,
+                            step_records,
                             plan_digest,
                             &reversible_stack,
                             active_token,
@@ -1084,6 +1254,7 @@ impl RepairEngine {
                             mutated_any,
                             recovery_guidance,
                             now,
+                            progress,
                         )
                         .await;
                 }
@@ -1099,7 +1270,7 @@ impl RepairEngine {
             step_records[idx]
                 .rollback_handle_redacted_json
                 .clone_from(&clean_handle);
-            self.repository.upsert_step(&step_records[idx]).await?;
+            self.persist_step(tx, step_records, idx, progress).await?;
 
             if let (Some(rb), Some(handle)) = (&step.rollback, clean_handle) {
                 reversible_stack.push(ReversibleHandle {
@@ -1114,11 +1285,19 @@ impl RepairEngine {
                 step_records[idx].state = RepairStepState::Failed;
                 step_records[idx].error_code = Some(code_str.clone());
                 step_records[idx].completed_at = Some(now);
-                self.repository.upsert_step(&step_records[idx]).await?;
-                mark_remaining_skipped(self.repository.as_ref(), step_records, idx + 1).await?;
+                self.persist_step(tx, step_records, idx, progress).await?;
+                mark_remaining_skipped(
+                    self.repository.as_ref(),
+                    tx,
+                    step_records,
+                    idx + 1,
+                    progress,
+                )
+                .await?;
                 return self
                     .settle_failure(
                         tx,
+                        step_records,
                         plan_digest,
                         &reversible_stack,
                         active_token,
@@ -1127,15 +1306,22 @@ impl RepairEngine {
                         true,
                         recovery_guidance,
                         now,
+                        progress,
                     )
                     .await;
             }
 
             // Step 14: Postcondition verification.
-            self.transition_tx(tx, RepairTransactionState::Verifying, now)
-                .await?;
+            self.transition_tx(
+                tx,
+                RepairTransactionState::Verifying,
+                now,
+                step_records,
+                progress,
+            )
+            .await?;
             step_records[idx].state = RepairStepState::Verifying;
-            self.repository.upsert_step(&step_records[idx]).await?;
+            self.persist_step(tx, step_records, idx, progress).await?;
 
             let verify_op_id = step
                 .verify
@@ -1183,7 +1369,7 @@ impl RepairEngine {
                 Some(true) => {
                     step_records[idx].verification_details_json = json!({ "status": "verified" });
                     step_records[idx].state = RepairStepState::Succeeded;
-                    self.repository.upsert_step(&step_records[idx]).await?;
+                    self.persist_step(tx, step_records, idx, progress).await?;
                 }
                 None => {
                     all_verified = false;
@@ -1192,17 +1378,25 @@ impl RepairEngine {
                         "reason": "postcondition_check_unsupported"
                     });
                     step_records[idx].state = RepairStepState::Succeeded;
-                    self.repository.upsert_step(&step_records[idx]).await?;
+                    self.persist_step(tx, step_records, idx, progress).await?;
                 }
                 Some(false) => {
                     step_records[idx].verification_details_json = json!({ "status": "failed" });
                     step_records[idx].state = RepairStepState::Failed;
                     step_records[idx].error_code = Some("VERIFICATION_FAILED".to_owned());
-                    self.repository.upsert_step(&step_records[idx]).await?;
-                    mark_remaining_skipped(self.repository.as_ref(), step_records, idx + 1).await?;
+                    self.persist_step(tx, step_records, idx, progress).await?;
+                    mark_remaining_skipped(
+                        self.repository.as_ref(),
+                        tx,
+                        step_records,
+                        idx + 1,
+                        progress,
+                    )
+                    .await?;
                     return self
                         .settle_failure(
                             tx,
+                            step_records,
                             plan_digest,
                             &reversible_stack,
                             active_token,
@@ -1211,6 +1405,7 @@ impl RepairEngine {
                             mutated_any,
                             recovery_guidance,
                             now,
+                            progress,
                         )
                         .await;
                 }
@@ -1237,7 +1432,8 @@ impl RepairEngine {
                 "Repair attempted, not verified",
             )
         };
-        self.transition_tx(tx, final_state, now).await?;
+        self.transition_tx(tx, final_state, now, step_records, progress)
+            .await?;
         self.append_audit(
             Some(tx.id),
             &tx.audit_correlation_id,
@@ -1358,6 +1554,7 @@ impl RepairEngine {
     async fn settle_failure(
         &self,
         tx: &mut RepairTransactionRecord,
+        step_records: &mut [RepairStepRecord],
         plan_digest: &str,
         reversible_stack: &[ReversibleHandle],
         active_token: &str,
@@ -1366,17 +1563,20 @@ impl RepairEngine {
         mutated_any: bool,
         recovery_guidance: Option<&str>,
         now: UnixMillis,
+        progress: ProgressContext<'_>,
     ) -> Result<RepairOutcome, AppError> {
         if !reversible_stack.is_empty() {
             return self
                 .rollback_executed(
                     tx,
+                    step_records,
                     plan_digest,
                     reversible_stack,
                     active_token,
                     failure_code,
                     recovery_guidance,
                     now,
+                    progress,
                 )
                 .await;
         }
@@ -1388,6 +1588,8 @@ impl RepairEngine {
             mutated_any,
             Some(active_token),
             now,
+            step_records,
+            progress,
         )
         .await
     }
@@ -1396,20 +1598,37 @@ impl RepairEngine {
     async fn rollback_executed(
         &self,
         tx: &mut RepairTransactionRecord,
+        step_records: &mut [RepairStepRecord],
         plan_digest: &str,
         reversible_stack: &[ReversibleHandle],
         active_token: &str,
         trigger_error: &str,
         recovery_guidance: Option<&str>,
         now: UnixMillis,
+        progress: ProgressContext<'_>,
     ) -> Result<RepairOutcome, AppError> {
-        self.transition_tx(tx, RepairTransactionState::RollingBack, now)
-            .await?;
+        self.transition_tx(
+            tx,
+            RepairTransactionState::RollingBack,
+            now,
+            step_records,
+            progress,
+        )
+        .await?;
         let mut all_ok = true;
         for (rb_idx, item) in reversible_stack.iter().rev().enumerate() {
+            let step_idx = step_records
+                .iter()
+                .position(|rec| rec.id == item.step_record.id);
             let mut step = item.step_record.clone();
             step.state = RepairStepState::RollingBack;
-            self.repository.upsert_step(&step).await?;
+            if let Some(idx) = step_idx {
+                step_records[idx].clone_from(&step);
+                self.persist_step(tx, step_records, idx, progress).await?;
+            } else {
+                self.repository.upsert_step(&step).await?;
+                emit_progress(progress, tx, step_records);
+            }
 
             let fault = self
                 .fault_injector
@@ -1455,7 +1674,13 @@ impl RepairEngine {
             };
             step.state = step_state;
             step.completed_at = Some(now);
-            self.repository.upsert_step(&step).await?;
+            if let Some(idx) = step_idx {
+                step_records[idx].clone_from(&step);
+                self.persist_step(tx, step_records, idx, progress).await?;
+            } else {
+                self.repository.upsert_step(&step).await?;
+                emit_progress(progress, tx, step_records);
+            }
             self.repository
                 .save_rollback(&RollbackRecord {
                     id: Uuid::new_v4(),
@@ -1492,7 +1717,8 @@ impl RepairEngine {
             )
         };
         tx.failure_code = Some(trigger_error.to_owned());
-        self.transition_tx(tx, final_state, now).await?;
+        self.transition_tx(tx, final_state, now, step_records, progress)
+            .await?;
         self.append_audit(
             Some(tx.id),
             &tx.audit_correlation_id,
@@ -1621,6 +1847,7 @@ impl RepairEngine {
         active_token: Option<&str>,
         recovery_guidance: Option<&str>,
         now: UnixMillis,
+        progress: ProgressContext<'_>,
     ) -> Result<Option<RepairOutcome>, AppError> {
         match self.fault_injector.check(point, step_index) {
             FaultAction::Continue => Ok(None),
@@ -1629,11 +1856,16 @@ impl RepairEngine {
                 step_records[step_index].state = RepairStepState::Failed;
                 step_records[step_index].error_code = Some(code_str.clone());
                 step_records[step_index].completed_at = Some(now);
-                self.repository
-                    .upsert_step(&step_records[step_index])
+                self.persist_step(tx, step_records, step_index, progress)
                     .await?;
-                mark_remaining_skipped(self.repository.as_ref(), step_records, step_index + 1)
-                    .await?;
+                mark_remaining_skipped(
+                    self.repository.as_ref(),
+                    tx,
+                    step_records,
+                    step_index + 1,
+                    progress,
+                )
+                .await?;
                 let label = if mutated_any {
                     "Repair attempted, not verified"
                 } else {
@@ -1643,6 +1875,7 @@ impl RepairEngine {
                     return Ok(Some(
                         self.settle_failure(
                             tx,
+                            step_records,
                             plan_digest,
                             reversible_stack,
                             active_token.unwrap_or_default(),
@@ -1651,6 +1884,7 @@ impl RepairEngine {
                             mutated_any,
                             recovery_guidance,
                             now,
+                            progress,
                         )
                         .await?,
                     ));
@@ -1664,6 +1898,8 @@ impl RepairEngine {
                         mutated_any,
                         active_token,
                         now,
+                        step_records,
+                        progress,
                     )
                     .await?,
                 ))
@@ -1686,10 +1922,18 @@ impl RepairEngine {
         refresh_diagnostics_recommended: bool,
         active_token: Option<&str>,
         now: UnixMillis,
+        step_records: &[RepairStepRecord],
+        progress: ProgressContext<'_>,
     ) -> Result<RepairOutcome, AppError> {
         tx.failure_code = Some(failure_code.to_owned());
-        self.transition_tx(tx, RepairTransactionState::Failed, now)
-            .await?;
+        self.transition_tx(
+            tx,
+            RepairTransactionState::Failed,
+            now,
+            step_records,
+            progress,
+        )
+        .await?;
         self.append_audit(
             Some(tx.id),
             &tx.audit_correlation_id,
@@ -1720,6 +1964,8 @@ impl RepairEngine {
         tx: &mut RepairTransactionRecord,
         next: RepairTransactionState,
         now: UnixMillis,
+        step_records: &[RepairStepRecord],
+        progress: ProgressContext<'_>,
     ) -> Result<(), AppError> {
         if !can_transition(tx.state, next) {
             return Err(repair_error(
@@ -1730,7 +1976,23 @@ impl RepairEngine {
         }
         tx.state = next;
         tx.updated_at = now;
-        self.repository.upsert_transaction(tx).await
+        self.repository.upsert_transaction(tx).await?;
+        emit_progress(progress, tx, step_records);
+        Ok(())
+    }
+
+    async fn persist_step(
+        &self,
+        tx: &RepairTransactionRecord,
+        step_records: &[RepairStepRecord],
+        step_index: usize,
+        progress: ProgressContext<'_>,
+    ) -> Result<(), AppError> {
+        self.repository
+            .upsert_step(&step_records[step_index])
+            .await?;
+        emit_progress(progress, tx, step_records);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1837,14 +2099,66 @@ fn enforce_risk_policy(
     Ok(())
 }
 
+fn can_cancel_now(state: RepairTransactionState, has_cancel_flag: bool) -> bool {
+    has_cancel_flag
+        && !is_terminal_state(state)
+        && matches!(
+            state,
+            RepairTransactionState::Planned
+                | RepairTransactionState::Preflight
+                | RepairTransactionState::AwaitingApproval
+                | RepairTransactionState::Approved
+                | RepairTransactionState::Executing
+        )
+}
+
+fn emit_progress(
+    progress: ProgressContext<'_>,
+    tx: &RepairTransactionRecord,
+    step_records: &[RepairStepRecord],
+) {
+    let Some(sink) = progress.sink else {
+        return;
+    };
+    let steps = step_records
+        .iter()
+        .map(|step| RepairProgressStepSnapshot {
+            step_id: step.id,
+            ordinal: step.ordinal,
+            operation_id: step.operation_id.clone(),
+            state: step.state,
+            output_summary: step.output_summary.clone(),
+            verification_passed: step.verification_passed,
+            rollback_supported: step.rollback_supported,
+            backup_id: step.backup_id,
+        })
+        .collect();
+    sink(RepairProgressEvent {
+        transaction_id: tx.id,
+        plan_id: tx.plan_id,
+        playbook_id: tx.playbook_id.clone(),
+        playbook_version: tx.playbook_version.clone(),
+        risk_level: tx.risk_level,
+        state: tx.state,
+        created_at: tx.created_at,
+        updated_at: tx.updated_at,
+        audit_correlation_id: tx.audit_correlation_id.clone(),
+        steps,
+        can_cancel: can_cancel_now(tx.state, progress.has_cancel_flag),
+    });
+}
+
 async fn mark_remaining_skipped(
     repo: &dyn RepairRepository,
+    tx: &RepairTransactionRecord,
     step_records: &mut [RepairStepRecord],
     start_idx: usize,
+    progress: ProgressContext<'_>,
 ) -> Result<(), AppError> {
-    for step in &mut step_records[start_idx..] {
-        step.state = RepairStepState::Skipped;
-        repo.upsert_step(step).await?;
+    for idx in start_idx..step_records.len() {
+        step_records[idx].state = RepairStepState::Skipped;
+        repo.upsert_step(&step_records[idx]).await?;
+        emit_progress(progress, tx, step_records);
     }
     Ok(())
 }
@@ -2260,5 +2574,189 @@ mod tests {
             .await
             .expect("list approvals");
         assert_eq!(approvals[0].authorization_method, "none_informational");
+    }
+
+    fn make_local_inspect_fixture(
+        now: UnixMillis,
+    ) -> (
+        Arc<SqliteStorage>,
+        Arc<OperationRegistry>,
+        Arc<CountingAgent>,
+        TrustStore,
+        Playbook,
+        PlatformTarget,
+        RepairApprovalInput,
+    ) {
+        let storage = Arc::new(SqliteStorage::open_in_memory().expect("open db"));
+        let registry = Arc::new(OperationRegistry::with_user_session_operations(Arc::new(
+            StubExecutor,
+        )));
+        let agent = Arc::new(CountingAgent {
+            calls: AtomicUsize::new(0),
+        });
+        let store = TrustStore::new(vec![TrustedKey {
+            key_id: "test-key-1".to_owned(),
+            algorithm: TEST_ALGORITHM.to_owned(),
+            public_key_hex: "00112233445566778899aabbccddeeff".to_owned(),
+            revoked: false,
+            expires_at: UnixMillis(1_900_000_000_000),
+        }]);
+        let mut pb = Playbook {
+            id: "audio.inspect_local".to_owned(),
+            version: "1.0.0".to_owned(),
+            title: "Inspect PipeWire".to_owned(),
+            description: "Local user-session inspection.".to_owned(),
+            platforms: PlaybookPlatforms {
+                distro_ids: vec!["ubuntu".to_owned()],
+                architectures: vec!["x86_64".to_owned()],
+                init_systems: vec![InitSystem::Systemd],
+                min_kernel: None,
+                max_kernel: None,
+            },
+            risk: RepairRisk::Informational,
+            requires_reboot: false,
+            review_status: ReviewStatus::Verified,
+            deprecation: None,
+            evidence_requirements: Vec::new(),
+            operations: vec![PlaybookStep {
+                id: "inspect_pipewire".to_owned(),
+                operation_id: "systemd.user_service.inspect".to_owned(),
+                arguments: json!({ "service_name": "pipewire" }),
+                timeout_seconds: 15,
+                preconditions: Vec::new(),
+                backup: BackupRequirement::None,
+                verify: None,
+                rollback: None,
+            }],
+            signature: None,
+        };
+        pb.signature = Some(TestOnlyMockSignatureVerifier::sign_for_test(
+            &pb,
+            "test-key-1",
+            &store,
+            now,
+        ));
+        let platform = PlatformTarget {
+            distro_id: "ubuntu".to_owned(),
+            architecture: "x86_64".to_owned(),
+            init_system: InitSystem::Systemd,
+            kernel_version: Some("6.12.0".to_owned()),
+        };
+        let approval = RepairApprovalInput {
+            approved_step_ids: Vec::new(),
+            typed_confirmation: None,
+            impact_disclosed: false,
+            recovery_guidance: None,
+            is_fix_all: false,
+            actor: "local-user".to_owned(),
+        };
+        (storage, registry, agent, store, pb, platform, approval)
+    }
+
+    #[tokio::test]
+    async fn execute_playbook_with_progress_emits_durable_states_in_order() {
+        let now = UnixMillis(1_800_000_000_000);
+        let (storage, registry, agent, store, pb, platform, approval) =
+            make_local_inspect_fixture(now);
+        let engine = RepairEngine::new_local_user_session(
+            registry,
+            storage,
+            agent,
+            Arc::new(TestOnlyMockSignatureVerifier),
+            store,
+            Arc::new(NoopFaultInjector),
+            RiskPolicy::default(),
+        );
+        let events: Arc<std::sync::Mutex<Vec<RepairProgressEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let sink: RepairProgressSink = Arc::new(move |event| {
+            events_sink
+                .lock()
+                .expect("lock progress events")
+                .push(event);
+        });
+
+        let outcome = engine
+            .execute_playbook_with_progress(&pb, &platform, &approval, now, None, Some(sink))
+            .await
+            .expect("execution with progress succeeds");
+        assert_eq!(outcome.state, RepairTransactionState::Succeeded);
+
+        let recorded = events.lock().expect("lock recorded events");
+        assert!(!recorded.is_empty());
+        let states: Vec<RepairTransactionState> = recorded.iter().map(|e| e.state).collect();
+        assert_eq!(
+            states.first().copied(),
+            Some(RepairTransactionState::Planned)
+        );
+        assert!(states.contains(&RepairTransactionState::Preflight));
+        assert!(states.contains(&RepairTransactionState::Executing));
+        assert!(states.contains(&RepairTransactionState::Verifying));
+        assert_eq!(
+            states.last().copied(),
+            Some(RepairTransactionState::Succeeded)
+        );
+
+        for event in recorded.iter() {
+            assert_eq!(event.steps.len(), 1);
+            assert!(!event.can_cancel);
+        }
+        let last = recorded.last().expect("last event");
+        assert_eq!(last.steps[0].state, RepairStepState::Succeeded);
+        assert!(!last.can_cancel);
+    }
+
+    #[tokio::test]
+    async fn execute_playbook_with_progress_respects_cancel_flag_and_sets_can_cancel() {
+        let now = UnixMillis(1_800_000_000_000);
+        let (storage, registry, agent, store, pb, platform, approval) =
+            make_local_inspect_fixture(now);
+        let engine = RepairEngine::new_local_user_session(
+            registry,
+            storage,
+            agent,
+            Arc::new(TestOnlyMockSignatureVerifier),
+            store,
+            Arc::new(NoopFaultInjector),
+            RiskPolicy::default(),
+        );
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_for_sink = Arc::clone(&cancel_flag);
+        let events: Arc<std::sync::Mutex<Vec<RepairProgressEvent>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let sink: RepairProgressSink = Arc::new(move |event| {
+            if event.state == RepairTransactionState::AwaitingApproval {
+                cancel_for_sink.store(true, Ordering::SeqCst);
+            }
+            events_sink
+                .lock()
+                .expect("lock progress events")
+                .push(event);
+        });
+
+        let outcome = engine
+            .execute_playbook_with_progress(
+                &pb,
+                &platform,
+                &approval,
+                now,
+                Some(cancel_flag.as_ref()),
+                Some(sink),
+            )
+            .await
+            .expect("cancelled execution returns ok outcome");
+        assert_eq!(outcome.state, RepairTransactionState::Cancelled);
+
+        let recorded = events.lock().expect("lock recorded events");
+        assert!(
+            recorded
+                .iter()
+                .any(|e| !is_terminal_state(e.state) && e.can_cancel)
+        );
+        let last = recorded.last().expect("last event");
+        assert_eq!(last.state, RepairTransactionState::Cancelled);
+        assert!(!last.can_cancel);
     }
 }
