@@ -140,6 +140,10 @@ impl RequestCounters {
         Self::is_latest(&self.report, id)
     }
 
+    pub(crate) fn invalidate_report(&self) {
+        let _ = self.begin_report();
+    }
+
     pub(crate) fn begin_repair_review(&self) -> u64 {
         Self::begin(&self.repair_review)
     }
@@ -496,6 +500,7 @@ fn apply_repair_completion_on_qobject(
     let _ = qobject.rust().requests.begin_snapshot();
     qobject.rust().requests.invalidate_finding();
     qobject.rust().requests.invalidate_repair_review();
+    qobject.rust().requests.invalidate_report();
     qobject.as_mut().rust_mut().active_repair_cancel = None;
     qobject.as_mut().set_is_repairing(false);
 
@@ -667,6 +672,7 @@ impl ffi::LinuxDoctorBridge {
                         // snapshot from splicing stale detail into this replacement snapshot.
                         qobject.rust().requests.invalidate_finding();
                         qobject.rust().requests.invalidate_repair_review();
+                        qobject.rust().requests.invalidate_report();
                         qobject.as_mut().rust_mut().cached_shell = Some(shell);
                         qobject
                             .as_mut()
@@ -855,6 +861,7 @@ impl ffi::LinuxDoctorBridge {
                             let _ = qobject.rust().requests.begin_snapshot();
                             qobject.rust().requests.invalidate_finding();
                             qobject.rust().requests.invalidate_repair_review();
+                            qobject.rust().requests.invalidate_report();
                             qobject.as_mut().rust_mut().active_cancel = None;
                             qobject.as_mut().rust_mut().cached_shell = Some(shell);
                             qobject.as_mut().set_is_scanning(false);
@@ -984,7 +991,6 @@ impl ffi::LinuxDoctorBridge {
             ));
             return;
         }
-        let req_id = self.rust().requests.begin_repair_review();
         let trimmed = playbook_id.to_string().trim().to_owned();
         if trimmed.is_empty() {
             let msg = QString::from("No repair playbook identifier was provided.");
@@ -992,6 +998,8 @@ impl ffi::LinuxDoctorBridge {
             self.as_mut().error_occurred(msg);
             return;
         }
+        let req_id = self.rust().requests.begin_repair_review();
+        self.rust().requests.invalidate_finding();
 
         self.as_mut()
             .set_status_message(QString::from("Loading repair plan review…"));
@@ -1108,6 +1116,7 @@ impl ffi::LinuxDoctorBridge {
         };
 
         let cancel = CancellationHandle::new();
+        self.rust().requests.invalidate_finding();
         self.rust().requests.invalidate_repair_review();
         self.as_mut().rust_mut().active_repair_cancel = Some(cancel.clone());
         self.as_mut().set_is_repairing(true);
@@ -1487,18 +1496,21 @@ mod tests {
         assert!(counters.is_latest_snapshot(in_flight_refresh));
 
         // Simulates run_scan / repair completion advancing the snapshot counter and invalidating
-        // any in-flight finding or repair review lookup before applying fresh post-scan state.
+        // any in-flight finding, repair review, or report preview lookup before applying fresh state.
         let in_flight_finding = counters.begin_finding();
         let in_flight_review = counters.begin_repair_review();
+        let in_flight_report = counters.begin_report();
         let in_flight_search = counters.begin_search();
         let post_scan = counters.begin_snapshot();
         counters.invalidate_finding();
         counters.invalidate_repair_review();
+        counters.invalidate_report();
         assert!(post_scan > in_flight_refresh);
         assert!(!counters.is_latest_snapshot(in_flight_refresh));
         assert!(counters.is_latest_snapshot(post_scan));
         assert!(!counters.is_latest_finding(in_flight_finding));
         assert!(!counters.is_latest_repair_review(in_flight_review));
+        assert!(!counters.is_latest_report(in_flight_report));
         assert!(counters.is_latest_search(in_flight_search));
     }
 

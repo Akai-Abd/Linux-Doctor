@@ -18,7 +18,17 @@ Frame {
             labelText: disclosure.risk ? disclosure.risk.label : qsTr("Unavailable")
             iconToken: disclosure.risk ? disclosure.risk.icon : "info-circle"
         }
-        Label { text: disclosure.backupNotice; wrapMode: Text.WordWrap; Layout.fillWidth: true }
-        Label { text: disclosure.availabilityNotice; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+        Label {
+            visible: disclosure.backupNotice !== ""
+            text: disclosure.backupNotice
+            wrapMode: Text.WordWrap
+            Layout.fillWidth: true
+        }
+        Label {
+            visible: disclosure.availabilityNotice !== ""
+            text: disclosure.availabilityNotice
+            wrapMode: Text.WordWrap
+            Layout.fillWidth: true
+        }
     }
 }
