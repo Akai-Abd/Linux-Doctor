@@ -210,6 +210,8 @@ pub struct ScanRunDto {
     pub finding_details: Vec<FindingDetailDto>,
     /// Deterministic offline root-cause correlation report.
     pub correlations: CorrelationReportVm,
+    /// Deterministic offline evidence-based recommendations report.
+    pub recommendations: RecommendationsReportVm,
     /// Whether process was running as unprivileged user.
     pub running_as_root: bool,
 }
@@ -806,6 +808,151 @@ pub struct CorrelationReportVm {
     pub uncorrelated_finding_ids: Vec<String>,
 }
 
+/// Platform compatibility assessment for a recommended article or playbook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecommendationCompatibility {
+    /// Reported host platform satisfies declared compatibility constraints.
+    Compatible,
+    /// Reported host platform does not satisfy one or more declared constraints.
+    Incompatible,
+    /// Host platform metadata was unavailable, so compatibility could not be checked.
+    Unknown,
+}
+
+/// Target kind to which a [`RecommendationBundleVm`] is attached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecommendationTargetKind {
+    /// Attached to a deterministic correlation chain hypothesis.
+    CorrelationChain,
+    /// Attached to an active diagnostic finding.
+    Finding,
+}
+
+/// Curated bundled offline article linked by canonical diagnostic rule ID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendedArticleVm {
+    /// Stable bundled article identifier.
+    pub id: String,
+    /// Redacted human-readable article title.
+    pub title: String,
+    /// Redacted concise article summary.
+    pub summary: String,
+    /// Sorted, deduplicated rule IDs shared between the article and target.
+    pub matched_rule_ids: Vec<String>,
+    /// Redacted distribution-specific notes.
+    pub distro_notes: String,
+    /// Redacted safety and risk notice.
+    pub risk_notice: String,
+    /// Review provenance label (`"Verified (bundled)"`).
+    pub review_status_label: String,
+    /// Platform compatibility status against observed host OS info.
+    pub compatibility: RecommendationCompatibility,
+    /// Redacted explanation of the compatibility status.
+    pub compatibility_note: String,
+    /// SHA-256 hex digest of the bundled article body.
+    pub content_hash: String,
+    /// Redacted explanation of why this article was linked.
+    pub match_basis: String,
+}
+
+/// Curated bundled offline recovery guide linked to a chain or rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendedGuideVm {
+    /// Stable recovery guide identifier.
+    pub id: String,
+    /// Redacted human-readable guide title.
+    pub title: String,
+    /// Redacted condition describing when the guide applies.
+    pub applies_when: String,
+    /// Redacted safety warning shown before steps.
+    pub risk_notice: String,
+    /// Whether live recovery media is normally required.
+    pub requires_live_media: bool,
+    /// Redacted distribution-specific notes.
+    pub distro_notes: String,
+    /// Redacted ordered recovery steps.
+    pub steps: Vec<String>,
+    /// Redacted actions the operator must avoid.
+    pub do_not_do: Vec<String>,
+    /// Redacted explanation of why this guide was linked.
+    pub match_basis: String,
+}
+
+/// Verified bundled catalog playbook metadata linked to a chain or finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendedPlaybookVm {
+    /// Stable playbook identifier.
+    pub id: String,
+    /// Semantic version string.
+    pub version: String,
+    /// Redacted human-readable playbook title.
+    pub title: String,
+    /// Redacted playbook description.
+    pub description: String,
+    /// Non-color-only risk presentation metadata.
+    pub risk: RiskDisplay,
+    /// Whether a reboot is required after verification.
+    pub requires_reboot: bool,
+    /// Review provenance label (`"Verified metadata (bundled catalog)"`).
+    pub review_status_label: String,
+    /// Whether the playbook carries a signature structure.
+    pub is_signed: bool,
+    /// Honest execution gating status disclosure.
+    pub execution_status_label: String,
+    /// Platform compatibility status against observed host OS info.
+    pub compatibility: RecommendationCompatibility,
+    /// Redacted explanation of the compatibility status.
+    pub compatibility_note: String,
+    /// Redacted distribution IDs declared by the playbook.
+    pub supported_distros: Vec<String>,
+    /// Redacted explanation of why this playbook was linked.
+    pub match_basis: String,
+}
+
+/// Deterministic offline recommendations attached to a correlation chain or active finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendationBundleVm {
+    /// Kind of target (`correlation_chain` or `finding`).
+    pub target_kind: RecommendationTargetKind,
+    /// Stable target identifier (chain ID or finding ID).
+    pub target_id: String,
+    /// Redacted target title.
+    pub title: String,
+    /// Sorted, deduplicated rule IDs associated with the target.
+    pub rule_ids: Vec<String>,
+    /// Linked bundled articles sorted by `id` ascending.
+    pub articles: Vec<RecommendedArticleVm>,
+    /// Linked bundled recovery guides sorted by `id` ascending.
+    pub recovery_guides: Vec<RecommendedGuideVm>,
+    /// Linked verified catalog playbooks sorted by `id` ascending.
+    pub playbooks: Vec<RecommendedPlaybookVm>,
+    /// Non-empty caveats, compatibility notices, and execution boundaries.
+    pub limitations: Vec<String>,
+}
+
+/// Response envelope for deterministic offline evidence-based recommendations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecommendationsReportVm {
+    /// Always `true`; linking executes strictly offline.
+    pub offline_only: bool,
+    /// Deterministic linking engine mode identifier.
+    pub engine_mode: String,
+    /// Redacted global disclaimer explaining offline non-AI, non-executing scope.
+    pub disclaimer: String,
+    /// Bundles for correlation chains in the input report's order.
+    pub chain_recommendations: Vec<RecommendationBundleVm>,
+    /// Bundles for active (`Detected`/`Suspected`) findings sorted deterministically.
+    pub finding_recommendations: Vec<RecommendationBundleVm>,
+    /// Total curated bundled offline articles loaded.
+    pub catalog_articles_total: usize,
+    /// Total curated bundled offline recovery guides loaded.
+    pub catalog_guides_total: usize,
+    /// Total bundled catalog YAML playbooks loaded.
+    pub catalog_playbooks_total: usize,
+}
+
 /// Complete snapshot holding all 16 `TDD §6.2` screen DTOs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppSnapshotDto {
@@ -819,6 +966,8 @@ pub struct AppSnapshotDto {
     pub finding_details: Vec<FindingDetailDto>,
     /// Deterministic offline root-cause correlation report for the latest scan.
     pub correlations: CorrelationReportVm,
+    /// Deterministic offline evidence-based recommendations report for the latest scan.
+    pub recommendations: RecommendationsReportVm,
     /// Hardware screen DTO.
     pub hardware: HardwareScreenDto,
     /// CPU & Memory screen DTO.

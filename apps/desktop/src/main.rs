@@ -26,6 +26,10 @@ enum Command {
         db_path: Option<PathBuf>,
         root: Option<PathBuf>,
     },
+    Recommend {
+        db_path: Option<PathBuf>,
+        root: Option<PathBuf>,
+    },
     Search {
         query: String,
         limit: usize,
@@ -58,6 +62,7 @@ where
             "--scan-once" => mode = Some("scan"),
             "--dump-snapshot" => mode = Some("dump"),
             "--correlate" => mode = Some("correlate"),
+            "--recommend" => mode = Some("recommend"),
             "--search" => {
                 mode = Some("search");
                 let val = args
@@ -115,6 +120,7 @@ where
         }),
         Some("dump") => Ok(Command::DumpSnapshot { db_path, root }),
         Some("correlate") => Ok(Command::Correlate { db_path, root }),
+        Some("recommend") => Ok(Command::Recommend { db_path, root }),
         Some("search") => Ok(Command::Search {
             query: search_query.ok_or_else(|| "Missing query after --search.".to_owned())?,
             limit: search_limit,
@@ -146,6 +152,7 @@ fn print_usage() {
     );
     println!("  linux-doctor-desktop --dump-snapshot [--db <path>] [--root <path>]");
     println!("  linux-doctor-desktop --correlate [--db <path>] [--root <path>] [--json]");
+    println!("  linux-doctor-desktop --recommend [--db <path>] [--root <path>] [--json]");
     println!(
         "  linux-doctor-desktop --search <query> [--limit <n>] [--db <path>] [--root <path>] [--json]"
     );
@@ -199,6 +206,28 @@ fn main() -> ExitCode {
     runtime.block_on(run_command(cmd))
 }
 
+fn open_or_print_err(db_path: Option<PathBuf>, root: Option<PathBuf>) -> Option<AppService> {
+    match open_service(db_path, root) {
+        Ok(svc) => Some(svc),
+        Err(msg) => {
+            eprintln!("{msg}");
+            None
+        }
+    }
+}
+
+fn emit_service_result<T: serde::Serialize>(
+    result: Result<T, ld_app_service::SafeUiError>,
+) -> ExitCode {
+    match result {
+        Ok(value) => emit_json(&value),
+        Err(err) => {
+            eprintln!("{:?}: {}", err.code, err.message);
+            ExitCode::FAILURE
+        }
+    }
+}
+
 async fn run_command(cmd: Command) -> ExitCode {
     match cmd {
         Command::Help => ExitCode::SUCCESS,
@@ -207,12 +236,8 @@ async fn run_command(cmd: Command) -> ExitCode {
             root,
             profile,
         } => {
-            let service = match open_service(db_path, root) {
-                Ok(svc) => svc,
-                Err(msg) => {
-                    eprintln!("{msg}");
-                    return ExitCode::FAILURE;
-                }
+            let Some(service) = open_or_print_err(db_path, root) else {
+                return ExitCode::FAILURE;
             };
             match service.run_profile_scan(profile, 30_000, None).await {
                 AsyncActionState::Success { .. } => match service.load_snapshot().await {
@@ -234,12 +259,8 @@ async fn run_command(cmd: Command) -> ExitCode {
             }
         }
         Command::DumpSnapshot { db_path, root } => {
-            let service = match open_service(db_path, root) {
-                Ok(svc) => svc,
-                Err(msg) => {
-                    eprintln!("{msg}");
-                    return ExitCode::FAILURE;
-                }
+            let Some(service) = open_or_print_err(db_path, root) else {
+                return ExitCode::FAILURE;
             };
             match service.load_snapshot().await {
                 Ok(snapshot) => emit_json(&DesktopShellViewModel::from_snapshot(&snapshot)),
@@ -250,20 +271,16 @@ async fn run_command(cmd: Command) -> ExitCode {
             }
         }
         Command::Correlate { db_path, root } => {
-            let service = match open_service(db_path, root) {
-                Ok(svc) => svc,
-                Err(msg) => {
-                    eprintln!("{msg}");
-                    return ExitCode::FAILURE;
-                }
+            let Some(service) = open_or_print_err(db_path, root) else {
+                return ExitCode::FAILURE;
             };
-            match service.correlate_latest_scan().await {
-                Ok(report) => emit_json(&report),
-                Err(err) => {
-                    eprintln!("{:?}: {}", err.code, err.message);
-                    ExitCode::FAILURE
-                }
-            }
+            emit_service_result(service.correlate_latest_scan().await)
+        }
+        Command::Recommend { db_path, root } => {
+            let Some(service) = open_or_print_err(db_path, root) else {
+                return ExitCode::FAILURE;
+            };
+            emit_service_result(service.recommend_for_latest_scan().await)
         }
         Command::Search {
             query,
@@ -271,20 +288,10 @@ async fn run_command(cmd: Command) -> ExitCode {
             db_path,
             root,
         } => {
-            let service = match open_service(db_path, root) {
-                Ok(svc) => svc,
-                Err(msg) => {
-                    eprintln!("{msg}");
-                    return ExitCode::FAILURE;
-                }
+            let Some(service) = open_or_print_err(db_path, root) else {
+                return ExitCode::FAILURE;
             };
-            match service.search_offline_knowledge(&query, limit).await {
-                Ok(response) => emit_json(&response),
-                Err(err) => {
-                    eprintln!("{:?}: {}", err.code, err.message);
-                    ExitCode::FAILURE
-                }
-            }
+            emit_service_result(service.search_offline_knowledge(&query, limit).await)
         }
     }
 }
@@ -383,6 +390,38 @@ mod tests {
                 assert_eq!(root, Some(PathBuf::from("/tmp/fixture")));
             }
             _ => panic!("expected Command::Correlate"),
+        }
+    }
+
+    #[test]
+    fn parse_recommend_bare_defaults_to_none_paths() {
+        let cmd = parse_args_from(args(&["--recommend"])).expect("valid --recommend");
+        match cmd {
+            Command::Recommend { db_path, root } => {
+                assert_eq!(db_path, None);
+                assert_eq!(root, None);
+            }
+            _ => panic!("expected Command::Recommend"),
+        }
+    }
+
+    #[test]
+    fn parse_recommend_accepts_db_root_and_json() {
+        let cmd = parse_args_from(args(&[
+            "--recommend",
+            "--db",
+            "/tmp/doctor.db",
+            "--root",
+            "/tmp/fixture",
+            "--json",
+        ]))
+        .expect("valid --recommend with flags");
+        match cmd {
+            Command::Recommend { db_path, root } => {
+                assert_eq!(db_path, Some(PathBuf::from("/tmp/doctor.db")));
+                assert_eq!(root, Some(PathBuf::from("/tmp/fixture")));
+            }
+            _ => panic!("expected Command::Recommend"),
         }
     }
 }

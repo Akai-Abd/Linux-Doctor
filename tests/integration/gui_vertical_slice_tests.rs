@@ -12,10 +12,11 @@ use ld_agent_protocol::{
 };
 use ld_app_service::{
     AppService, ApprovalGateResult, AsyncActionState, CancellationHandle, CorrelationReportVm,
-    KnowledgeSourceKind, MetricDisplay, ProgressState, RepairApprovalDto, SamplingMode,
-    ScanProfile, ScreenId, TrustedKeyDto, evaluate_repair_approval, is_running_as_root_from_status,
-    repair_outcome_label, required_confirmation_phrase, result_status_label, risk_display,
-    severity_display, transaction_outcome_label,
+    KnowledgeSourceKind, MetricDisplay, ProgressState, RecommendationCompatibility,
+    RecommendationsReportVm, RepairApprovalDto, SamplingMode, ScanProfile, ScreenId, TrustedKeyDto,
+    evaluate_repair_approval, is_running_as_root_from_status, repair_outcome_label,
+    required_confirmation_phrase, result_status_label, risk_display, severity_display,
+    transaction_outcome_label,
 };
 use ld_domain::{
     AppError, Confidence, DiagnosticCategory, ErrorCode, Finding, FindingId, FindingStatus,
@@ -2156,4 +2157,279 @@ async fn assert_correlation_redaction_with_sensitive_finding(
     assert!(redacted_step.label.contains("[HOME_PATH]"));
     assert!(redacted_step.label.contains("[REDACTED]"));
     assert!(redacted_step.label.contains("[IP]"));
+}
+
+fn run_desktop_recommend_cli(db_path: &Path, root: &Path) -> RecommendationsReportVm {
+    let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let output = std::process::Command::new(env!("CARGO"))
+        .args([
+            "run",
+            "--quiet",
+            "--offline",
+            "-p",
+            "ld-desktop",
+            "--bin",
+            "linux-doctor-desktop",
+            "--",
+            "--recommend",
+            "--db",
+        ])
+        .arg(db_path)
+        .arg("--root")
+        .arg(root)
+        .arg("--json")
+        .current_dir(workspace_root)
+        .output()
+        .expect("spawn linux-doctor-desktop --recommend");
+    assert!(
+        output.status.success(),
+        "linux-doctor-desktop --recommend failed (status {:?}): stderr={}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("parse RecommendationsReportVm JSON from stdout")
+}
+
+#[tokio::test]
+async fn recommend_latest_scan_and_cli_on_empty_db_return_empty_offline_report() {
+    let root = ubuntu_fixture("phase5-rec-empty");
+    let db_path = root.0.join("state/doctor.db");
+    let service = AppService::open(&db_path, root.0.clone(), "x86_64").expect("open app service");
+
+    let report = service
+        .recommend_for_latest_scan()
+        .await
+        .expect("recommend empty db");
+    let snapshot = service.load_snapshot().await.expect("load empty snapshot");
+    let cli_report = run_desktop_recommend_cli(&db_path, &root.0);
+
+    for (label, current) in [
+        ("recommend_for_latest_scan", &report),
+        ("load_snapshot", &snapshot.recommendations),
+        ("desktop_cli", &cli_report),
+    ] {
+        assert!(current.offline_only, "{label} must stay offline_only");
+        assert_eq!(
+            current.engine_mode, "deterministic_evidence_links_v1",
+            "{label} engine_mode mismatch"
+        );
+        assert!(
+            !current.disclaimer.is_empty(),
+            "{label} must include non-empty disclaimer"
+        );
+        assert!(
+            current.chain_recommendations.is_empty(),
+            "{label} must have zero chain recommendations"
+        );
+        assert!(
+            current.finding_recommendations.is_empty(),
+            "{label} must have zero finding recommendations"
+        );
+        assert_eq!(
+            (
+                current.catalog_articles_total,
+                current.catalog_guides_total,
+                current.catalog_playbooks_total
+            ),
+            (15, 7, 3),
+            "{label} catalog totals mismatch"
+        );
+    }
+    assert_eq!(cli_report, report);
+    assert_eq!(snapshot.recommendations, report);
+}
+
+#[tokio::test]
+async fn recommend_fixture_scan_links_articles_guides_playbooks_and_redacts() {
+    const MACHINE_ID_CANARY: &str = "CANARY-MACHINE-ID-RECOMMEND-987654";
+
+    let root = phase_2_ubuntu_fixture("phase5-recommend");
+    root.write(
+        "proc/meminfo",
+        "MemTotal:       1000000 kB\nMemAvailable:     50000 kB\nSwapTotal:            0 kB\n",
+    );
+    root.write(
+        "var/lib/dpkg/status",
+        "Package: bash\nStatus: install ok installed\nVersion: 5.2.21-2ubuntu4\n\n\
+         Package: broken-pkg\nStatus: install ok half-configured\nVersion: 1.0\n\n",
+    );
+    root.write("boot/vmlinuz-6.8.0-generic", "fake-kernel");
+    root.write(
+        "etc/fstab",
+        "UUID=11111111-2222-3333-4444-555555555555 / ext4 defaults 0 1\n",
+    );
+    root.write("etc/hosts", "127.0.0.1 localhost\n");
+    root.write("etc/resolv.conf", "nameserver 127.0.0.53\n");
+    root.write("etc/nsswitch.conf", "hosts: files dns\n");
+    root.write("etc/ld.so.conf", "/usr/local/lib\n");
+    root.write("etc/machine-id", &format!("{MACHINE_ID_CANARY}\n"));
+
+    let db_path = root.0.join("state/doctor.db");
+    let service = AppService::open(&db_path, root.0.clone(), "x86_64").expect("open app service");
+    let scan_dto = match service
+        .run_profile_scan(ScanProfile::FullReadOnly, 5_000, None)
+        .await
+    {
+        AsyncActionState::Success { data } => data,
+        other => panic!("expected FullReadOnly scan success, got {other:?}"),
+    };
+
+    let snapshot = service.load_snapshot().await.expect("load snapshot");
+    let recommended = service
+        .recommend_for_latest_scan()
+        .await
+        .expect("recommend latest scan");
+    let cli_report = run_desktop_recommend_cli(&db_path, &root.0);
+
+    assert_eq!(ScreenId::ALL.len(), 16);
+    assert_eq!(snapshot.recommendations, recommended);
+    assert_eq!(scan_dto.recommendations, recommended);
+    assert_eq!(cli_report, recommended);
+    assert!(recommended.offline_only);
+    assert_eq!(recommended.engine_mode, "deterministic_evidence_links_v1");
+    assert!(!recommended.disclaimer.is_empty());
+    assert_eq!(
+        (
+            recommended.catalog_articles_total,
+            recommended.catalog_guides_total,
+            recommended.catalog_playbooks_total
+        ),
+        (15, 7, 3)
+    );
+    assert!(!recommended.chain_recommendations.is_empty());
+    assert!(!recommended.finding_recommendations.is_empty());
+
+    let boot_bundle = recommended
+        .chain_recommendations
+        .iter()
+        .find(|bundle| bundle.target_id == "corr.boot.initramfs_dkms_chain")
+        .expect("expected corr.boot.initramfs_dkms_chain recommendation bundle");
+    assert!(
+        boot_bundle
+            .articles
+            .iter()
+            .any(|article| article.id == "kb.boot.kernel_recovery")
+    );
+    assert!(
+        boot_bundle
+            .recovery_guides
+            .iter()
+            .any(|guide| guide.id == "missing_initramfs")
+    );
+
+    let pkg_bundle = recommended
+        .chain_recommendations
+        .iter()
+        .find(|bundle| bundle.target_id == "corr.packages.dpkg_boot_interruption")
+        .expect("expected corr.packages.dpkg_boot_interruption recommendation bundle");
+    assert!(
+        pkg_bundle
+            .articles
+            .iter()
+            .any(|article| article.id == "kb.packages.apt_health")
+    );
+    assert!(
+        pkg_bundle
+            .recovery_guides
+            .iter()
+            .any(|guide| guide.id == "interrupted_package_update")
+    );
+
+    let initial_json = serde_json::to_string(&recommended).expect("serialize recommendations");
+    assert!(!initial_json.contains("SECRET-SERIAL-123"));
+    assert!(!initial_json.contains(MACHINE_ID_CANARY));
+
+    assert_recommendation_redaction_and_playbook_link(
+        &service,
+        &db_path,
+        &root.0,
+        scan_dto.scan_id,
+    )
+    .await;
+}
+
+async fn assert_recommendation_redaction_and_playbook_link(
+    service: &AppService,
+    db_path: &Path,
+    root: &Path,
+    scan_id: ScanId,
+) {
+    let storage = SqliteStorage::open(db_path).expect("open sqlite storage for rec test");
+    let now = UnixMillis(1_760_000_000_000);
+    let audio_finding = Finding {
+        id: FindingId::new(),
+        scan_id,
+        rule_id: "audio.pipewire.user_service_inactive".to_owned(),
+        rule_version: "1.0.0".to_owned(),
+        title: "PipeWire inactive for /home/recuser token=sk-recsecret9876543210 at 10.20.30.40"
+            .to_owned(),
+        summary: "Summary /home/recuser token=sk-recsecret9876543210 10.20.30.40".to_owned(),
+        explanation: "Observed /home/recuser token=sk-recsecret9876543210 at 10.20.30.40"
+            .to_owned(),
+        severity: Severity::Medium,
+        confidence: Confidence::High,
+        status: FindingStatus::Open,
+        result: ResultStatus::Detected,
+        evidence_ids: Vec::new(),
+        remediation_ids: Vec::new(),
+        detected_at: now,
+        updated_at: now,
+        deduplication_key: "audio.pipewire.user_service_inactive:rec-canary".to_owned(),
+        limitations: Vec::new(),
+    };
+    let audio_finding_id = audio_finding.id.to_string();
+    storage
+        .save_findings(&[audio_finding])
+        .await
+        .expect("persist active audio.pipewire.user_service_inactive finding");
+
+    let service_report = service
+        .recommend_for_latest_scan()
+        .await
+        .expect("recommend with audio finding");
+    let snapshot = service
+        .load_snapshot()
+        .await
+        .expect("load snapshot with audio finding");
+    let cli_report = run_desktop_recommend_cli(db_path, root);
+    assert_eq!(snapshot.recommendations, service_report);
+    assert_eq!(cli_report, service_report);
+
+    let audio_bundle = cli_report
+        .finding_recommendations
+        .iter()
+        .find(|bundle| bundle.target_id == audio_finding_id)
+        .expect("expected finding recommendation bundle for active PipeWire finding");
+    assert!(
+        audio_bundle
+            .articles
+            .iter()
+            .any(|article| article.id == "kb.audio.pipewire_inactive")
+    );
+    let playbook = audio_bundle
+        .playbooks
+        .iter()
+        .find(|pb| pb.id == "audio.restart_pipewire_user_service")
+        .expect("expected audio.restart_pipewire_user_service playbook metadata");
+    assert!(!playbook.is_signed);
+    assert_eq!(
+        playbook.compatibility,
+        RecommendationCompatibility::Compatible
+    );
+    assert!(audio_bundle.title.contains("[HOME_PATH]"));
+    assert!(audio_bundle.title.contains("[REDACTED]"));
+    assert!(audio_bundle.title.contains("[IP]"));
+
+    let redacted_json = serde_json::to_string(&cli_report).expect("serialize redacted report");
+    for raw_secret in [
+        "recuser",
+        "/home/recuser",
+        "sk-recsecret9876543210",
+        "10.20.30.40",
+    ] {
+        assert!(
+            !redacted_json.contains(raw_secret),
+            "RecommendationsReportVm JSON must redact '{raw_secret}'"
+        );
+    }
 }
