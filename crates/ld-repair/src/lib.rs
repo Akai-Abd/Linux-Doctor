@@ -169,6 +169,7 @@ pub fn can_transition(from: RepairTransactionState, to: RepairTransactionState) 
                 | RepairTransactionState::PartiallySucceeded
                 | RepairTransactionState::RollingBack
                 | RepairTransactionState::Failed
+                | RepairTransactionState::Cancelled
                 | RepairTransactionState::NeedsRecovery
                 | RepairTransactionState::NeedsManualIntervention
         ) | (
@@ -285,19 +286,19 @@ impl RepairEngine {
             &self.trust_store,
             now,
         )?;
-        let steps = validated
-            .playbook
-            .operations
-            .iter()
-            .map(|step| RepairStepPreview {
+        let effective_risk = self.effective_risk(&validated.playbook)?;
+        let mut steps = Vec::with_capacity(validated.playbook.operations.len());
+        for step in &validated.playbook.operations {
+            let op_risk = self.registry.get(&step.operation_id)?.metadata().risk;
+            steps.push(RepairStepPreview {
                 id: RepairStepId::new(),
                 title: step.id.clone(),
                 description: format!("Execute registered operation {}", step.operation_id),
                 operation_id: step.operation_id.clone(),
-                risk: validated.playbook.risk,
+                risk: validated.playbook.risk.max(op_risk),
                 reversible: step.rollback.is_some(),
-            })
-            .collect();
+            });
+        }
         Ok((
             RepairPlan {
                 id: RepairPlanId::new(),
@@ -306,7 +307,7 @@ impl RepairEngine {
                 finding_ids: Vec::new(),
                 title: validated.playbook.title,
                 description: validated.playbook.description,
-                risk: validated.playbook.risk,
+                risk: effective_risk,
                 steps,
                 requires_reboot: validated.playbook.requires_reboot,
                 estimated_duration_seconds: None,
@@ -535,6 +536,7 @@ impl RepairEngine {
                 FaultPoint::BeforePreflight,
                 0,
                 &mut tx,
+                &mut step_records,
                 &validated.plan_digest,
                 &[],
                 false,
@@ -577,6 +579,7 @@ impl RepairEngine {
                             &validated.plan_digest,
                             "PRECONDITION_FAILED",
                             "Repair failed before changes were applied",
+                            false,
                             None,
                             now,
                         )
@@ -593,6 +596,7 @@ impl RepairEngine {
                             &validated.plan_digest,
                             &code_str,
                             "Repair failed before changes were applied",
+                            false,
                             None,
                             now,
                         )
@@ -611,6 +615,7 @@ impl RepairEngine {
                 FaultPoint::AfterPreflightBeforeAuthorization,
                 0,
                 &mut tx,
+                &mut step_records,
                 &validated.plan_digest,
                 &[],
                 false,
@@ -652,6 +657,7 @@ impl RepairEngine {
                             &validated.plan_digest,
                             &code_str,
                             "Repair failed before changes were applied",
+                            false,
                             None,
                             now,
                         )
@@ -713,6 +719,7 @@ impl RepairEngine {
     ) -> Result<RepairOutcome, AppError> {
         let mut reversible_stack: Vec<ReversibleHandle> = Vec::new();
         let mut mutated_any = false;
+        let mut all_verified = true;
 
         for (idx, step) in playbook.operations.iter().enumerate() {
             if cancel_flag.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
@@ -759,6 +766,7 @@ impl RepairEngine {
                         } else {
                             "Repair failed before changes were applied"
                         },
+                        mutated_any,
                         recovery_guidance,
                         now,
                     )
@@ -770,6 +778,7 @@ impl RepairEngine {
                     FaultPoint::AfterAuthorizationBeforeBackup,
                     idx,
                     tx,
+                    step_records,
                     plan_digest,
                     &reversible_stack,
                     mutated_any,
@@ -789,6 +798,7 @@ impl RepairEngine {
                         FaultPoint::DuringBackup,
                         idx,
                         tx,
+                        step_records,
                         plan_digest,
                         &reversible_stack,
                         mutated_any,
@@ -809,6 +819,7 @@ impl RepairEngine {
                         let code_str = error_code_label(err.code);
                         step_records[idx].state = RepairStepState::Failed;
                         step_records[idx].error_code = Some(code_str.clone());
+                        step_records[idx].completed_at = Some(now);
                         self.repository.upsert_step(&step_records[idx]).await?;
                         mark_remaining_skipped(self.repository.as_ref(), step_records, idx + 1)
                             .await?;
@@ -824,6 +835,7 @@ impl RepairEngine {
                                 } else {
                                     "Repair failed before changes were applied"
                                 },
+                                mutated_any,
                                 recovery_guidance,
                                 now,
                             )
@@ -838,6 +850,7 @@ impl RepairEngine {
                     FaultPoint::ImmediatelyBeforeMutation,
                     idx,
                     tx,
+                    step_records,
                     plan_digest,
                     &reversible_stack,
                     mutated_any,
@@ -926,6 +939,7 @@ impl RepairEngine {
                             } else {
                                 "Repair failed before changes were applied"
                             },
+                            mutated_any,
                             recovery_guidance,
                             now,
                         )
@@ -968,6 +982,7 @@ impl RepairEngine {
                         active_token,
                         &code_str,
                         "Repair attempted, not verified",
+                        true,
                         recovery_guidance,
                         now,
                     )
@@ -980,12 +995,27 @@ impl RepairEngine {
             step_records[idx].state = RepairStepState::Verifying;
             self.repository.upsert_step(&step_records[idx]).await?;
 
-            let verify_ok = match self
+            let verify_op_id = step
+                .verify
+                .as_ref()
+                .map_or(step.operation_id.as_str(), |v| v.operation_id.as_str());
+            let verify_supported = self
+                .registry
+                .get(verify_op_id)?
+                .metadata()
+                .supports_verification;
+
+            let verify_outcome = match self
                 .fault_injector
                 .check(FaultPoint::DuringVerification, idx)
             {
-                FaultAction::Continue => self.run_verification(tx.id, step).await.unwrap_or(false),
-                FaultAction::InjectError(_) => false,
+                FaultAction::Continue if !verify_supported => None,
+                FaultAction::Continue => match self.run_verification(tx.id, step).await {
+                    Ok(ok) => Some(ok),
+                    Err(err) if err.code == ErrorCode::CapabilityUnavailable => None,
+                    Err(_) => Some(false),
+                },
+                FaultAction::InjectError(_) => Some(false),
                 FaultAction::SimulateCrash => {
                     return Err(repair_error(
                         ErrorCode::AgentUnavailable,
@@ -995,57 +1025,85 @@ impl RepairEngine {
                 }
             };
 
-            // Step 15: Mark succeeded or trigger rollback.
-            step_records[idx].verification_passed = Some(verify_ok);
+            // Step 15: Mark succeeded (or unverified) or trigger rollback.
+            step_records[idx].verification_passed = verify_outcome;
             step_records[idx].completed_at = Some(now);
-            if verify_ok {
-                step_records[idx].state = RepairStepState::Succeeded;
-                self.repository.upsert_step(&step_records[idx]).await?;
-            } else {
-                step_records[idx].state = RepairStepState::Failed;
-                step_records[idx].error_code = Some("VERIFICATION_FAILED".to_owned());
-                self.repository.upsert_step(&step_records[idx]).await?;
-                mark_remaining_skipped(self.repository.as_ref(), step_records, idx + 1).await?;
-                return self
-                    .settle_failure(
-                        tx,
-                        plan_digest,
-                        &reversible_stack,
-                        active_token,
-                        "VERIFICATION_FAILED",
-                        "Repair attempted, not verified",
-                        recovery_guidance,
-                        now,
-                    )
-                    .await;
+            match verify_outcome {
+                Some(true) => {
+                    step_records[idx].verification_details_json = json!({ "status": "verified" });
+                    step_records[idx].state = RepairStepState::Succeeded;
+                    self.repository.upsert_step(&step_records[idx]).await?;
+                }
+                None => {
+                    all_verified = false;
+                    step_records[idx].verification_details_json = json!({
+                        "status": "unverified",
+                        "reason": "postcondition_check_unsupported"
+                    });
+                    step_records[idx].state = RepairStepState::Succeeded;
+                    self.repository.upsert_step(&step_records[idx]).await?;
+                }
+                Some(false) => {
+                    step_records[idx].verification_details_json = json!({ "status": "failed" });
+                    step_records[idx].state = RepairStepState::Failed;
+                    step_records[idx].error_code = Some("VERIFICATION_FAILED".to_owned());
+                    self.repository.upsert_step(&step_records[idx]).await?;
+                    mark_remaining_skipped(self.repository.as_ref(), step_records, idx + 1).await?;
+                    return self
+                        .settle_failure(
+                            tx,
+                            plan_digest,
+                            &reversible_stack,
+                            active_token,
+                            "VERIFICATION_FAILED",
+                            "Repair attempted, not verified",
+                            mutated_any,
+                            recovery_guidance,
+                            now,
+                        )
+                        .await;
+                }
             }
         }
 
-        // Steps 16–17: Persist terminal Succeeded state, audit event, and honest label.
-        self.transition_tx(tx, RepairTransactionState::Succeeded, now)
-            .await?;
+        // Steps 16–17: Persist terminal state, audit event, and honest label.
+        let (final_state, event_type, outcome_label, label) = if all_verified {
+            (
+                RepairTransactionState::Succeeded,
+                "transaction.succeeded",
+                "succeeded",
+                if effective_risk == RepairRisk::Informational {
+                    "Inspection completed"
+                } else {
+                    "Repaired and verified"
+                },
+            )
+        } else {
+            (
+                RepairTransactionState::PartiallySucceeded,
+                "transaction.partially_succeeded",
+                "attempted_unverified",
+                "Repair attempted, not verified",
+            )
+        };
+        self.transition_tx(tx, final_state, now).await?;
         self.append_audit(
             Some(tx.id),
             &tx.audit_correlation_id,
             "engine",
-            "transaction.succeeded",
+            event_type,
             None,
             Some("authorized"),
-            "succeeded",
-            json!({ "plan_digest": plan_digest, "steps": step_records.len() }),
+            outcome_label,
+            json!({ "plan_digest": plan_digest, "steps": step_records.len(), "all_verified": all_verified }),
             now,
             Some(active_token),
         )
         .await?;
-        let label = if effective_risk == RepairRisk::Informational {
-            "Inspection completed"
-        } else {
-            "Repaired and verified"
-        };
         Ok(RepairOutcome {
             transaction_id: tx.id,
             plan_digest: plan_digest.to_owned(),
-            state: RepairTransactionState::Succeeded,
+            state: final_state,
             result_label: label.to_owned(),
             refresh_diagnostics_recommended: true,
             recovery_guidance: None,
@@ -1084,6 +1142,7 @@ impl RepairEngine {
         active_token: &str,
         failure_code: &str,
         fallback_label: &str,
+        mutated_any: bool,
         recovery_guidance: Option<&str>,
         now: UnixMillis,
     ) -> Result<RepairOutcome, AppError> {
@@ -1105,6 +1164,7 @@ impl RepairEngine {
             plan_digest,
             failure_code,
             fallback_label,
+            mutated_any,
             Some(active_token),
             now,
         )
@@ -1282,6 +1342,7 @@ impl RepairEngine {
         point: FaultPoint,
         step_index: usize,
         tx: &mut RepairTransactionRecord,
+        step_records: &mut [RepairStepRecord],
         plan_digest: &str,
         reversible_stack: &[ReversibleHandle],
         mutated_any: bool,
@@ -1293,6 +1354,14 @@ impl RepairEngine {
             FaultAction::Continue => Ok(None),
             FaultAction::InjectError(code) => {
                 let code_str = error_code_label(code);
+                step_records[step_index].state = RepairStepState::Failed;
+                step_records[step_index].error_code = Some(code_str.clone());
+                step_records[step_index].completed_at = Some(now);
+                self.repository
+                    .upsert_step(&step_records[step_index])
+                    .await?;
+                mark_remaining_skipped(self.repository.as_ref(), step_records, step_index + 1)
+                    .await?;
                 let label = if mutated_any {
                     "Repair attempted, not verified"
                 } else {
@@ -1307,6 +1376,7 @@ impl RepairEngine {
                             active_token.unwrap_or_default(),
                             &code_str,
                             label,
+                            mutated_any,
                             recovery_guidance,
                             now,
                         )
@@ -1314,8 +1384,16 @@ impl RepairEngine {
                     ));
                 }
                 Ok(Some(
-                    self.finalize_failed(tx, plan_digest, &code_str, label, active_token, now)
-                        .await?,
+                    self.finalize_failed(
+                        tx,
+                        plan_digest,
+                        &code_str,
+                        label,
+                        mutated_any,
+                        active_token,
+                        now,
+                    )
+                    .await?,
                 ))
             }
             FaultAction::SimulateCrash => Err(repair_error(
@@ -1326,12 +1404,14 @@ impl RepairEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_failed(
         &self,
         tx: &mut RepairTransactionRecord,
         plan_digest: &str,
         failure_code: &str,
         label: &str,
+        refresh_diagnostics_recommended: bool,
         active_token: Option<&str>,
         now: UnixMillis,
     ) -> Result<RepairOutcome, AppError> {
@@ -1356,7 +1436,7 @@ impl RepairEngine {
             plan_digest: plan_digest.to_owned(),
             state: RepairTransactionState::Failed,
             result_label: label.to_owned(),
-            refresh_diagnostics_recommended: false,
+            refresh_diagnostics_recommended,
             recovery_guidance: None,
             limitations: default_limitations(),
             failure_code: Some(failure_code.to_owned()),
@@ -1444,21 +1524,14 @@ fn enforce_risk_policy(
             "ld-repair",
         ));
     }
-    if risk == RepairRisk::Medium && !approval.impact_disclosed {
+    if risk >= RepairRisk::Medium && !approval.impact_disclosed {
         return Err(repair_error(
             ErrorCode::AuthorizationRequired,
-            "Medium-risk repairs require explicit impact disclosure.",
+            "Medium-risk and higher repairs require explicit impact disclosure.",
             "ld-repair",
         ));
     }
-    if risk == RepairRisk::High {
-        if !approval.impact_disclosed {
-            return Err(repair_error(
-                ErrorCode::AuthorizationRequired,
-                "High-risk repairs require explicit impact disclosure.",
-                "ld-repair",
-            ));
-        }
+    if risk >= RepairRisk::High {
         let has_backup = playbook
             .operations
             .iter()
@@ -1466,14 +1539,14 @@ fn enforce_risk_policy(
         if !has_backup {
             return Err(repair_error(
                 ErrorCode::BackupFailed,
-                "High-risk repairs require a verified pre-mutation backup.",
+                "High-risk and critical repairs require a verified pre-mutation backup.",
                 "ld-repair",
             ));
         }
         if approval.typed_confirmation.as_deref() != Some(REQUIRED_HIGH_RISK_PHRASE) {
             return Err(repair_error(
                 ErrorCode::AuthorizationRequired,
-                "High-risk repairs require the exact typed confirmation phrase.",
+                "High-risk and critical repairs require the exact typed confirmation phrase.",
                 "ld-repair",
             ));
         }
@@ -1484,7 +1557,7 @@ fn enforce_risk_policy(
         {
             return Err(repair_error(
                 ErrorCode::PreconditionFailed,
-                "High-risk repairs require explicit recovery guidance.",
+                "High-risk and critical repairs require explicit recovery guidance.",
                 "ld-repair",
             ));
         }

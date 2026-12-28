@@ -67,6 +67,8 @@ pub struct OperationMetadata {
     pub requires_backup: bool,
     /// Whether a rollback path is supported.
     pub rollback_supported: bool,
+    /// Whether `verify()` performs a real postcondition check rather than reporting unsupported.
+    pub supports_verification: bool,
     /// Idempotency class (`ADR-003`).
     pub idempotency: IdempotencyClass,
     /// Bounded execution timeout in seconds.
@@ -630,6 +632,7 @@ impl RepairOperation for UserServiceInspectOp {
             risk: RepairRisk::Informational,
             requires_backup: false,
             rollback_supported: false,
+            supports_verification: true,
             idempotency: IdempotencyClass::Idempotent,
             timeout_seconds: 15,
             audit_class: "service.inspect",
@@ -713,6 +716,7 @@ impl RepairOperation for UserServiceRestartOp {
             risk: RepairRisk::Low,
             requires_backup: false,
             rollback_supported: true,
+            supports_verification: true,
             idempotency: IdempotencyClass::Idempotent,
             timeout_seconds: 30,
             audit_class: "service.restart",
@@ -835,6 +839,7 @@ impl RepairOperation for SystemServiceRestartOp {
             risk: RepairRisk::Medium,
             requires_backup: false,
             rollback_supported: true,
+            supports_verification: true,
             idempotency: IdempotencyClass::Idempotent,
             timeout_seconds: 30,
             audit_class: "service.restart",
@@ -957,6 +962,7 @@ impl RepairOperation for AptRefreshMetadataOp {
             risk: RepairRisk::Low,
             requires_backup: false,
             rollback_supported: false,
+            supports_verification: false,
             idempotency: IdempotencyClass::Idempotent,
             timeout_seconds: 120,
             audit_class: "package.refresh",
@@ -1011,7 +1017,10 @@ impl RepairOperation for AptRefreshMetadataOp {
 
     async fn verify(&self, args: &Value, _ctx: &OperationContext) -> Result<bool, AppError> {
         let _: EmptyArgs = parse_strict(args)?;
-        Ok(true)
+        Err(op_error(
+            ErrorCode::CapabilityUnavailable,
+            "APT metadata refresh has no independent postcondition verifier.",
+        ))
     }
 
     async fn rollback(&self, _handle: &Value, _ctx: &OperationContext) -> Result<(), AppError> {
@@ -1036,6 +1045,7 @@ impl RepairOperation for DnfRefreshMetadataOp {
             risk: RepairRisk::Low,
             requires_backup: false,
             rollback_supported: false,
+            supports_verification: false,
             idempotency: IdempotencyClass::Idempotent,
             timeout_seconds: 120,
             audit_class: "package.refresh",
@@ -1090,7 +1100,10 @@ impl RepairOperation for DnfRefreshMetadataOp {
 
     async fn verify(&self, args: &Value, _ctx: &OperationContext) -> Result<bool, AppError> {
         let _: EmptyArgs = parse_strict(args)?;
-        Ok(true)
+        Err(op_error(
+            ErrorCode::CapabilityUnavailable,
+            "DNF metadata refresh has no independent postcondition verifier.",
+        ))
     }
 
     async fn rollback(&self, _handle: &Value, _ctx: &OperationContext) -> Result<(), AppError> {
@@ -1113,6 +1126,7 @@ impl RepairOperation for FileBackupConfigOp {
             risk: RepairRisk::Informational,
             requires_backup: false,
             rollback_supported: false,
+            supports_verification: true,
             idempotency: IdempotencyClass::Idempotent,
             timeout_seconds: 30,
             audit_class: "config.backup",
@@ -1192,9 +1206,15 @@ impl RepairOperation for FileBackupConfigOp {
         })
     }
 
-    async fn verify(&self, args: &Value, _ctx: &OperationContext) -> Result<bool, AppError> {
-        let _: BackupConfigArgs = parse_strict(args)?;
-        Ok(true)
+    async fn verify(&self, args: &Value, ctx: &OperationContext) -> Result<bool, AppError> {
+        let parsed: BackupConfigArgs = parse_strict(args)?;
+        let store = ctx.backup_store.as_ref().ok_or_else(|| {
+            op_error(
+                ErrorCode::CapabilityUnavailable,
+                "Backup store is not configured for backup verification.",
+            )
+        })?;
+        store.verify_latest_backup(ctx.transaction_id, parsed.config_id.as_str())
     }
 
     async fn rollback(&self, _handle: &Value, _ctx: &OperationContext) -> Result<(), AppError> {
@@ -1217,6 +1237,7 @@ impl RepairOperation for FileRestoreConfigBackupOp {
             risk: RepairRisk::Medium,
             requires_backup: true,
             rollback_supported: true,
+            supports_verification: true,
             idempotency: IdempotencyClass::Deduplicated,
             timeout_seconds: 30,
             audit_class: "config.restore",
@@ -1345,6 +1366,7 @@ impl RepairOperation for FlushDnsCacheOp {
             risk: RepairRisk::Low,
             requires_backup: false,
             rollback_supported: false,
+            supports_verification: false,
             idempotency: IdempotencyClass::Idempotent,
             timeout_seconds: 20,
             audit_class: "network.dns_flush",
@@ -1410,7 +1432,10 @@ impl RepairOperation for FlushDnsCacheOp {
 
     async fn verify(&self, args: &Value, _ctx: &OperationContext) -> Result<bool, AppError> {
         let _: FlushDnsArgs = parse_strict(args)?;
-        Ok(true)
+        Err(op_error(
+            ErrorCode::CapabilityUnavailable,
+            "DNS cache flush has no independent postcondition verifier.",
+        ))
     }
 
     async fn rollback(&self, _handle: &Value, _ctx: &OperationContext) -> Result<(), AppError> {
@@ -1504,6 +1529,68 @@ mod tests {
             .await
             .expect("rollback restore");
         assert_eq!(fs::read(&target).expect("read rolled back"), b"modified\n");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn backup_verify_checks_artifact_and_unverified_ops_return_capability_unavailable() {
+        let root = std::env::temp_dir().join(format!("ld-opreg-ver-{}", Uuid::new_v4()));
+        let backup_root = root.join("backups");
+        let cfg_root = root.join("rootfs");
+        fs::create_dir_all(cfg_root.join("etc/systemd")).expect("mkdir etc/systemd");
+        fs::write(cfg_root.join("etc/systemd/resolved.conf"), b"[Resolve]\n")
+            .expect("write resolved.conf");
+
+        let store = Arc::new(BackupStore::open_or_create(&backup_root).expect("backup store"));
+        let reg = OperationRegistry::with_default_operations(Arc::new(DirectHostExecutor));
+        let ctx = OperationContext {
+            transaction_id: RepairTransactionId::new(),
+            step_id: RepairStepId::new(),
+            correlation_id: "opreg-verify-test".to_owned(),
+            backup_store: Some(store),
+            config_root: Some(cfg_root),
+            now: UnixMillis(1_800_000_000_000),
+        };
+
+        let backup_op = reg.get("file.backup_config").expect("backup op");
+        assert!(backup_op.metadata().supports_verification);
+        assert!(
+            !backup_op
+                .verify(&json!({ "config_id": "resolved_conf" }), &ctx)
+                .await
+                .expect("verify before backup returns false")
+        );
+        backup_op
+            .execute(&json!({ "config_id": "resolved_conf" }), &ctx)
+            .await
+            .expect("create backup");
+        assert!(
+            backup_op
+                .verify(&json!({ "config_id": "resolved_conf" }), &ctx)
+                .await
+                .expect("verify after backup returns true")
+        );
+
+        for (op_id, args) in [
+            ("package.apt.refresh_metadata", json!({})),
+            ("package.dnf.refresh_metadata", json!({})),
+            (
+                "network.dns.flush_cache",
+                json!({ "backend_id": "systemd-resolved" }),
+            ),
+        ] {
+            let op = reg.get(op_id).expect("op registered");
+            assert!(
+                !op.metadata().supports_verification,
+                "{op_id} must not claim supports_verification"
+            );
+            let err = op
+                .verify(&args, &ctx)
+                .await
+                .expect_err("unverified op must not return Ok(true)");
+            assert_eq!(err.code, ErrorCode::CapabilityUnavailable);
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

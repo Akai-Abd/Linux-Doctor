@@ -17,6 +17,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Upgraded `rusqlite` from `0.37` (`libsqlite3-sys 0.35.0`) to `0.44` (SQLite `3.54+`) to resolve `RUSTSEC-2026-0459` (`CVE-2026-119375`, uninitialized WAL page-cache memory exposure). Bumped workspace MSRV from `1.85` to `1.89` as required by the patched `rusqlite`/`libsqlite3-sys` releases.
 
 ### Fixed
+- Resolved 6 Task 7 review findings on `feat/tdd-task-7-repair-engine` (`96/96` tests passing, including `23/23` in `repair_fault_injection_tests` and `3/3` in `ld-operation-registry`):
+  - `ld-repair::enforce_risk_policy`: Changed risk checks to `>= Medium` (`impact_disclosed`) and `>= High` (backup, typed confirmation, recovery guidance) so `Critical` repairs cannot bypass safeguards when `allow_critical_specialist_workflow` is enabled.
+  - `ld-backup`, `ld-operation-registry`, `ld-repair`: Added `OperationMetadata::supports_verification`, real `BackupStore::verify_latest_backup` verification for `file.backup_config`, and `Err(CapabilityUnavailable)` for `package.apt.refresh_metadata`, `package.dnf.refresh_metadata`, and `network.dns.flush_cache`; `RepairEngine` now settles unsupported verification as `PartiallySucceeded` with `"Repair attempted, not verified"` and `verification_passed: None` instead of claiming `"Repaired and verified"`.
+  - `ld-repair::can_transition`: Allowed `Verifying -> Cancelled` for safe step-boundary cancellation after step 0 completes verification.
+  - `ld-repair::RepairEngine::build_plan_preview`: Computed `RepairPlan.risk` from `effective_risk` and each `RepairStepPreview.risk` from `playbook.risk.max(op.risk)`.
+  - `ld-repair::RepairEngine::handle_pre_mutation_fault`: Marked the failing step `Failed` (`error_code`, `completed_at`) and remaining steps `Skipped` on injected pre-mutation faults.
+  - `ld-repair::RepairEngine::finalize_failed`: Propagated `mutated_any` as `refresh_diagnostics_recommended` instead of hardcoding `false`.
 - In `ld-repair::RepairEngine::run_steps`, routed pre-mutation faults and backup errors on step index > 0 through `settle_failure` so previously executed reversible steps roll back instead of leaving unrolled mutations behind (covered by `step_two_backup_fault_rolls_back_step_one_mutation`).
 - Addressed 11 review findings on `feat/tdd-tasks-2-5` (`49/49` tests passing across 10 crates):
   - `ld-config`: Hardened `redact_text` for `authorization_token`/JSON-quoted/quoted secrets, `Basic` auth, PEM private keys, `/root/...` paths, hyphen-separated MACs, and RFC-compliant IPv6 (`::`, `%zone`, `::ffff:a.b.c.d`) validated with `std::net::Ipv6Addr`.

@@ -426,6 +426,11 @@ async fn fault_1_before_preflight_blocks_mutation() {
     assert_eq!(outcome.state, RepairTransactionState::Failed);
     assert_eq!(agent.check_calls.load(Ordering::SeqCst), 0);
     assert_eq!(agent.execute_calls.load(Ordering::SeqCst), 0);
+    let steps = storage
+        .list_steps(outcome.transaction_id)
+        .await
+        .expect("list steps");
+    assert_eq!(steps[0].state, RepairStepState::Failed);
     assert!(storage.verify_audit_chain().expect("verify audit chain"));
 }
 
@@ -436,7 +441,7 @@ async fn fault_2_after_preflight_before_authorization_blocks_mutation() {
         FaultPoint::AfterPreflightBeforeAuthorization,
         FaultAction::InjectError(ErrorCode::AuthorizationRequired),
     ));
-    let (_dir, _storage, _bs, engine, store, _cfg) = setup_env("f2", agent.clone(), injector);
+    let (_dir, storage, _bs, engine, store, _cfg) = setup_env("f2", agent.clone(), injector);
     let pb = sign_playbook(restart_playbook(RepairRisk::Low, false), &store);
     let outcome = engine
         .execute_playbook(
@@ -452,6 +457,11 @@ async fn fault_2_after_preflight_before_authorization_blocks_mutation() {
     assert!(agent.check_calls.load(Ordering::SeqCst) >= 1);
     assert_eq!(agent.authorize_calls.load(Ordering::SeqCst), 0);
     assert_eq!(agent.execute_calls.load(Ordering::SeqCst), 0);
+    let steps = storage
+        .list_steps(outcome.transaction_id)
+        .await
+        .expect("list steps");
+    assert_eq!(steps[0].state, RepairStepState::Failed);
 }
 
 #[tokio::test]
@@ -461,7 +471,7 @@ async fn fault_3_after_authorization_before_backup_blocks_mutation() {
         FaultPoint::AfterAuthorizationBeforeBackup,
         FaultAction::InjectError(ErrorCode::BackupFailed),
     ));
-    let (_dir, _storage, _bs, engine, store, _cfg) = setup_env("f3", agent.clone(), injector);
+    let (_dir, storage, _bs, engine, store, _cfg) = setup_env("f3", agent.clone(), injector);
     let pb = sign_playbook(restart_playbook(RepairRisk::Low, true), &store);
     let outcome = engine
         .execute_playbook(
@@ -476,6 +486,11 @@ async fn fault_3_after_authorization_before_backup_blocks_mutation() {
     assert_eq!(outcome.state, RepairTransactionState::Failed);
     assert_eq!(agent.authorize_calls.load(Ordering::SeqCst), 1);
     assert_eq!(agent.execute_calls.load(Ordering::SeqCst), 0);
+    let steps = storage
+        .list_steps(outcome.transaction_id)
+        .await
+        .expect("list steps");
+    assert_eq!(steps[0].state, RepairStepState::Failed);
 }
 
 #[tokio::test]
@@ -485,7 +500,7 @@ async fn fault_4_during_backup_blocks_mutation() {
         FaultPoint::DuringBackup,
         FaultAction::InjectError(ErrorCode::BackupFailed),
     ));
-    let (_dir, _storage, _bs, engine, store, _cfg) = setup_env("f4", agent.clone(), injector);
+    let (_dir, storage, _bs, engine, store, _cfg) = setup_env("f4", agent.clone(), injector);
     let pb = sign_playbook(restart_playbook(RepairRisk::Low, true), &store);
     let outcome = engine
         .execute_playbook(
@@ -499,6 +514,11 @@ async fn fault_4_during_backup_blocks_mutation() {
 
     assert_eq!(outcome.state, RepairTransactionState::Failed);
     assert_eq!(agent.execute_calls.load(Ordering::SeqCst), 0);
+    let steps = storage
+        .list_steps(outcome.transaction_id)
+        .await
+        .expect("list steps");
+    assert_eq!(steps[0].state, RepairStepState::Failed);
 }
 
 #[tokio::test]
@@ -508,7 +528,7 @@ async fn fault_5_immediately_before_mutation_blocks_mutation() {
         FaultPoint::ImmediatelyBeforeMutation,
         FaultAction::InjectError(ErrorCode::OperationFailed),
     ));
-    let (_dir, _storage, _bs, engine, store, _cfg) = setup_env("f5", agent.clone(), injector);
+    let (_dir, storage, _bs, engine, store, _cfg) = setup_env("f5", agent.clone(), injector);
     let pb = sign_playbook(restart_playbook(RepairRisk::Low, true), &store);
     let outcome = engine
         .execute_playbook(
@@ -522,6 +542,11 @@ async fn fault_5_immediately_before_mutation_blocks_mutation() {
 
     assert_eq!(outcome.state, RepairTransactionState::Failed);
     assert_eq!(agent.execute_calls.load(Ordering::SeqCst), 0);
+    let steps = storage
+        .list_steps(outcome.transaction_id)
+        .await
+        .expect("list steps");
+    assert_eq!(steps[0].state, RepairStepState::Failed);
 }
 
 #[tokio::test]
@@ -1340,9 +1365,355 @@ async fn step_two_backup_fault_rolls_back_step_one_mutation() {
     assert_eq!(outcome.state, RepairTransactionState::RolledBack);
     assert_eq!(agent.execute_calls.load(Ordering::SeqCst), 1);
     assert_eq!(agent.rollback_calls.load(Ordering::SeqCst), 1);
+    let steps = storage
+        .list_steps(outcome.transaction_id)
+        .await
+        .expect("list steps");
+    assert_eq!(steps[1].state, RepairStepState::Failed);
     let rollbacks = storage
         .list_rollbacks(outcome.transaction_id)
         .await
         .expect("list rollbacks");
     assert_eq!(rollbacks.len(), 1);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn critical_risk_enforces_medium_and_high_safeguards_when_enabled() {
+    let agent = Arc::new(MockAgentClient::new());
+    let dir = TempDir::new("critical-safeguards");
+    let backup_root = dir.path.join("backups");
+    let config_root = dir.path.join("rootfs");
+    fs::create_dir_all(config_root.join("etc/systemd")).expect("create etc/systemd");
+    fs::write(config_root.join("etc/systemd/resolved.conf"), "[Resolve]\n").expect("write config");
+    let storage = Arc::new(SqliteStorage::open_in_memory().expect("open memory db"));
+    let backup_store = Arc::new(BackupStore::open_or_create(&backup_root).expect("open backup"));
+    let registry = Arc::new(OperationRegistry::with_default_operations(Arc::new(
+        RecordingExecutor::new(),
+    )));
+    let store = test_trust_store();
+    let engine = RepairEngine::new(
+        registry,
+        backup_store,
+        storage,
+        agent,
+        Arc::new(TestOnlyMockSignatureVerifier),
+        store.clone(),
+        Arc::new(ld_repair::NoopFaultInjector),
+        RiskPolicy {
+            allow_critical_specialist_workflow: true,
+        },
+    )
+    .with_config_root(config_root);
+
+    let critical_pb = sign_playbook(restart_playbook(RepairRisk::Critical, true), &store);
+    let full_approval = RepairApprovalInput {
+        approved_step_ids: critical_pb
+            .operations
+            .iter()
+            .map(|s| s.id.clone())
+            .collect(),
+        typed_confirmation: Some(REQUIRED_HIGH_RISK_PHRASE.to_owned()),
+        impact_disclosed: true,
+        recovery_guidance: Some("Restore from verified backup.".to_owned()),
+        is_fix_all: false,
+        actor: "specialist".to_owned(),
+    };
+
+    let mut no_impact = full_approval.clone();
+    no_impact.impact_disclosed = false;
+    assert_eq!(
+        engine
+            .execute_playbook(
+                &critical_pb,
+                &default_platform(),
+                &no_impact,
+                UnixMillis(NOW_MS)
+            )
+            .await
+            .expect_err("critical requires impact disclosure")
+            .code,
+        ErrorCode::AuthorizationRequired
+    );
+
+    let critical_no_backup = sign_playbook(restart_playbook(RepairRisk::Critical, false), &store);
+    assert_eq!(
+        engine
+            .execute_playbook(
+                &critical_no_backup,
+                &default_platform(),
+                &full_approval,
+                UnixMillis(NOW_MS)
+            )
+            .await
+            .expect_err("critical requires backup")
+            .code,
+        ErrorCode::BackupFailed
+    );
+
+    let mut no_confirm = full_approval.clone();
+    no_confirm.typed_confirmation = None;
+    assert_eq!(
+        engine
+            .execute_playbook(
+                &critical_pb,
+                &default_platform(),
+                &no_confirm,
+                UnixMillis(NOW_MS)
+            )
+            .await
+            .expect_err("critical requires typed confirmation")
+            .code,
+        ErrorCode::AuthorizationRequired
+    );
+
+    let mut no_guidance = full_approval.clone();
+    no_guidance.recovery_guidance = None;
+    assert_eq!(
+        engine
+            .execute_playbook(
+                &critical_pb,
+                &default_platform(),
+                &no_guidance,
+                UnixMillis(NOW_MS)
+            )
+            .await
+            .expect_err("critical requires recovery guidance")
+            .code,
+        ErrorCode::PreconditionFailed
+    );
+
+    let outcome = engine
+        .execute_playbook(
+            &critical_pb,
+            &default_platform(),
+            &full_approval,
+            UnixMillis(NOW_MS),
+        )
+        .await
+        .expect("critical with full safeguards succeeds");
+    assert_eq!(outcome.state, RepairTransactionState::Succeeded);
+}
+
+#[tokio::test]
+async fn unverified_operation_reports_attempted_not_verified() {
+    let agent = Arc::new(MockAgentClient::new());
+    let (_dir, storage, _bs, engine, store, _cfg) = setup_env(
+        "unverified",
+        agent.clone(),
+        Arc::new(ld_repair::NoopFaultInjector),
+    );
+    let raw = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../playbooks/catalog/network.flush_dns_cache.yaml"),
+    )
+    .expect("read dns playbook");
+    let pb = sign_playbook(Playbook::from_yaml(&raw).expect("parse yaml"), &store);
+
+    let outcome = engine
+        .execute_playbook(
+            &pb,
+            &default_platform(),
+            &approval_for(&pb, RepairRisk::Low),
+            UnixMillis(NOW_MS),
+        )
+        .await
+        .expect("unverified op settles honestly");
+    assert_eq!(outcome.state, RepairTransactionState::PartiallySucceeded);
+    assert_eq!(outcome.result_label, "Repair attempted, not verified");
+    assert_eq!(agent.verify_calls.load(Ordering::SeqCst), 0);
+    let steps = storage
+        .list_steps(outcome.transaction_id)
+        .await
+        .expect("list steps");
+    assert_eq!(steps[0].verification_passed, None);
+    assert_eq!(steps[0].verification_details_json["status"], "unverified");
+}
+
+struct CancelAfterFirstVerifyAgent {
+    inner: MockAgentClient,
+    cancel_flag: Arc<AtomicBool>,
+}
+
+#[async_trait]
+impl AgentClient for CancelAfterFirstVerifyAgent {
+    async fn get_agent_info(&self) -> Result<AgentInfoResponse, AppError> {
+        self.inner.get_agent_info().await
+    }
+    async fn get_system_snapshot(&self, categories: Vec<String>) -> Result<Value, AppError> {
+        self.inner.get_system_snapshot(categories).await
+    }
+    async fn check_operation(
+        &self,
+        req: CheckOperationRequest,
+    ) -> Result<CheckOperationResponse, AppError> {
+        self.inner.check_operation(req).await
+    }
+    async fn authorize_plan(
+        &self,
+        req: AuthorizePlanRequest,
+    ) -> Result<AuthorizePlanResponse, AppError> {
+        self.inner.authorize_plan(req).await
+    }
+    async fn execute_operation(
+        &self,
+        req: ExecuteOperationRequest,
+    ) -> Result<ExecuteOperationResponse, AppError> {
+        self.inner.execute_operation(req).await
+    }
+    async fn verify_operation(
+        &self,
+        tx_id: String,
+        op_id: String,
+        args: Value,
+    ) -> Result<bool, AppError> {
+        let ok = self.inner.verify_operation(tx_id, op_id, args).await?;
+        self.cancel_flag.store(true, Ordering::SeqCst);
+        Ok(ok)
+    }
+    async fn rollback_operation(&self, req: RollbackOperationRequest) -> Result<(), AppError> {
+        self.inner.rollback_operation(req).await
+    }
+    async fn get_operation_status(&self, tx_id: String) -> Result<Value, AppError> {
+        self.inner.get_operation_status(tx_id).await
+    }
+    async fn cancel_transaction(&self, tx_id: String) -> Result<bool, AppError> {
+        self.inner.cancel_transaction(tx_id).await
+    }
+    async fn get_audit_events(&self, cursor: u64, limit: u32) -> Result<AuditPage, AppError> {
+        self.inner.get_audit_events(cursor, limit).await
+    }
+}
+
+#[tokio::test]
+async fn multi_step_cancel_after_step_zero_transitions_verifying_to_cancelled() {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let agent = Arc::new(CancelAfterFirstVerifyAgent {
+        inner: MockAgentClient::new(),
+        cancel_flag: cancel_flag.clone(),
+    });
+    let dir = TempDir::new("cancel-mid");
+    let backup_store =
+        Arc::new(BackupStore::open_or_create(&dir.path.join("backups")).expect("open backup"));
+    let storage = Arc::new(SqliteStorage::open_in_memory().expect("open memory db"));
+    let registry = Arc::new(OperationRegistry::with_default_operations(Arc::new(
+        RecordingExecutor::new(),
+    )));
+    let store = test_trust_store();
+    let engine = RepairEngine::new(
+        registry,
+        backup_store,
+        storage.clone(),
+        agent.clone(),
+        Arc::new(TestOnlyMockSignatureVerifier),
+        store.clone(),
+        Arc::new(ld_repair::NoopFaultInjector),
+        RiskPolicy::default(),
+    );
+
+    let raw = fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../playbooks/catalog/audio.restart_pipewire_user_service.yaml"),
+    )
+    .expect("read audio playbook");
+    let pb = sign_playbook(Playbook::from_yaml(&raw).expect("parse yaml"), &store);
+
+    let outcome = engine
+        .execute_playbook_with_cancel(
+            &pb,
+            &default_platform(),
+            &approval_for(&pb, RepairRisk::Low),
+            UnixMillis(NOW_MS),
+            &cancel_flag,
+        )
+        .await
+        .expect("cancel between steps succeeds");
+    assert_eq!(outcome.state, RepairTransactionState::Cancelled);
+    assert_eq!(agent.inner.execute_calls.load(Ordering::SeqCst), 1);
+    let steps = storage
+        .list_steps(outcome.transaction_id)
+        .await
+        .expect("list steps");
+    assert_eq!(steps[0].state, RepairStepState::Succeeded);
+    assert_eq!(steps[1].state, RepairStepState::Skipped);
+}
+
+#[test]
+fn build_plan_preview_uses_effective_and_step_risk() {
+    let agent = Arc::new(MockAgentClient::new());
+    let (_dir, _storage, _bs, engine, store, _cfg) = setup_env(
+        "preview-risk",
+        agent,
+        Arc::new(ld_repair::NoopFaultInjector),
+    );
+    let mut pb = restart_playbook(RepairRisk::Low, false);
+    pb.operations[0].operation_id = "systemd.user_service.inspect".to_owned();
+    pb.operations[0].verify = None;
+    pb.operations[0].rollback = None;
+    pb.operations.push(PlaybookStep {
+        id: "restart_system_service".to_owned(),
+        operation_id: "systemd.system_service.restart".to_owned(),
+        arguments: json!({ "service_name": "NetworkManager" }),
+        timeout_seconds: 30,
+        preconditions: Vec::new(),
+        backup: BackupRequirement::None,
+        verify: None,
+        rollback: None,
+    });
+    let pb = sign_playbook(pb, &store);
+
+    let (plan, digest) = engine
+        .build_plan_preview(&pb, &default_platform(), UnixMillis(NOW_MS))
+        .expect("preview succeeds");
+    assert!(is_valid_plan_digest(&digest));
+    assert_eq!(plan.risk, RepairRisk::Medium);
+    assert_eq!(plan.steps[0].risk, RepairRisk::Low);
+    assert_eq!(plan.steps[1].risk, RepairRisk::Medium);
+}
+
+#[tokio::test]
+async fn finalize_failed_recommends_refresh_when_prior_nonreversible_step_mutated() {
+    let agent = Arc::new(MockAgentClient::new());
+    let injector = Arc::new(StepFaultInjector {
+        point: FaultPoint::DuringBackup,
+        target_step: 1,
+        action: FaultAction::InjectError(ErrorCode::BackupFailed),
+    });
+    let (_dir, storage, _bs, engine, store, _cfg) =
+        setup_env("refresh-rec", agent.clone(), injector);
+    let mut pb = restart_playbook(RepairRisk::Low, false);
+    pb.operations[0].rollback = None;
+    pb.operations.push(PlaybookStep {
+        id: "restart_second".to_owned(),
+        operation_id: "systemd.user_service.restart".to_owned(),
+        arguments: json!({ "service_name": "pipewire-pulse" }),
+        timeout_seconds: 30,
+        preconditions: Vec::new(),
+        backup: BackupRequirement::Required {
+            config_id: "resolved_conf".to_owned(),
+        },
+        verify: None,
+        rollback: None,
+    });
+    let pb = sign_playbook(pb, &store);
+
+    let outcome = engine
+        .execute_playbook(
+            &pb,
+            &default_platform(),
+            &approval_for(&pb, RepairRisk::Low),
+            UnixMillis(NOW_MS),
+        )
+        .await
+        .expect("non-reversible partial mutation fails cleanly");
+    assert_eq!(outcome.state, RepairTransactionState::Failed);
+    assert_eq!(outcome.result_label, "Repair attempted, not verified");
+    assert!(outcome.refresh_diagnostics_recommended);
+    assert_eq!(agent.execute_calls.load(Ordering::SeqCst), 1);
+    let steps = storage
+        .list_steps(outcome.transaction_id)
+        .await
+        .expect("list steps");
+    assert_eq!(steps[0].state, RepairStepState::Succeeded);
+    assert_eq!(steps[1].state, RepairStepState::Failed);
 }

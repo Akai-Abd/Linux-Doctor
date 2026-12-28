@@ -187,6 +187,53 @@ impl BackupStore {
         Ok(bytes)
     }
 
+    /// Verifies the most recent backup matching `transaction_id` and `resource_id`, if any.
+    ///
+    /// Returns `Ok(false)` when no matching backup artifact exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` if the store cannot be read or the matched artifact fails integrity checks.
+    pub fn verify_latest_backup(
+        &self,
+        transaction_id: RepairTransactionId,
+        resource_id: &str,
+    ) -> Result<bool, AppError> {
+        validate_resource_id(resource_id)?;
+        let entries = std::fs::read_dir(&self.root_path)
+            .map_err(|_| backup_error("Failed to list backup store directory."))?;
+        let mut latest: Option<BackupArtifact> = None;
+        for entry in entries {
+            let entry =
+                entry.map_err(|_| backup_error("Failed to read backup directory entry."))?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(raw_id) = name_str.strip_suffix(".meta.json") else {
+                continue;
+            };
+            let Ok(uuid) = Uuid::parse_str(raw_id) else {
+                continue;
+            };
+            let artifact = self.find_backup(BackupId(uuid))?;
+            if artifact.transaction_id != transaction_id || artifact.resource_id != resource_id {
+                continue;
+            }
+            let replace = latest
+                .as_ref()
+                .is_none_or(|prev| artifact.created_at >= prev.created_at);
+            if replace {
+                latest = Some(artifact);
+            }
+        }
+        let Some(artifact) = latest else {
+            return Ok(false);
+        };
+        let _ = self.verify_backup(&artifact)?;
+        Ok(true)
+    }
+
     /// Verifies `artifact` and atomically restores it to `target_root/target_rel_path`.
     ///
     /// # Errors
