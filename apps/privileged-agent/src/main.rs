@@ -15,9 +15,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let core = AgentCore::new(journal_path, Arc::new(DenyAllAuthorizer))
         .map_err(|err| format!("{:?}: {}", err.code, err.message))?;
 
-    let _connection = zbus::connection::Builder::system()?
-        .name("org.linuxdoctor.Agent1")?
-        .serve_at("/org/linuxdoctor/Agent1", core.into_dbus_interface())?
+    let _connection = zbus::connection::Builder::system()
+        .name("org.linuxdoctor.Agent1")
+        .serve_at("/org/linuxdoctor/Agent1", core.into_dbus_interface())
         .build()
         .await?;
 

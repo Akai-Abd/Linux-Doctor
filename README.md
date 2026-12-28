@@ -33,7 +33,7 @@
 ---
 
 > [!NOTE]
-> **Project Status:** TDD Plan Tasks 1–6 are implemented and merged on `main` — 14 workspace members (`56/56` tests passing), migrations `0001`–`0003`, 10 diagnostic rules, redacted report previews, and the **zero-mutation** `org.linuxdoctor.Agent1` D-Bus/Polkit foundation (`ld-agent-protocol`, `ld-agent-client`, `ld-agent`, `apps/privileged-agent`, hardened systemd/D-Bus/Polkit configs). Next up: `ld-operation-registry` / playbooks / repair engine (`Task 7`) and Qt 6/QML desktop Finding UI (`Task 8`, requires Qt 6 dev packages).
+> **Project Status:** TDD Plan Tasks 1–6 are implemented and merged on `main` — 14 workspace members (`69/69` tests passing on this branch, including `ld-agent-client` unit tests and live private `dbus-daemon` wire/signal/timeout tests), migrations `0001`–`0003`, 10 diagnostic rules, redacted report previews, and the **zero-mutation** `org.linuxdoctor.Agent1` D-Bus/Polkit foundation (`zbus 6.9.0`, resolving `RUSTSEC-2026-0724`; `ld-agent-protocol`, `ld-agent-client`, `ld-agent`, `apps/privileged-agent`, hardened systemd/D-Bus/Polkit configs). Next up: `ld-operation-registry` / playbooks / repair engine (`Task 7`) and Qt 6/QML desktop Finding UI (`Task 8`, requires Qt 6 dev packages).
 
 > [!IMPORTANT]
 > **Operating Principle:** *Detect with evidence. Explain uncertainty. Repair only within verified boundaries. Preserve user data. Verify every result. Recover safely when a repair fails.*
@@ -233,7 +233,7 @@ Once Phase 1 workspace scaffolding is complete, development uses:
 
 - **Toolchain:** Stable Rust `1.95.0` (edition `2024`, pinned in `rust-toolchain.toml`, MSRV `1.89`)
 - **Desktop UI:** Qt 6 / QML development libraries (`ADR-006`)
-- **System deps:** SQLite 3, D-Bus, Polkit, `systemd` (initial target)
+- **System deps:** SQLite 3, D-Bus (`zbus` `6.9+`, resolving `RUSTSEC-2026-0724`), Polkit, `systemd` (initial target)
 - **Runtime state dir:** `$XDG_STATE_HOME/linux-doctor/` (defaults to `~/.local/state/linux-doctor/`)
 - **Current verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`
 

@@ -192,14 +192,14 @@ Exact TDD §1.4 & Appendix A layout:
 - Produces: All 8 TDD §4.3 D-Bus methods (`GetAgentInfo`, `GetSystemSnapshot`, `CheckOperation`, `AuthorizePlan`, `ExecuteOperation`, `VerifyOperation`, `RollbackOperation`, `CancelTransaction`), 3 signals (`OperationProgress`, `OperationCompleted`, `AgentStateChanged`), protocol version negotiation, `1 MiB` size limit, short-lived in-memory capability tokens bound to plan digest, durable tx journal, zero default network access.
 
 - [x] **Step 1: Write failing D-Bus integration tests (Polkit denial, invalid DTO, expired token, unknown enum)**
-  *(Done: `protocol_tests.rs` & `agent_tests.rs`; live private `dbus-daemon` & Polkit daemon tests remain for Task 7 integration.)*
+  *(Done: `protocol_tests.rs`, `agent_tests.rs`, `ld-agent-client` unit tests, and live private `dbus-daemon` wire/signal/timeout tests in `crates/ld-agent/tests/dbus_wire_tests.rs`; real Polkit daemon tests remain for Task 7 integration.)*
 - [x] **Step 2: Run tests to verify failure**
   Run: `cargo test --test dbus_protocol_tests`
   Expected: FAIL. *(Verified RED on `ld-agent` stubs.)*
 - [x] **Step 3: Implement `ld-agent-protocol`, `ld-agent-client`, `ld-agent`, and `apps/privileged-agent`** *(Done + hardened systemd/D-Bus/Polkit configs; zero mutating ops registered.)*
 - [x] **Step 4: Run tests to verify pass**
   Run: `cargo test -p ld-agent-protocol -p ld-agent-client -p ld-agent`
-  Expected: PASS. *(54/54 workspace tests passed; clippy pedantic clean.)*
+  Expected: PASS. *(69/69 workspace tests passed across 29 targets on `zbus 6.9.0`; clippy pedantic clean.)*
 - [x] **Step 5: Commit**
   `git add crates/ld-agent* apps/privileged-agent packaging && git commit -m "feat(tdd-008,tdd-011): implement D-Bus agent protocol and Polkit auth"`
 
