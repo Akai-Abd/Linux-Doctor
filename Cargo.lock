@@ -295,6 +295,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "ld-app-service"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "ld-capabilities",
+ "ld-collectors",
+ "ld-config",
+ "ld-diagnostics",
+ "ld-domain",
+ "ld-platform",
+ "ld-reporting",
+ "ld-rules",
+ "ld-storage",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ld-backup"
 version = "0.1.0"
 dependencies = [
@@ -344,6 +364,16 @@ dependencies = [
  "ld-domain",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ld-desktop"
+version = "0.1.0"
+dependencies = [
+ "ld-app-service",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

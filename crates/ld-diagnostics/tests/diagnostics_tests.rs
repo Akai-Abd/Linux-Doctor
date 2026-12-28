@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use ld_collectors::{Collector, CollectorContext};
-use ld_diagnostics::{default_concurrency, run_scan};
+use ld_diagnostics::{ScanCancellation, default_concurrency, run_scan, run_scan_cancellable};
 use ld_domain::{
     AppError, DiagnosticCategory, ErrorCode, Evidence, EvidenceId, EvidenceSource, RedactionLevel,
     ResultStatus, ScanRequest, ScanScope, ScanStatus, UnixMillis,
@@ -91,6 +91,74 @@ impl Collector for FailingCollector {
             details: None,
         })
     }
+}
+
+struct HangingCollector {
+    started: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl Collector for HangingCollector {
+    fn id(&self) -> &'static str {
+        "test.hang"
+    }
+    fn category(&self) -> DiagnosticCategory {
+        DiagnosticCategory::CpuMemory
+    }
+    async fn collect(
+        &self,
+        _request: &ScanRequest,
+        _ctx: &CollectorContext,
+    ) -> Result<Vec<Evidence>, AppError> {
+        self.started.notify_one();
+        std::future::pending::<Result<Vec<Evidence>, AppError>>().await
+    }
+}
+
+#[tokio::test]
+async fn mid_flight_cancellation_aborts_collectors_and_persists_cancelled_status() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let repo = Arc::new(SqliteStorage::open_in_memory().unwrap());
+
+    let req = ScanRequest {
+        profile_id: None,
+        scope: ScanScope {
+            categories: vec![DiagnosticCategory::CpuMemory],
+            device_ids: vec![],
+        },
+        requested_collectors: vec![],
+        timeout_ms: 5_000,
+        include_sensitive_local_evidence: false,
+    };
+    let collectors: Vec<Arc<dyn Collector>> = vec![Arc::new(HangingCollector {
+        started: Arc::clone(&started),
+    })];
+    let cancel = ScanCancellation::new();
+    let cancel_trigger = cancel.clone();
+    let trigger_task = tokio::spawn(async move {
+        started.notified().await;
+        cancel_trigger.cancel();
+    });
+
+    let err = run_scan_cancellable(
+        &req,
+        &collectors,
+        &[],
+        repo.as_ref(),
+        "ubuntu",
+        Some(&cancel),
+    )
+    .await
+    .unwrap_err();
+    trigger_task.await.unwrap();
+    assert_eq!(err.code, ErrorCode::OperationCancelled);
+
+    let scans = ld_storage::AppReadRepository::list_scans(repo.as_ref(), 10)
+        .await
+        .unwrap();
+    assert_eq!(scans.len(), 1);
+    assert_eq!(scans[0].status, ScanStatus::Cancelled);
+    assert!(scans[0].completed_at.is_some());
 }
 
 #[test]

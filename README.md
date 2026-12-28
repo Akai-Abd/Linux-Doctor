@@ -33,7 +33,7 @@
 ---
 
 > [!NOTE]
-> **Project Status:** TDD Plan Tasks 1–7 are implemented on this branch (`feat/tdd-task-7-repair-engine`) — 18 workspace members (`96/96` tests passing, including `23/23` in `tests/vm/repair_fault_injection_tests.rs`), migrations `0001`–`0003`, 10 diagnostic rules, redacted report previews, the **zero-mutation** `org.linuxdoctor.Agent1` D-Bus/Polkit foundation (`zbus 6.9.0`, resolving `RUSTSEC-2026-0724`), and the repair engine crates (`ld-backup`, `ld-operation-registry`, `ld-playbooks`, `ld-repair`, plus `RepairRepository` in `ld-storage`). **Known limitations:** `apps/privileged-agent` remains zero-mutation pending real Polkit VM verification, and no Ed25519 crate is integrated yet (`DenyAllSignatureVerifier` fails closed by default; `test-verifier` is strictly opt-in for tests). Next up: Qt 6/QML desktop Finding UI (`Task 8`, requires Qt 6 dev packages).
+> **Project Status:** TDD Plan Tasks 1–8 are merged on `main` — 20 workspace members (`112/112` tests passing across `38` targets), migrations `0001`–`0003`, 10 diagnostic rules, redacted report previews, the **zero-mutation** `org.linuxdoctor.Agent1` D-Bus/Polkit foundation (`zbus 6.9.0`, resolving `RUSTSEC-2026-0724`), the repair engine crates (`ld-backup`, `ld-operation-registry`, `ld-playbooks`, `ld-repair`, plus `RepairRepository` in `ld-storage`), and `ld-app-service` + `apps/desktop` view models, declarative Qt 6/QML tree, and non-root `linux-doctor-desktop` headless vertical-slice binary. **Known limitations:** `apps/privileged-agent` remains zero-mutation pending real Polkit VM verification; no Ed25519 crate is integrated yet (`DenyAllSignatureVerifier` fails closed by default; `test-verifier` is strictly opt-in for tests); `ld-app-service` repair execution still returns `CapabilityUnavailable` until wired to the Task 7 engine behind the Polkit VM gate; native Qt 6/QML linking, `cxx-qt` bridge pinning, and live Wayland/X11/high-DPI/AT-SPI runtime rendering are **not yet compiled or visually verified** on this host (requires `qt6-base-dev` and `qt6-declarative-dev`). Next up: `Task 9` (`ld-knowledge`, packaging, SBOM, release workflow).
 
 > [!IMPORTANT]
 > **Operating Principle:** *Detect with evidence. Explain uncertainty. Repair only within verified boundaries. Preserve user data. Verify every result. Recover safely when a repair fails.*
@@ -217,7 +217,7 @@ All canonical specifications and coverage-verified implementation plans live dir
 | Phase | Milestone | Focus | Status |
 | :---: | :--- | :--- | :---: |
 | **0** | Specs &amp; Plans | PRD, SAD, SRS, TDD baseline + 4 coverage-verified plans + MIT license | ✅ Done |
-| **1** | Foundation | TDD Tasks 1–5 backend crates, migrations `0001`–`0003`, 10 rules & redacted reporting done; Qt 6/QML GUI shell pending | 🚧 In Progress |
+| **1** | Foundation | TDD Tasks 1–5 backend crates, migrations `0001`–`0003`, 10 rules, redacted reporting, `ld-app-service`, `apps/desktop` view models & declarative Qt 6/QML tree done (merged workspace: `112/112` tests across `38` targets); native Qt 6/QML linking & live rendering pending dev headers | 🚧 In Progress |
 | **2** | Core Diagnostics | CPU/memory, hardware, audio, storage, network, packages, services/logs, initial GPU/display | ⏳ Planned |
 | **3** | Safe Repair | D-Bus/Polkit agent foundation (`Task 6`, zero mutating ops) plus `Task 7` (`ld-backup`, `ld-operation-registry`, `ld-playbooks`, `ld-repair`, `RepairRepository`, `23/23` fault-injection tests) done; Ed25519 crate & live Polkit VM wiring pending | 🚧 In Progress |
 | **4** | Advanced Recovery | System files, kernel/boot workflows, driver recovery, package downgrades, offline recovery guides | ⏳ Planned |
@@ -235,7 +235,8 @@ Once Phase 1 workspace scaffolding is complete, development uses:
 - **Desktop UI:** Qt 6 / QML development libraries (`ADR-006`)
 - **System deps:** SQLite 3, D-Bus (`zbus` `6.9+`, resolving `RUSTSEC-2026-0724`), Polkit, `systemd` (initial target)
 - **Runtime state dir:** `$XDG_STATE_HOME/linux-doctor/` (defaults to `~/.local/state/linux-doctor/`)
-- **Current verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`, `cargo test -p ld-operation-registry -p ld-playbooks -p ld-backup -p ld-repair --test repair_fault_injection_tests`
+- **Current verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`, `cargo test -p ld-operation-registry -p ld-playbooks -p ld-backup -p ld-repair --test repair_fault_injection_tests`, `cargo run -p ld-desktop -- --scan-once --db <path> --scope vertical-slice`
+- **Desktop GUI note:** `apps/desktop/qml/` contains the declarative Qt 6/QML shell and all 16 `TDD §6.2` screens with keyboard focus and `Accessible.*` labels, while `apps/desktop` depends exclusively on `ld-app-service` (`TDD §6.4`). Native Qt 6/QML linking, `cxx-qt` bridge pinning, and live Wayland/X11/high-DPI/AT-SPI runtime checks require `qt6-base-dev` and `qt6-declarative-dev`.
 
 > Cross-spec conflicts (workspace layout, enums, timestamps, SQLite schema, D-Bus/REST contracts, and ADR numbering) are resolved in [docs/adr/](docs/adr/) (`ADR-001`–`ADR-012`).
 

@@ -10,8 +10,47 @@ use ld_storage::ScanRepository;
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
+
+/// Cooperative cancellation token passed into [`run_scan_cancellable`].
+#[derive(Debug, Clone, Default)]
+pub struct ScanCancellation {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl ScanCancellation {
+    /// Creates a new active cancellation signal.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests cooperative cancellation of the associated scan.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Returns `true` once cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    /// Waits until cancellation has been requested without losing concurrent wakeups.
+    pub async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
 
 /// Output of a completed, partial, or failed diagnostic scan run.
 #[derive(Debug, Clone)]
@@ -43,6 +82,26 @@ pub async fn run_scan(
     repo: &dyn ScanRepository,
     platform_id: &str,
 ) -> Result<ScanOutput, AppError> {
+    run_scan_cancellable(request, collectors, rules, repo, platform_id, None).await
+}
+
+/// Executes a bounded read-only scan with cooperative mid-flight cancellation.
+///
+/// When cancelled after creating the initial `Running` row, aborts remaining spawned
+/// collector tasks and persists `ScanStatus::Cancelled` before returning `OperationCancelled`.
+///
+/// # Errors
+///
+/// Returns `InvalidArgument` on zero timeout, `OperationCancelled` when cancelled,
+/// or repository persistence errors.
+pub async fn run_scan_cancellable(
+    request: &ScanRequest,
+    collectors: &[Arc<dyn Collector>],
+    rules: &[Arc<dyn DiagnosticRule>],
+    repo: &dyn ScanRepository,
+    platform_id: &str,
+    cancel: Option<&ScanCancellation>,
+) -> Result<ScanOutput, AppError> {
     if request.timeout_ms == 0 {
         return Err(AppError {
             code: ErrorCode::InvalidArgument,
@@ -52,6 +111,9 @@ pub async fn run_scan(
             correlation_id: "ld-diagnostics".to_owned(),
             details: None,
         });
+    }
+    if cancel.is_some_and(ScanCancellation::is_cancelled) {
+        return Err(cancelled_error("Scan cancelled before collectors started."));
     }
 
     let scan_id = ScanId::new();
@@ -72,11 +134,19 @@ pub async fn run_scan(
     };
     repo.create_scan(&initial).await?;
 
-    let (all_evidence, completed, mut failed) =
-        run_collectors_bounded(scan_id, request, selected).await;
+    let (all_evidence, completed, mut failed, was_cancelled) =
+        run_collectors_bounded(scan_id, request, selected, cancel).await;
+    if was_cancelled || cancel.is_some_and(ScanCancellation::is_cancelled) {
+        mark_scan_cancelled(repo, initial, completed, failed).await;
+        return Err(cancelled_error("Scan cancelled safely before completion."));
+    }
     if let Err(err) = repo.save_evidence(&all_evidence).await {
         mark_scan_failed(repo, initial, failed.saturating_add(1)).await;
         return Err(err);
+    }
+    if cancel.is_some_and(ScanCancellation::is_cancelled) {
+        mark_scan_cancelled(repo, initial, completed, failed).await;
+        return Err(cancelled_error("Scan cancelled before rule evaluation."));
     }
 
     let rule_ctx = RuleContext {
@@ -86,6 +156,12 @@ pub async fn run_scan(
     };
     let (raw_findings, rule_errors) = evaluate_rules(rules, &all_evidence, &rule_ctx).await;
     failed = failed.saturating_add(rule_errors);
+    if cancel.is_some_and(ScanCancellation::is_cancelled) {
+        mark_scan_cancelled(repo, initial, completed, failed).await;
+        return Err(cancelled_error(
+            "Scan cancelled before persisting findings.",
+        ));
+    }
 
     let findings = deduplicate_findings(raw_findings);
     let unknown_checks = u32::try_from(
@@ -101,7 +177,28 @@ pub async fn run_scan(
         return Err(err);
     }
 
-    let status = if collectors_total > 0 && completed == 0 {
+    finalize_scan(
+        repo,
+        initial,
+        collectors.len().saturating_sub(selected_len),
+        completed,
+        failed,
+        unknown_checks,
+        findings,
+    )
+    .await
+}
+
+async fn finalize_scan(
+    repo: &dyn ScanRepository,
+    initial: ScanSummary,
+    skipped_len: usize,
+    completed: u32,
+    failed: u32,
+    unknown_checks: u32,
+    findings: Vec<Finding>,
+) -> Result<ScanOutput, AppError> {
+    let status = if initial.collectors_total > 0 && completed == 0 {
         ScanStatus::Failed
     } else if failed > 0 {
         ScanStatus::Partial
@@ -110,14 +207,12 @@ pub async fn run_scan(
     };
 
     let summary = ScanSummary {
-        id: scan_id,
         status,
-        started_at,
         completed_at: Some(now_unix_millis()),
-        collectors_total,
         collectors_completed: completed,
         findings_total: u32::try_from(findings.len()).unwrap_or(u32::MAX),
         errors_total: failed,
+        ..initial
     };
     if let Err(err) = repo.finish_scan(&summary).await {
         mark_scan_failed(repo, initial, failed.saturating_add(1)).await;
@@ -125,10 +220,9 @@ pub async fn run_scan(
     }
 
     let coverage = ScanCoverage {
-        requested_checks: collectors_total,
+        requested_checks: initial.collectors_total,
         completed_checks: completed,
-        skipped_checks: u32::try_from(collectors.len().saturating_sub(selected_len))
-            .unwrap_or(u32::MAX),
+        skipped_checks: u32::try_from(skipped_len).unwrap_or(u32::MAX),
         failed_checks: failed,
         unknown_checks,
     };
@@ -150,11 +244,39 @@ async fn mark_scan_failed(repo: &dyn ScanRepository, initial: ScanSummary, error
     let _ = repo.finish_scan(&failed_summary).await;
 }
 
+async fn mark_scan_cancelled(
+    repo: &dyn ScanRepository,
+    initial: ScanSummary,
+    collectors_completed: u32,
+    errors_total: u32,
+) {
+    let cancelled_summary = ScanSummary {
+        status: ScanStatus::Cancelled,
+        completed_at: Some(now_unix_millis()),
+        collectors_completed,
+        errors_total,
+        ..initial
+    };
+    let _ = repo.finish_scan(&cancelled_summary).await;
+}
+
+fn cancelled_error(message: &str) -> AppError {
+    AppError {
+        code: ErrorCode::OperationCancelled,
+        message: message.to_owned(),
+        retryable: true,
+        user_action: Some("Start a new scan when ready.".to_owned()),
+        correlation_id: "ld-diagnostics".to_owned(),
+        details: None,
+    }
+}
+
 async fn run_collectors_bounded(
     scan_id: ScanId,
     request: &ScanRequest,
     selected: Vec<Arc<dyn Collector>>,
-) -> (Vec<Evidence>, u32, u32) {
+    cancel: Option<&ScanCancellation>,
+) -> (Vec<Evidence>, u32, u32, bool) {
     let semaphore = Arc::new(Semaphore::new(default_concurrency()));
     let mut handles = Vec::with_capacity(selected.len());
     for collector in selected {
@@ -174,8 +296,30 @@ async fn run_collectors_bounded(
     let mut all_evidence = Vec::new();
     let mut completed: u32 = 0;
     let mut failed: u32 = 0;
-    for handle in handles {
-        match handle.await {
+    for idx in 0..handles.len() {
+        let outcome = if let Some(token) = cancel {
+            let mut cancelled = false;
+            let res = tokio::select! {
+                () = token.cancelled() => {
+                    cancelled = true;
+                    None
+                }
+                result = &mut handles[idx] => Some(result),
+            };
+            if cancelled {
+                for remaining in &handles[idx..] {
+                    remaining.abort();
+                }
+                return (all_evidence, completed, failed, true);
+            }
+            match res {
+                Some(result) => result,
+                None => continue,
+            }
+        } else {
+            (&mut handles[idx]).await
+        };
+        match outcome {
             Ok(Ok(records)) => {
                 completed = completed.saturating_add(1);
                 all_evidence.extend(records);
@@ -185,7 +329,7 @@ async fn run_collectors_bounded(
             }
         }
     }
-    (all_evidence, completed, failed)
+    (all_evidence, completed, failed, false)
 }
 
 async fn evaluate_rules(
