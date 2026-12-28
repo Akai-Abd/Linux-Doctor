@@ -1044,3 +1044,430 @@ async fn rejects_non_canonical_uuid_transaction_and_step_ids() {
         assert!(!entries.iter().any(|e| e.transaction_id == *variant));
     }
 }
+
+struct SelectiveRecordingAuthorizer {
+    allowed_action: String,
+    calls: Arc<std::sync::Mutex<Vec<(String, String)>>>,
+}
+
+#[async_trait]
+impl Authorizer for SelectiveRecordingAuthorizer {
+    async fn authorize(&self, bus_sender: &str, action_id: &str) -> AuthorizationDecision {
+        self.calls
+            .lock()
+            .expect("lock auth calls")
+            .push((bus_sender.to_owned(), action_id.to_owned()));
+        if action_id == self.allowed_action {
+            AuthorizationDecision::Authorized
+        } else {
+            AuthorizationDecision::Denied
+        }
+    }
+}
+
+const SAMPLE_HOSTS: &str = "127.0.0.1 localhost\n";
+const SAMPLE_FSTAB: &str = "UUID=11111111-1111-1111-1111-111111111111 / ext4 defaults 0 1\n";
+const SAMPLE_KERNEL: &str = "6.8.0-generic";
+
+fn setup_phase4_rootfs(tmp: &TempDir) -> (PathBuf, Arc<BackupStore>) {
+    let backup_root = tmp.0.join("backups");
+    let cfg_root = tmp.0.join("rootfs");
+    fs::create_dir_all(cfg_root.join("etc/systemd")).expect("mkdir etc/systemd");
+    fs::create_dir_all(cfg_root.join("usr/sbin")).expect("mkdir usr/sbin");
+    fs::create_dir_all(cfg_root.join("boot")).expect("mkdir boot");
+    fs::write(
+        cfg_root.join("etc/os-release"),
+        "ID=ubuntu\nVERSION_ID=\"24.04\"\n",
+    )
+    .expect("write os-release");
+    fs::write(
+        cfg_root.join("etc/systemd/resolved.conf"),
+        b"[Resolve]\nDNS=1.1.1.1\n",
+    )
+    .expect("write resolved.conf");
+    fs::write(cfg_root.join("etc/hosts"), SAMPLE_HOSTS).expect("write hosts");
+    fs::write(cfg_root.join("etc/fstab"), SAMPLE_FSTAB).expect("write fstab");
+    fs::write(cfg_root.join("usr/sbin/update-initramfs"), b"").expect("write stub tool");
+    fs::write(
+        cfg_root.join(format!("boot/vmlinuz-{SAMPLE_KERNEL}")),
+        b"kernel",
+    )
+    .expect("write vmlinuz");
+    fs::write(
+        cfg_root.join(format!("boot/initrd.img-{SAMPLE_KERNEL}")),
+        b"initrd",
+    )
+    .expect("write initrd");
+    let store = Arc::new(BackupStore::open_or_create(&backup_root).expect("backup store"));
+    (cfg_root, store)
+}
+
+fn setup_phase4_live_core(tmp: &TempDir) -> (AgentCore, Arc<AtomicUsize>) {
+    let (cfg_root, store) = setup_phase4_rootfs(tmp);
+    let registry = Arc::new(OperationRegistry::with_privileged_offline_operations(
+        Arc::new(OkHostExecutor),
+    ));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let auth = Arc::new(CountingAllowAuthorizer {
+        calls: Arc::clone(&calls),
+    });
+    let core = AgentCore::with_registry(
+        tmp.0.join("state/agent-journal.jsonl"),
+        auth,
+        registry,
+        Some(store),
+        Some(cfg_root),
+    )
+    .expect("build phase 4 AgentCore");
+    (core, calls)
+}
+
+#[tokio::test]
+async fn check_operation_with_preflight_validates_config_edit_without_calling_polkit() {
+    let tmp = TempDir::new("phase4-preflight-cfg");
+    let (core, auth_calls) = setup_phase4_live_core(&tmp);
+    let hosts_sha = ld_backup::sha256_hex(SAMPLE_HOSTS.as_bytes());
+    let fstab_sha = ld_backup::sha256_hex(SAMPLE_FSTAB.as_bytes());
+    let stale_sha = "0".repeat(64);
+
+    let valid_cfg = core
+        .check_operation_with_preflight(&CheckOperationRequest {
+            operation_id: "file.apply_config_edit".to_owned(),
+            arguments: json!({
+                "config_id": "hosts",
+                "proposed_content": "127.0.0.1 localhost\n127.0.1.1 devbox\n",
+                "expected_current_sha256": hosts_sha,
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+        })
+        .await;
+    assert!(valid_cfg.allowed);
+    assert_eq!(valid_cfg.risk, RepairRisk::Medium);
+    assert!(valid_cfg.requires_backup);
+
+    let rejected_cfg_cases = [
+        (
+            "stale CAS",
+            json!({
+                "config_id": "hosts",
+                "proposed_content": "127.0.0.1 localhost\n",
+                "expected_current_sha256": stale_sha,
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+        ),
+        (
+            "invalid hosts syntax",
+            json!({
+                "config_id": "hosts",
+                "proposed_content": "not-an-ip localhost\n",
+                "expected_current_sha256": hosts_sha,
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+        ),
+        (
+            "cross-distro mismatch",
+            json!({
+                "config_id": "hosts",
+                "proposed_content": "127.0.0.1 localhost\n",
+                "expected_current_sha256": hosts_sha,
+                "source_distro_id": "fedora",
+                "source_version_id": "41",
+            }),
+        ),
+        (
+            "fstab disallowed in apply_config_edit",
+            json!({
+                "config_id": "fstab",
+                "proposed_content": SAMPLE_FSTAB,
+                "expected_current_sha256": fstab_sha,
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+        ),
+        (
+            "resolv_conf disallowed in apply_config_edit",
+            json!({
+                "config_id": "resolv_conf",
+                "proposed_content": "nameserver 1.1.1.1\n",
+                "expected_current_sha256": hosts_sha,
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+        ),
+    ];
+    for (label, args) in rejected_cfg_cases {
+        let resp = core
+            .check_operation_with_preflight(&CheckOperationRequest {
+                operation_id: "file.apply_config_edit".to_owned(),
+                arguments: args,
+            })
+            .await;
+        assert!(!resp.allowed, "expected rejection for {label}");
+        assert!(!resp.reasons.is_empty(), "expected reason for {label}");
+    }
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn check_operation_with_preflight_validates_fstab_and_initramfs_without_calling_polkit() {
+    let tmp = TempDir::new("phase4-preflight-boot");
+    let (core, auth_calls) = setup_phase4_live_core(&tmp);
+    let fstab_sha = ld_backup::sha256_hex(SAMPLE_FSTAB.as_bytes());
+    let stale_sha = "0".repeat(64);
+
+    let valid_fstab = core
+        .check_operation_with_preflight(&CheckOperationRequest {
+            operation_id: "file.apply_fstab_edit".to_owned(),
+            arguments: json!({
+                "proposed_content": format!("{SAMPLE_FSTAB}tmpfs /tmp tmpfs defaults 0 0\n"),
+                "expected_current_sha256": fstab_sha,
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+        })
+        .await;
+    assert!(valid_fstab.allowed);
+    assert_eq!(valid_fstab.risk, RepairRisk::High);
+    assert!(valid_fstab.requires_backup);
+
+    for (label, args) in [
+        (
+            "fstab stale CAS",
+            json!({
+                "proposed_content": SAMPLE_FSTAB,
+                "expected_current_sha256": stale_sha,
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+        ),
+        (
+            "fstab missing root mount",
+            json!({
+                "proposed_content": "tmpfs /tmp tmpfs defaults 0 0\n",
+                "expected_current_sha256": fstab_sha,
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+        ),
+        (
+            "fstab cross-distro mismatch",
+            json!({
+                "proposed_content": SAMPLE_FSTAB,
+                "expected_current_sha256": fstab_sha,
+                "source_distro_id": "debian",
+                "source_version_id": "12",
+            }),
+        ),
+    ] {
+        let resp = core
+            .check_operation_with_preflight(&CheckOperationRequest {
+                operation_id: "file.apply_fstab_edit".to_owned(),
+                arguments: args,
+            })
+            .await;
+        assert!(!resp.allowed, "expected rejection for {label}");
+        assert!(!resp.reasons.is_empty(), "expected reason for {label}");
+    }
+
+    let valid_initramfs = core
+        .check_operation_with_preflight(&CheckOperationRequest {
+            operation_id: "boot.initramfs.rebuild".to_owned(),
+            arguments: json!({ "kernel_version": SAMPLE_KERNEL }),
+        })
+        .await;
+    assert!(valid_initramfs.allowed);
+    assert_eq!(valid_initramfs.risk, RepairRisk::High);
+    assert!(valid_initramfs.requires_backup);
+
+    for bad_kernel in ["../6.8.0-generic", "6.8.0;id"] {
+        let resp = core
+            .check_operation_with_preflight(&CheckOperationRequest {
+                operation_id: "boot.initramfs.rebuild".to_owned(),
+                arguments: json!({ "kernel_version": bad_kernel }),
+            })
+            .await;
+        assert!(
+            !resp.allowed,
+            "expected rejection for kernel_version {bad_kernel}"
+        );
+        assert!(!resp.reasons.is_empty());
+    }
+
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dbus_check_operation_wires_async_preflight_without_calling_polkit() {
+    let tmp = TempDir::new("phase4-dbus-preflight");
+    let (core, auth_calls) = setup_phase4_live_core(&tmp);
+    let hosts_sha = ld_backup::sha256_hex(SAMPLE_HOSTS.as_bytes());
+
+    let bus = PrivateBus::start("preflight-wire");
+    let _server = zbus::connection::Builder::address(bus.address())
+        .name(BUS_NAME)
+        .serve_at(OBJECT_PATH, core.into_dbus_interface())
+        .build()
+        .await
+        .expect("start server");
+
+    let conn = zbus::connection::Builder::address(bus.address())
+        .build()
+        .await
+        .expect("connect client");
+    let client = DbusAgentClient::with_timeout(conn, Duration::from_secs(5));
+
+    let valid = client
+        .check_operation(CheckOperationRequest {
+            operation_id: "file.apply_config_edit".to_owned(),
+            arguments: json!({
+                "config_id": "hosts",
+                "proposed_content": "127.0.0.1 localhost\n127.0.1.1 host\n",
+                "expected_current_sha256": hosts_sha,
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+        })
+        .await
+        .expect("dbus check valid");
+    assert!(valid.allowed);
+
+    let stale = client
+        .check_operation(CheckOperationRequest {
+            operation_id: "file.apply_config_edit".to_owned(),
+            arguments: json!({
+                "config_id": "hosts",
+                "proposed_content": "127.0.0.1 localhost\n",
+                "expected_current_sha256": "0".repeat(64),
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+        })
+        .await
+        .expect("dbus check stale");
+    assert!(!stale.allowed);
+    assert!(!stale.reasons.is_empty());
+
+    let bad_kernel = client
+        .check_operation(CheckOperationRequest {
+            operation_id: "boot.initramfs.rebuild".to_owned(),
+            arguments: json!({ "kernel_version": "../bad" }),
+        })
+        .await
+        .expect("dbus check bad kernel");
+    assert!(!bad_kernel.allowed);
+    assert!(!bad_kernel.reasons.is_empty());
+
+    assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
+}
+
+async fn assert_polkit_matrix_for_allowed_action(
+    journal_path: PathBuf,
+    registry: Arc<OperationRegistry>,
+    store: Arc<BackupStore>,
+    cfg_root: PathBuf,
+    sender: &str,
+    allowed_action: &str,
+    cases: &[(&str, &str, bool)],
+) {
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let core = AgentCore::with_registry(
+        journal_path,
+        Arc::new(SelectiveRecordingAuthorizer {
+            allowed_action: allowed_action.to_owned(),
+            calls: Arc::clone(&calls),
+        }),
+        registry,
+        Some(store),
+        Some(cfg_root),
+    )
+    .expect("selective core");
+    let digest = format!("sha256:{}", "9".repeat(64));
+    let mut expected_calls = Vec::new();
+    for &(op_id, expected_action, should_allow) in cases {
+        let res = core
+            .authorize_plan(
+                sender,
+                &AuthorizePlanRequest {
+                    plan_digest: digest.clone(),
+                    operation_ids: vec![op_id.to_owned()],
+                },
+            )
+            .await;
+        if should_allow {
+            assert!(res.is_ok(), "expected {allowed_action} to allow {op_id}");
+        } else {
+            assert_eq!(
+                res.expect_err("expected denial").code,
+                ErrorCode::PermissionDenied
+            );
+        }
+        expected_calls.push((sender.to_owned(), expected_action.to_owned()));
+    }
+    assert_eq!(*calls.lock().expect("lock"), expected_calls);
+}
+
+#[tokio::test]
+async fn agent_core_enforces_exact_polkit_action_ids_for_phase4_ops() {
+    let tmp = TempDir::new("phase4-polkit-ids");
+    let (cfg_root, store) = setup_phase4_rootfs(&tmp);
+    let registry = Arc::new(OperationRegistry::with_privileged_offline_operations(
+        Arc::new(OkHostExecutor),
+    ));
+
+    assert_polkit_matrix_for_allowed_action(
+        tmp.0.join("state/storage.jsonl"),
+        Arc::clone(&registry),
+        Arc::clone(&store),
+        cfg_root.clone(),
+        ":1.30",
+        "org.linuxdoctor.agent.storage-recovery",
+        &[
+            (
+                "file.apply_config_edit",
+                "org.linuxdoctor.agent.storage-recovery",
+                true,
+            ),
+            (
+                "file.apply_fstab_edit",
+                "org.linuxdoctor.agent.boot-repair",
+                false,
+            ),
+            (
+                "boot.initramfs.rebuild",
+                "org.linuxdoctor.agent.boot-repair",
+                false,
+            ),
+        ],
+    )
+    .await;
+
+    assert_polkit_matrix_for_allowed_action(
+        tmp.0.join("state/boot.jsonl"),
+        registry,
+        store,
+        cfg_root,
+        ":1.31",
+        "org.linuxdoctor.agent.boot-repair",
+        &[
+            (
+                "file.apply_fstab_edit",
+                "org.linuxdoctor.agent.boot-repair",
+                true,
+            ),
+            (
+                "boot.initramfs.rebuild",
+                "org.linuxdoctor.agent.boot-repair",
+                true,
+            ),
+            (
+                "file.apply_config_edit",
+                "org.linuxdoctor.agent.storage-recovery",
+                false,
+            ),
+        ],
+    )
+    .await;
+}

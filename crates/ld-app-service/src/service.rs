@@ -647,7 +647,7 @@ impl AppService {
     /// - Deferred package operations (`package.{apt,dnf}.refresh_metadata`) fail honestly
     ///   with `ErrorCode::CapabilityUnavailable`.
     /// - `systemd.user_service.*` runs unprivileged in the caller's session without D-Bus.
-    /// - The 4 offline root operations lazily connect via `DbusAgentClient::connect_system()`.
+    /// - The 7 offline root operations lazily connect via `DbusAgentClient::connect_system_with_exec_timeout()`.
     pub async fn execute_playbook_repair(
         &self,
         playbook_yaml: &str,
@@ -719,7 +719,7 @@ impl AppService {
         if let Some(client) = &self.agent_client {
             return Ok(Arc::clone(client));
         }
-        let client = DbusAgentClient::connect_system()
+        let client = DbusAgentClient::connect_system_with_exec_timeout(privileged_exec_timeout())
             .await
             .map_err(SafeUiError::from_app_error)?;
         Ok(Arc::new(client))
@@ -1093,6 +1093,17 @@ fn playbook_needs_root_agent(playbook: &Playbook) -> bool {
     })
 }
 
+fn privileged_exec_timeout() -> std::time::Duration {
+    let max_op_timeout =
+        OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor))
+            .list_metadata()
+            .into_iter()
+            .map(|meta| meta.timeout_seconds)
+            .max()
+            .unwrap_or(30);
+    DbusAgentClient::execution_timeout_for(max_op_timeout)
+}
+
 fn build_app_operation_registry() -> OperationRegistry {
     let executor = Arc::new(DirectHostExecutor);
     let mut registry = OperationRegistry::with_user_session_operations(executor.clone());
@@ -1412,5 +1423,13 @@ mod tests {
         let rendered = serde_json::to_string(&report).expect("serialize recommendations");
         assert!(!rendered.contains("/home/alice"));
         assert!(rendered.contains("[HOME_PATH]"));
+    }
+
+    #[test]
+    fn privileged_exec_timeout_covers_initramfs_rebuild() {
+        assert_eq!(
+            privileged_exec_timeout(),
+            std::time::Duration::from_secs(130)
+        );
     }
 }

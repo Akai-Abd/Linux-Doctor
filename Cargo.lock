@@ -389,6 +389,7 @@ dependencies = [
  "ld-agent-client",
  "ld-agent-protocol",
  "ld-backup",
+ "ld-config",
  "ld-domain",
  "ld-operation-registry",
  "libc",

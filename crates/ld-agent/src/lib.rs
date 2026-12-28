@@ -12,6 +12,7 @@ use ld_agent_protocol::{
     is_valid_plan_digest,
 };
 use ld_backup::BackupStore;
+use ld_config::redact_text;
 use ld_domain::{AppError, ErrorCode, RepairRisk, RepairStepId, RepairTransactionId, UnixMillis};
 use ld_operation_registry::{OperationContext, OperationRegistry};
 use serde::{Deserialize, Serialize};
@@ -297,6 +298,59 @@ impl AgentCore {
                 req.operation_id
             )],
             requires_backup: true,
+        }
+    }
+
+    /// Validates an operation against the compiled allowlist, strict argument schema,
+    /// and non-mutating operation preflight (when backed by a live [`OperationRegistry`]).
+    pub async fn check_operation_with_preflight(
+        &self,
+        req: &CheckOperationRequest,
+    ) -> CheckOperationResponse {
+        let base = self.check_operation(req);
+        if !base.allowed {
+            return base;
+        }
+        let Some(op_registry) = &self.op_registry else {
+            return base;
+        };
+        if let Err(err) = op_registry.validate_operation_call(&req.operation_id, &req.arguments) {
+            return CheckOperationResponse {
+                allowed: false,
+                risk: base.risk,
+                reasons: vec![redact_text(&err.message).0],
+                requires_backup: base.requires_backup,
+            };
+        }
+        let op = match op_registry.get(&req.operation_id) {
+            Ok(op) => op,
+            Err(err) => {
+                return CheckOperationResponse {
+                    allowed: false,
+                    risk: base.risk,
+                    reasons: vec![redact_text(&err.message).0],
+                    requires_backup: base.requires_backup,
+                };
+            }
+        };
+        let ctx = self.build_operation_context(RepairTransactionId::new(), RepairStepId::new());
+        match op.preflight(&req.arguments, &ctx).await {
+            Ok(preflight) => CheckOperationResponse {
+                allowed: preflight.allowed,
+                risk: base.risk,
+                reasons: preflight
+                    .reasons
+                    .into_iter()
+                    .map(|r| redact_text(&r).0)
+                    .collect(),
+                requires_backup: base.requires_backup || preflight.requires_backup,
+            },
+            Err(err) => CheckOperationResponse {
+                allowed: false,
+                risk: base.risk,
+                reasons: vec![redact_text(&err.message).0],
+                requires_backup: base.requires_backup,
+            },
         }
     }
 
@@ -1034,7 +1088,10 @@ mod dbus_iface {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
             match decode_request::<CheckOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
-                Ok(req) => encode_ok(req.request_id, self.core.check_operation(&req.payload)),
+                Ok(req) => encode_ok(
+                    req.request_id,
+                    self.core.check_operation_with_preflight(&req.payload).await,
+                ),
                 Err(err) => encode_err(err),
             }
         }

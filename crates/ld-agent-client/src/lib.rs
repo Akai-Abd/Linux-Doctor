@@ -114,17 +114,25 @@ impl DbusAgentClient {
     ///
     /// Returns `AgentUnavailable` if the system bus cannot be reached.
     pub async fn connect_system() -> Result<Self, AppError> {
-        let connection = zbus::Connection::system().await.map_err(|_| AppError {
-            code: ErrorCode::AgentUnavailable,
-            message: "Unable to connect to the system D-Bus daemon.".to_owned(),
-            retryable: true,
-            user_action: Some(
-                "Ensure dbus and linux-doctor-agent services are running.".to_owned(),
-            ),
-            correlation_id: "ld-agent-client".to_owned(),
-            details: None,
-        })?;
+        let connection = connect_system_bus().await?;
         Ok(Self::new(connection))
+    }
+
+    /// Connects to the host system D-Bus with an explicit execution/verify/rollback timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AgentUnavailable` if the system bus cannot be reached.
+    pub async fn connect_system_with_exec_timeout(
+        exec_timeout: Duration,
+    ) -> Result<Self, AppError> {
+        let connection = connect_system_bus().await?;
+        Ok(Self::with_timeouts(
+            connection,
+            Duration::from_millis(DEFAULT_CALL_TIMEOUT_MS),
+            Duration::from_millis(Self::DEFAULT_AUTHORIZE_TIMEOUT_MS),
+            exec_timeout,
+        ))
     }
 
     async fn call_json<Req: Serialize, Resp: DeserializeOwned>(
@@ -192,6 +200,17 @@ impl DbusAgentClient {
         })?;
         decode_response(&reply, &request_id)
     }
+}
+
+async fn connect_system_bus() -> Result<zbus::Connection, AppError> {
+    zbus::Connection::system().await.map_err(|_| AppError {
+        code: ErrorCode::AgentUnavailable,
+        message: "Unable to connect to the system D-Bus daemon.".to_owned(),
+        retryable: true,
+        user_action: Some("Ensure dbus and linux-doctor-agent services are running.".to_owned()),
+        correlation_id: "ld-agent-client".to_owned(),
+        details: None,
+    })
 }
 
 fn decode_response<Resp: DeserializeOwned>(
@@ -611,6 +630,10 @@ mod tests {
         assert_eq!(
             DbusAgentClient::execution_timeout_for(30),
             Duration::from_secs(40)
+        );
+        assert_eq!(
+            DbusAgentClient::execution_timeout_for(120),
+            Duration::from_secs(130)
         );
         assert_eq!(
             DbusAgentClient::execution_timeout_for(300),
