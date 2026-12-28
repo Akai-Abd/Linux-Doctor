@@ -2,33 +2,28 @@
 
 ## Mandatory Documentation Rule
 
-Whenever you make any code, schema, config, or behavior change to this codebase (features, bug fixes, routes, GUI screens/view models, D-Bus methods/Polkit actions, privileged operations, playbooks, diagnostic rules, collectors/adapters, REST APIs, migrations, environment variables, config files, scripts, packaging, security hardening, architecture, or releases), update the affected sections of all three canonical docs in the same task:
+Update documentation **proportionally by change type** — do not touch unrelated specs on every task:
 
-1. **ALWAYS update `README.md`**:
-   - Create `README.md` during repository bootstrap if it does not yet exist; do not skip this rule because the file is missing.
-   - Keep user- and developer-facing instructions accurate: product overview, supported distributions/architectures/display servers/init systems, prerequisites (pinned Rust toolchain, Qt 6/QML, SQLite, D-Bus, Polkit), build/run/test commands, workspace layout, CLI/config/environment flags (e.g., `XDG_STATE_HOME`), packaging artifacts (`.deb`, `.rpm`, Arch, Flatpak), and known limitations.
-   - Document privilege boundaries (unprivileged GUI vs `org.linuxdoctor.Agent1` privileged agent), offline-first defaults, privacy/redaction/consent behavior, and recovery/troubleshooting steps whenever they change.
-   - Update feature lists, screenshots/navigation summaries, and links to canonical specs (`Linux-Doctor-PRD.md`, `Linux-Doctor-SRS.md`, `Linux-Doctor-SAD.md`, `Linux-Doctor-TDD.md`) and ADRs (`docs/adr/`).
+| Change type | Required docs | Skip |
+|---|---|---|
+| **Internal refactor, lint/CI tweak, minor bug fix, UI polish** | None (or 1 bullet in `CHANGELOG.md` `[Unreleased]` if user-visible) | `PRD`, `SRS`, `SAD`, `TDD` |
+| **Build, test, env flag, or packaging command change** | `README.md` (affected section only) + 1 bullet in `CHANGELOG.md` `[Unreleased]` | `PRD`, `SRS`, `SAD`, `TDD` |
+| **New or changed user-facing feature, playbook, rule, or GUI/CLI behavior** | `CHANGELOG.md` `[Unreleased]` + `README.md` (if usage changed) + **only the single owning spec section** | Unrelated specs |
+| **Contract, trust-boundary, D-Bus/Polkit, enum, SQLite schema, or architecture change** | Short ADR in `docs/adr/` + affected `SRS`/`SAD`/`TDD` section + `CHANGELOG.md` `[Unreleased]` | Untouched docs |
 
-2. **ALWAYS update `Linux-Doctor-PRD.md` (PRD)**:
-   - Update affected product scope and functional requirements (§5.1–§5.17, P0/P1/P2 priorities), supported platforms/compatibility (§4), diagnostic & repair engine contracts (§6–§8), AI/community governance (§9–§10), GUI navigation/UX requirements (§11), logical/data model summaries (§12–§13), privacy/security controls (§14), performance targets (§15), test matrix/failure scenarios (§16), packaging/release channels (§17), observability (§18), roadmap phases (§19), acceptance criteria (§20), metrics (§21), risks (§22), and open decisions (§23).
-   - When an open decision in §23 (GUI framework, initial distros, offline vs cloud v1, agent boundary, playbook schema, adapters, licensing, CI reference hardware) is resolved, move it from open to decided with rationale and date instead of silently diverging in code.
-   - Preserve the core product principles: never promise 100% repair coverage, never claim unverified repair success, never add arbitrary root command execution, and keep explicit uncertainty/limitation statements accurate.
+**Single source of truth:**
+- **Specs (`Linux-Doctor-PRD.md`, `Linux-Doctor-SRS.md`, `Linux-Doctor-SAD.md`, `Linux-Doctor-TDD.md`):** Keep only durable requirements, contracts, and decisions. **Do not** record volatile test counts, line counts, or per-commit VM/CI status notes in specs.
+- **`CHANGELOG.md` (`[Unreleased]`):** Single place for notable shipped changes, migrations (`0001+`), breaking changes, Polkit/privileged op changes, privacy/consent changes, and verification/limitation notes.
+- **`README.md`:** Current user/developer setup, build/run/test commands, supported scope, privilege boundary overview, and links to specs and `docs/adr/`.
+- **Names & enums:** Keep identifiers identical across code and docs — crate names, D-Bus bus/path/interface (`org.linuxdoctor.Agent1`), Polkit action IDs, operation IDs, playbook/rule IDs, error codes, SQLite table/column names, REST paths (`/api/v1/...`), and status/risk/severity enum values.
 
-3. **ALWAYS update `CHANGELOG.md`**:
-   - Create `CHANGELOG.md` during repository bootstrap if it does not yet exist (Keep a Changelog format, Semantic Versioning), with an `[Unreleased]` section at the top.
-   - Record every notable change under the appropriate heading (`Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, `Security`) in concise, user-facing imperative bullets with concrete impact (affected module/screen/adapter/operation ID/migration).
-   - Explicitly call out breaking changes (schema/API/D-Bus/playbook contract changes), database migrations (`0001+`), new/changed Polkit actions or privileged operations, privacy/telemetry/consent changes, deprecated playbooks/rules, and known limitations or upgrade/rollback notes.
-   - Keep entries factual and scoped to verified changes in the current task; never add speculative or unverified claims.
-
-**Consistency & scope rules:**
-- **Same-task atomic updates:** Code/config/schema changes and their documentation updates belong in the same task (and same commit when committing). Never defer doc updates to a follow-up.
-- **Cross-spec alignment:** Whenever a change affects normative requirements, architecture/trust boundaries, crate layout, D-Bus/REST contracts, exact Rust types/enums, SQLite migrations, or test cases (`TC-*`), also update the corresponding companion spec(s) (`Linux-Doctor-SRS.md`, `Linux-Doctor-SAD.md`, `Linux-Doctor-TDD.md`) and record significant decisions in `docs/adr/` so all four specs stay consistent.
-- **Single source of truth for names & enums:** Keep identifiers identical across code and docs — crate names, D-Bus bus/path/interface (`org.linuxdoctor.Agent1`), Polkit action IDs, operation IDs, playbook/rule IDs, error codes, SQLite table/column names, REST paths (`/api/v1/...`), and status/risk/severity enum values. Do not introduce parallel conflicting names.
-- **Proportional edits only:** Update only the sections affected by the change. Do not rewrite unrelated sections, reformat untouched prose, or delete historical `CHANGELOG.md` entries (amend only `[Unreleased]` for unreleased changes).
+**Scope, honesty & safety rules:**
+- **Do not edit `PRD`/`SRS`/`SAD`/`TDD` unless a requirement, contract, schema, enum, or architecture decision changed.**
+- **Batch doc updates once per shipped slice/task:** Update affected docs once before completing/merging a slice, not in intermediate checkpoint commits or standalone wording-only follow-ups. Keep `README.md` and `CHANGELOG.md` diffs concise.
+- **Proportional edits only:** Never rewrite unrelated sections, reformat untouched prose, or delete historical `CHANGELOG.md` entries (amend only `[Unreleased]` for unreleased changes).
 - **Security & privacy hygiene:** Never paste real credentials, tokens, API keys, private paths, usernames, IPs, device serial numbers, or unredacted host logs into any doc or changelog entry; use synthetic placeholders.
-- **Honesty & verification:** Never mark a feature, target, distro, or security control as implemented, supported, or passing until verified by tests/builds/review. Document partial support, unavailable capabilities, and unrun checks explicitly.
-- **Explicit reconciliation:** When resolving a known conflict between `PRD`, `SRS`, `SAD`, and `TDD`, document the chosen canonical decision in `docs/adr/` and update every affected doc so no silent drift remains.
+- **Honesty & verification:** Never promise 100% repair coverage, never claim unverified repair success, never add arbitrary root command execution, and never mark a feature, target, distro, or security control as implemented, supported, or passing until verified by tests/builds/review. Document partial support, unavailable capabilities, and unrun checks explicitly.
+- **Explicit reconciliation:** When resolving a known conflict between `PRD`, `SRS`, `SAD`, and `TDD`, or resolving an open decision in `PRD` §23, document the canonical decision in `docs/adr/` and update only the affected spec sections so no silent drift remains.
 
 
 
@@ -266,4 +261,5 @@ Verification:
 # Project Notes
 
 - **Current target distributions (decided 2026-12-28):** For now, target **Ubuntu and Debian only** (`x86_64`, `systemd`, APT/dpkg, `.deb` packaging). All other distributions (Fedora, Rocky Linux, AlmaLinux, openSUSE, Arch Linux, NixOS, Gentoo, Alpine, Kali, Raspberry Pi OS, etc.) and their package/initramfs/packaging work (`dracut`, `mkinitcpio`, `dnf`, `zypper`, `pacman`, `.rpm`, `PKGBUILD`) are deferred as future plans; do not treat them as current v1.0 scope or blockers.
+
 - Always end responses with a concise Recommended next steps section only when necessary. Include clear, prioritized options and mark the best option as (Recommended), with a brief rationale or trade-off. If no meaningful next step is needed, omit the section entirely.
