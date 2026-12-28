@@ -1,0 +1,506 @@
+//! Dirfd-safe, SHA-256 checksummed configuration backup store (TDD §8.7, §10 #6).
+
+use ld_config::redact_text;
+use ld_domain::{AppError, BackupId, ErrorCode, RepairTransactionId, UnixMillis};
+use rustix::fd::OwnedFd;
+use rustix::fs::{
+    AtFlags, CWD, FileType, Mode, OFlags, fchmod, fstat, fsync, mkdirat, openat, renameat, unlinkat,
+};
+use rustix::io::Errno;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::path::{Component, Path, PathBuf};
+use uuid::Uuid;
+
+/// Maximum size for a single configuration backup (`16 MiB`).
+pub const MAX_BACKUP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Verified metadata artifact for a stored backup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupArtifact {
+    /// Opaque backup identifier.
+    pub id: BackupId,
+    /// Owning repair transaction identifier.
+    pub transaction_id: RepairTransactionId,
+    /// Bound logical resource identifier (e.g., `"resolved_conf"`).
+    pub resource_id: String,
+    /// Safe relative filename inside the backup store root.
+    pub storage_rel_path: String,
+    /// Lowercase SHA-256 hex digest of the backed-up bytes.
+    pub checksum_sha256: String,
+    /// Exact byte length of the backed-up content.
+    pub size_bytes: u64,
+    /// Backup creation timestamp (UTC Unix ms).
+    pub created_at: UnixMillis,
+    /// Timestamp when readability and checksum were verified (UTC Unix ms).
+    pub verified_at: UnixMillis,
+}
+
+/// Application-owned backup directory enforcing dirfd-safe `O_NOFOLLOW` traversal,
+/// `0700` directory / `0600` file permissions, SHA-256 checksums, and atomic writes.
+#[derive(Debug)]
+pub struct BackupStore {
+    root_path: PathBuf,
+    root_fd: OwnedFd,
+}
+
+impl BackupStore {
+    /// Opens or creates a backup store at `root`, rejecting symlink traversal at every segment.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` if `root` is relative, traverses a symlink, or has insecure mode bits.
+    pub fn open_or_create(root: &Path) -> Result<Self, AppError> {
+        let root_fd = open_abs_dir_nofollow(root, true, true)?;
+        let stat = fstat(&root_fd).map_err(|_| backup_error("Failed to stat backup directory."))?;
+        if (stat.st_mode & 0o077) != 0 {
+            return Err(backup_error(
+                "Backup store directory must not allow group or other access (expected 0700).",
+            ));
+        }
+        Ok(Self {
+            root_path: root.to_path_buf(),
+            root_fd,
+        })
+    }
+
+    /// Returns the absolute path of the store root.
+    pub fn root_path(&self) -> &Path {
+        &self.root_path
+    }
+
+    /// Reads bounded bytes from `source_root/source_rel_path` without following symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` on path traversal, symlink escape, non-regular file, or I/O error.
+    pub fn read_safe_file(source_root: &Path, source_rel_path: &str) -> Result<Vec<u8>, AppError> {
+        let segments = validate_relative_path(source_rel_path)?;
+        let source_fd = open_abs_dir_nofollow(source_root, false, false)?;
+        read_regular_file_segments(&source_fd, &segments, MAX_BACKUP_BYTES, false)
+    }
+
+    /// Creates, fsyncs, and immediately re-verifies a backup from `source_root/source_rel_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` on path traversal, symlink escape, oversized input, or I/O failure.
+    pub fn create_backup(
+        &self,
+        source_root: &Path,
+        source_rel_path: &str,
+        resource_id: &str,
+        transaction_id: RepairTransactionId,
+        now: UnixMillis,
+    ) -> Result<BackupArtifact, AppError> {
+        validate_resource_id(resource_id)?;
+        let bytes = Self::read_safe_file(source_root, source_rel_path)?;
+
+        let id = BackupId::new();
+        let storage_rel_path = format!("{id}.bak");
+        let meta_rel_path = format!("{id}.meta.json");
+        let checksum_sha256 = sha256_hex(&bytes);
+        let size_bytes = u64::try_from(bytes.len())
+            .map_err(|_| backup_error("Backup size exceeds supported range."))?;
+
+        let artifact = BackupArtifact {
+            id,
+            transaction_id,
+            resource_id: resource_id.to_owned(),
+            storage_rel_path: storage_rel_path.clone(),
+            checksum_sha256,
+            size_bytes,
+            created_at: now,
+            verified_at: now,
+        };
+        let meta_bytes = serde_json::to_vec(&artifact)
+            .map_err(|_| backup_error("Failed to encode backup metadata."))?;
+
+        atomic_write_file_nofollow(&self.root_fd, &storage_rel_path, &bytes, 0o600)?;
+        if let Err(err) =
+            atomic_write_file_nofollow(&self.root_fd, &meta_rel_path, &meta_bytes, 0o600)
+        {
+            let _ = unlinkat(&self.root_fd, storage_rel_path.as_str(), AtFlags::empty());
+            return Err(err);
+        }
+
+        // Verify readability, mode bits, metadata binding, and SHA-256 before returning.
+        let _ = self.verify_backup(&artifact)?;
+        Ok(artifact)
+    }
+
+    /// Loads and validates a stored backup artifact descriptor by identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` if metadata is missing, corrupted, insecure, or mismatched.
+    pub fn find_backup(&self, backup_id: BackupId) -> Result<BackupArtifact, AppError> {
+        let meta_name = format!("{backup_id}.meta.json");
+        let meta_bytes = read_regular_file_segments(&self.root_fd, &[&meta_name], 65_536, true)?;
+        let artifact: BackupArtifact = serde_json::from_slice(&meta_bytes)
+            .map_err(|_| backup_error("Stored backup metadata is corrupted."))?;
+        let expected_bak = format!("{backup_id}.bak");
+        if artifact.id != backup_id || artifact.storage_rel_path != expected_bak {
+            return Err(backup_error(
+                "Stored backup metadata failed identifier binding check.",
+            ));
+        }
+        validate_resource_id(&artifact.resource_id)?;
+        Ok(artifact)
+    }
+
+    /// Verifies restrictive mode bits, metadata binding, readability, byte length, and SHA-256.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` if any integrity or permission check fails.
+    pub fn verify_backup(&self, artifact: &BackupArtifact) -> Result<Vec<u8>, AppError> {
+        let stored = self.find_backup(artifact.id)?;
+        if stored.transaction_id != artifact.transaction_id
+            || stored.resource_id != artifact.resource_id
+            || stored.checksum_sha256 != artifact.checksum_sha256
+            || stored.size_bytes != artifact.size_bytes
+        {
+            return Err(backup_error(
+                "Backup metadata does not match expected transaction/resource binding.",
+            ));
+        }
+        let segments = validate_relative_path(&artifact.storage_rel_path)?;
+        if segments.len() != 1 {
+            return Err(backup_error(
+                "Backup storage path must be a single filename.",
+            ));
+        }
+        let bytes = read_regular_file_segments(&self.root_fd, &segments, MAX_BACKUP_BYTES, true)?;
+        let actual_len = u64::try_from(bytes.len())
+            .map_err(|_| backup_error("Backup size exceeds supported range."))?;
+        if actual_len != artifact.size_bytes {
+            return Err(backup_error("Backup file length does not match metadata."));
+        }
+        let actual_hash = sha256_hex(&bytes);
+        if actual_hash != artifact.checksum_sha256 {
+            return Err(backup_error("Backup SHA-256 checksum verification failed."));
+        }
+        Ok(bytes)
+    }
+
+    /// Verifies the most recent backup matching `transaction_id` and `resource_id`, if any.
+    ///
+    /// Returns `Ok(false)` when no matching backup artifact exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` if the store cannot be read or the matched artifact fails integrity checks.
+    pub fn verify_latest_backup(
+        &self,
+        transaction_id: RepairTransactionId,
+        resource_id: &str,
+    ) -> Result<bool, AppError> {
+        validate_resource_id(resource_id)?;
+        let entries = std::fs::read_dir(&self.root_path)
+            .map_err(|_| backup_error("Failed to list backup store directory."))?;
+        let mut latest: Option<BackupArtifact> = None;
+        for entry in entries {
+            let entry =
+                entry.map_err(|_| backup_error("Failed to read backup directory entry."))?;
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            let Some(raw_id) = name_str.strip_suffix(".meta.json") else {
+                continue;
+            };
+            let Ok(uuid) = Uuid::parse_str(raw_id) else {
+                continue;
+            };
+            let artifact = self.find_backup(BackupId(uuid))?;
+            if artifact.transaction_id != transaction_id || artifact.resource_id != resource_id {
+                continue;
+            }
+            let replace = latest
+                .as_ref()
+                .is_none_or(|prev| artifact.created_at >= prev.created_at);
+            if replace {
+                latest = Some(artifact);
+            }
+        }
+        let Some(artifact) = latest else {
+            return Ok(false);
+        };
+        let _ = self.verify_backup(&artifact)?;
+        Ok(true)
+    }
+
+    /// Verifies `artifact` and atomically restores it to `target_root/target_rel_path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `BackupFailed` if verification fails or any path segment traverses a symlink.
+    pub fn restore_backup(
+        &self,
+        artifact: &BackupArtifact,
+        target_root: &Path,
+        target_rel_path: &str,
+    ) -> Result<(), AppError> {
+        let bytes = self.verify_backup(artifact)?;
+        let segments = validate_relative_path(target_rel_path)?;
+        let Some((leaf, parents)) = segments.split_last() else {
+            return Err(backup_error("Restore target path must not be empty."));
+        };
+        let target_root_fd = open_abs_dir_nofollow(target_root, false, false)?;
+        let parent_fd = open_dir_segments(&target_root_fd, parents, false, false)?;
+        let file_mode = existing_file_mode_reject_symlink(&parent_fd, leaf)?.unwrap_or(0o644);
+        atomic_write_file_nofollow(&parent_fd, leaf, &bytes, file_mode)
+    }
+}
+
+/// Computes lowercase SHA-256 hex digest of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+/// Validates a relative path strictly, rejecting empty, absolute, `.`, `..`, NUL, and backslashes.
+///
+/// # Errors
+///
+/// Returns `BackupFailed` if any segment violates path safety constraints.
+pub fn validate_relative_path(rel_path: &str) -> Result<Vec<&str>, AppError> {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+        || rel_path.contains('\0')
+        || rel_path.contains('\\')
+    {
+        return Err(backup_error(
+            "Path must be relative and must not contain NUL, leading/trailing slash, or backslash.",
+        ));
+    }
+    let mut segments = Vec::new();
+    for seg in rel_path.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." || seg.chars().any(char::is_control) {
+            return Err(backup_error(
+                "Path contains empty, traversal (./..), or control-character segment.",
+            ));
+        }
+        segments.push(seg);
+    }
+    Ok(segments)
+}
+
+fn validate_resource_id(resource_id: &str) -> Result<(), AppError> {
+    let ok = !resource_id.is_empty()
+        && resource_id.len() <= 128
+        && !resource_id.contains("..")
+        && resource_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'));
+    if !ok {
+        return Err(backup_error(
+            "Backup resource_id contains disallowed characters.",
+        ));
+    }
+    Ok(())
+}
+
+fn open_abs_dir_nofollow(
+    path: &Path,
+    create_leaf: bool,
+    private_leaf: bool,
+) -> Result<OwnedFd, AppError> {
+    if !path.is_absolute() {
+        return Err(backup_error("Directory path must be absolute."));
+    }
+    let mut segments = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => {}
+            Component::Normal(os_seg) => {
+                let seg = os_seg
+                    .to_str()
+                    .ok_or_else(|| backup_error("Directory segment must be valid UTF-8."))?;
+                if seg.is_empty() || seg.contains('\0') || seg.contains('/') {
+                    return Err(backup_error("Directory segment is invalid."));
+                }
+                segments.push(seg);
+            }
+            Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                return Err(backup_error(
+                    "Directory path must not contain traversal segments.",
+                ));
+            }
+        }
+    }
+    let root_fd = openat(
+        CWD,
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| backup_error("Failed to open filesystem root directory."))?;
+    open_dir_segments(&root_fd, &segments, create_leaf, private_leaf)
+}
+
+fn open_dir_segments(
+    base_fd: &OwnedFd,
+    segments: &[&str],
+    create_leaf: bool,
+    private_leaf: bool,
+) -> Result<OwnedFd, AppError> {
+    let mut current = base_fd
+        .try_clone()
+        .map_err(|_| backup_error("Failed to clone directory descriptor."))?;
+    let last_idx = segments.len().saturating_sub(1);
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_leaf = idx == last_idx;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let next = match openat(&current, *seg, flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) if create_leaf && is_leaf => {
+                let mode = if private_leaf {
+                    Mode::from_raw_mode(0o700)
+                } else {
+                    Mode::from_raw_mode(0o755)
+                };
+                mkdirat(&current, *seg, mode)
+                    .map_err(|_| backup_error("Failed to create directory segment safely."))?;
+                let fd = openat(&current, *seg, flags, Mode::empty())
+                    .map_err(|_| backup_error("Failed to reopen created directory safely."))?;
+                if private_leaf {
+                    fchmod(&fd, Mode::from_raw_mode(0o700)).map_err(|_| {
+                        backup_error("Failed to set 0700 permissions on backup dir.")
+                    })?;
+                }
+                let _ = fsync(&current);
+                fd
+            }
+            Err(_) => {
+                return Err(backup_error(
+                    "Directory segment is missing or rejected (symlink/permission escape).",
+                ));
+            }
+        };
+        current = next;
+    }
+    Ok(current)
+}
+
+fn read_regular_file_segments(
+    base_fd: &OwnedFd,
+    segments: &[&str],
+    max_bytes: usize,
+    require_private_mode: bool,
+) -> Result<Vec<u8>, AppError> {
+    let Some((leaf, parents)) = segments.split_last() else {
+        return Err(backup_error("File path must not be empty."));
+    };
+    let parent_fd = open_dir_segments(base_fd, parents, false, false)?;
+    let fd = openat(
+        &parent_fd,
+        *leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| backup_error("Failed to open file safely (missing or symlink rejected)."))?;
+    let stat = fstat(&fd).map_err(|_| backup_error("Failed to stat file descriptor."))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(backup_error("Target path is not a regular file."));
+    }
+    if require_private_mode && (stat.st_mode & 0o077) != 0 {
+        return Err(backup_error(
+            "Backup file permissions are too permissive (expected 0600).",
+        ));
+    }
+    let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if stat.st_size < 0 || u64::try_from(stat.st_size).unwrap_or(u64::MAX) > cap {
+        return Err(backup_error("File exceeds maximum permitted backup size."));
+    }
+
+    let mut file = File::from(fd);
+    let mut buf = Vec::new();
+    let mut limited = Read::by_ref(&mut file).take(cap.saturating_add(1));
+    limited
+        .read_to_end(&mut buf)
+        .map_err(|_| backup_error("Failed to read file bytes."))?;
+    if buf.len() > max_bytes {
+        return Err(backup_error(
+            "File grew past maximum permitted backup size.",
+        ));
+    }
+    Ok(buf)
+}
+
+fn existing_file_mode_reject_symlink(
+    dir_fd: &OwnedFd,
+    leaf: &str,
+) -> Result<Option<u32>, AppError> {
+    match openat(
+        dir_fd,
+        leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let stat = fstat(&fd).map_err(|_| backup_error("Failed to stat restore target."))?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+                return Err(backup_error(
+                    "Restore target exists and is not a regular file.",
+                ));
+            }
+            Ok(Some(stat.st_mode & 0o777))
+        }
+        Err(Errno::NOENT) => Ok(None),
+        Err(Errno::LOOP) => Err(backup_error(
+            "Restore target is a symlink; refusing overwrite.",
+        )),
+        Err(_) => Err(backup_error("Failed to inspect restore target safely.")),
+    }
+}
+
+fn atomic_write_file_nofollow(
+    dir_fd: &OwnedFd,
+    filename: &str,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), AppError> {
+    let tmp_name = format!(".tmp-{}", Uuid::new_v4());
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let tmp_fd = openat(dir_fd, tmp_name.as_str(), flags, Mode::from_raw_mode(mode))
+        .map_err(|_| backup_error("Failed to create temporary backup file."))?;
+    let mut file = File::from(tmp_fd);
+    if file.write_all(bytes).is_err() || file.sync_all().is_err() {
+        drop(file);
+        let _ = unlinkat(dir_fd, tmp_name.as_str(), AtFlags::empty());
+        return Err(backup_error(
+            "Failed to write or fsync temporary backup file.",
+        ));
+    }
+    let _ = fchmod(&file, Mode::from_raw_mode(mode));
+    drop(file);
+    if renameat(dir_fd, tmp_name.as_str(), dir_fd, filename).is_err() {
+        let _ = unlinkat(dir_fd, tmp_name.as_str(), AtFlags::empty());
+        return Err(backup_error("Failed to atomically commit backup file."));
+    }
+    fsync(dir_fd).map_err(|_| backup_error("Failed to fsync parent directory."))?;
+    Ok(())
+}
+
+fn backup_error(message: &str) -> AppError {
+    AppError {
+        code: ErrorCode::BackupFailed,
+        message: redact_text(message).0,
+        retryable: false,
+        user_action: Some(
+            "Verify backup directory permissions (0700) and ensure no symlinks exist.".to_owned(),
+        ),
+        correlation_id: "ld-backup".to_owned(),
+        details: None,
+    }
+}

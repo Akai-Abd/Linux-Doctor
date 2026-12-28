@@ -1,0 +1,25 @@
+[package]
+name = "ld-playbooks"
+description = "Declarative YAML playbook validator, trust store, and canonical plan digest (ADR-007, TDD §8.1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+# Exposes non-cryptographic test verifier ONLY for integration tests; NEVER enable in production.
+test-verifier = []
+
+[dependencies]
+ld-agent-protocol.workspace = true
+ld-domain.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,40 @@
+id: audio.restart_pipewire_user_service
+version: "1.0.0"
+title: "Restart PipeWire user service"
+description: "Inspects and restarts the current user's PipeWire service, then re-inspects its state."
+platforms:
+  distro_ids: ["fedora", "ubuntu", "debian", "arch"]
+  architectures: ["x86_64", "aarch64"]
+  init_systems: ["systemd"]
+risk: low
+requires_reboot: false
+review_status: verified
+evidence_requirements:
+  - key: service.user.pipewire.active
+    max_age_seconds: 30
+operations:
+  - id: check_service_state
+    operation_id: systemd.user_service.inspect
+    arguments:
+      service_name: pipewire
+    timeout_seconds: 15
+    preconditions:
+      - capability: systemd_user_session
+    backup: none
+  - id: restart_service
+    operation_id: systemd.user_service.restart
+    arguments:
+      service_name: pipewire
+    timeout_seconds: 30
+    preconditions:
+      - previous_step_succeeded: check_service_state
+    backup: none
+    verify:
+      operation_id: systemd.user_service.inspect
+      arguments:
+        service_name: pipewire
+      expected_ok: true
+    rollback:
+      operation_id: systemd.user_service.restart
+      arguments:
+        service_name: pipewire

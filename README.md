@@ -33,7 +33,7 @@
 ---
 
 > [!NOTE]
-> **Project Status:** TDD Plan Tasks 1–6 are implemented and merged on `main` — 14 workspace members (`69/69` tests passing on this branch, including `ld-agent-client` unit tests and live private `dbus-daemon` wire/signal/timeout tests), migrations `0001`–`0003`, 10 diagnostic rules, redacted report previews, and the **zero-mutation** `org.linuxdoctor.Agent1` D-Bus/Polkit foundation (`zbus 6.9.0`, resolving `RUSTSEC-2026-0724`; `ld-agent-protocol`, `ld-agent-client`, `ld-agent`, `apps/privileged-agent`, hardened systemd/D-Bus/Polkit configs). Next up: `ld-operation-registry` / playbooks / repair engine (`Task 7`) and Qt 6/QML desktop Finding UI (`Task 8`, requires Qt 6 dev packages).
+> **Project Status:** TDD Plan Tasks 1–7 are implemented on this branch (`feat/tdd-task-7-repair-engine`) — 18 workspace members (`96/96` tests passing, including `23/23` in `tests/vm/repair_fault_injection_tests.rs`), migrations `0001`–`0003`, 10 diagnostic rules, redacted report previews, the **zero-mutation** `org.linuxdoctor.Agent1` D-Bus/Polkit foundation (`zbus 6.9.0`, resolving `RUSTSEC-2026-0724`), and the repair engine crates (`ld-backup`, `ld-operation-registry`, `ld-playbooks`, `ld-repair`, plus `RepairRepository` in `ld-storage`). **Known limitations:** `apps/privileged-agent` remains zero-mutation pending real Polkit VM verification, and no Ed25519 crate is integrated yet (`DenyAllSignatureVerifier` fails closed by default; `test-verifier` is strictly opt-in for tests). Next up: Qt 6/QML desktop Finding UI (`Task 8`, requires Qt 6 dev packages).
 
 > [!IMPORTANT]
 > **Operating Principle:** *Detect with evidence. Explain uncertainty. Repair only within verified boundaries. Preserve user data. Verify every result. Recover safely when a repair fails.*
@@ -219,7 +219,7 @@ All canonical specifications and coverage-verified implementation plans live dir
 | **0** | Specs &amp; Plans | PRD, SAD, SRS, TDD baseline + 4 coverage-verified plans + MIT license | ✅ Done |
 | **1** | Foundation | TDD Tasks 1–5 backend crates, migrations `0001`–`0003`, 10 rules & redacted reporting done; Qt 6/QML GUI shell pending | 🚧 In Progress |
 | **2** | Core Diagnostics | CPU/memory, hardware, audio, storage, network, packages, services/logs, initial GPU/display | ⏳ Planned |
-| **3** | Safe Repair | D-Bus/Polkit agent foundation (`Task 6`, zero mutating ops, security-hardened) merged; operation registry, playbooks, backup/rollback pending | 🚧 In Progress |
+| **3** | Safe Repair | D-Bus/Polkit agent foundation (`Task 6`, zero mutating ops) plus `Task 7` (`ld-backup`, `ld-operation-registry`, `ld-playbooks`, `ld-repair`, `RepairRepository`, `23/23` fault-injection tests) done; Ed25519 crate & live Polkit VM wiring pending | 🚧 In Progress |
 | **4** | Advanced Recovery | System files, kernel/boot workflows, driver recovery, package downgrades, offline recovery guides | ⏳ Planned |
 | **5** | Intelligence | Root-cause correlation, local knowledge search, optional isolated AI assistant | ⏳ Planned |
 | **6** | Community Platform | Optional HTTPS REST API + PostgreSQL, sandbox testing, maintainer review &amp; deprecation workflow | ⏳ Planned |
@@ -235,7 +235,7 @@ Once Phase 1 workspace scaffolding is complete, development uses:
 - **Desktop UI:** Qt 6 / QML development libraries (`ADR-006`)
 - **System deps:** SQLite 3, D-Bus (`zbus` `6.9+`, resolving `RUSTSEC-2026-0724`), Polkit, `systemd` (initial target)
 - **Runtime state dir:** `$XDG_STATE_HOME/linux-doctor/` (defaults to `~/.local/state/linux-doctor/`)
-- **Current verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`
+- **Current verification:** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace --all-targets`, `cargo test -p ld-operation-registry -p ld-playbooks -p ld-backup -p ld-repair --test repair_fault_injection_tests`
 
 > Cross-spec conflicts (workspace layout, enums, timestamps, SQLite schema, D-Bus/REST contracts, and ADR numbering) are resolved in [docs/adr/](docs/adr/) (`ADR-001`–`ADR-012`).
 

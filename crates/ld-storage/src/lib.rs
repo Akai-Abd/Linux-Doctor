@@ -1,5 +1,13 @@
 //! Local-first `SQLite` repositories and checksum-verified migrations (ADR-004, ADR-010).
 
+pub mod repair;
+
+pub use repair::{
+    AuditEventRecord, BackupRecord, NewAuditEvent, RepairApprovalRecord, RepairRepository,
+    RepairStepRecord, RepairTransactionRecord, RollbackRecord, is_terminal_state,
+    redact_json_value, redact_summary,
+};
+
 use async_trait::async_trait;
 use ld_domain::{
     AppError, Confidence, ErrorCode, Evidence, EvidenceId, Finding, FindingId, FindingStatus,
