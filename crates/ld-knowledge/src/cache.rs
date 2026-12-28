@@ -138,6 +138,9 @@ impl KnowledgeCacheStore for InMemoryKnowledgeCache {
     ) -> Vec<KnowledgeCacheEntry> {
         let needle = query.to_ascii_lowercase();
         let terms: Vec<&str> = needle.split_whitespace().filter(|t| t.len() >= 2).collect();
+        if terms.is_empty() || limit == 0 {
+            return Vec::new();
+        }
         let guard = self.knowledge.read().await;
         let mut ranked: Vec<(usize, KnowledgeCacheEntry)> = guard
             .values()
@@ -145,9 +148,6 @@ impl KnowledgeCacheStore for InMemoryKnowledgeCache {
                 entry.review_status == ReviewStatus::Verified && !is_expired(entry.expires_at, now)
             })
             .filter_map(|entry| {
-                if terms.is_empty() {
-                    return Some((1, entry.clone()));
-                }
                 let haystack = format!(
                     "{} {}",
                     entry.title.to_ascii_lowercase(),

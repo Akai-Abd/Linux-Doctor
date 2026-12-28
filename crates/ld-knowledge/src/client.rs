@@ -208,7 +208,15 @@ where
     ) -> Result<(KnowledgeSearchResponse, bool), AppError> {
         match self.search_knowledge(req, now).await {
             Ok(resp) => Ok((resp, false)),
-            Err(remote_err) => {
+            Err(remote_err)
+                if matches!(
+                    remote_err.code,
+                    ErrorCode::NetworkUnavailable
+                        | ErrorCode::RemoteServiceUnavailable
+                        | ErrorCode::RateLimited
+                        | ErrorCode::OperationTimeout
+                ) =>
+            {
                 let limit = usize::try_from(req.limit).unwrap_or(10);
                 let cached = self.cache.search_knowledge(&req.query, limit, now).await;
                 if cached.is_empty() {
@@ -235,6 +243,7 @@ where
                     true,
                 ))
             }
+            Err(other) => Err(other),
         }
     }
 

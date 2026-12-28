@@ -57,7 +57,7 @@ pub struct SignedPlaybookEnvelope {
     pub risk: RepairRisk,
     /// Supported distribution IDs.
     pub compatible_platforms: Vec<String>,
-    /// Detached signature covering `content_hash`.
+    /// Detached signature covering [`canonical_playbook_digest`] (not just raw YAML).
     pub signature: ContentSignature,
     /// Fetch timestamp (UTC Unix ms).
     pub fetched_at: UnixMillis,
@@ -166,7 +166,12 @@ impl ContentTrustStore {
 /// The workspace intentionally ships [`DenyAllSignatureVerifier`] as the fail-closed
 /// production default until an audited Ed25519 dependency is approved and locked.
 pub trait SignatureVerifier: Send + Sync {
-    /// Verifies `signature` over `content_hash_hex` using `key`.
+    /// Verifies `signature` over `signed_digest_hex` using `key`.
+    ///
+    /// For playbooks, callers pass [`canonical_playbook_digest`] so envelope metadata
+    /// (`id`, `version`, `content_hash`, `review_status`, `risk`, `compatible_platforms`,
+    /// `expires_at`, and signature metadata) is bound to the signature. For articles,
+    /// callers pass `content_hash`.
     ///
     /// # Errors
     ///
@@ -174,7 +179,7 @@ pub trait SignatureVerifier: Send + Sync {
     fn verify(
         &self,
         key: &TrustedKey,
-        content_hash_hex: &str,
+        signed_digest_hex: &str,
         signature: &ContentSignature,
     ) -> Result<(), AppError>;
 }
@@ -194,6 +199,49 @@ impl SignatureVerifier for DenyAllSignatureVerifier {
             "Remote signature verification is disabled until an Ed25519 verifier is configured.",
         ))
     }
+}
+
+/// Computes a deterministic SHA-256 hex digest binding playbook metadata and `content_hash`.
+///
+/// Excludes `fetched_at` (client-observed time) while binding `id`, `version`,
+/// `content_hash`, `review_status`, `risk`, `compatible_platforms`, `expires_at`,
+/// and signature metadata (`key_id`, `algorithm`, `signed_at`, `signature_expires_at`).
+///
+/// # Panics
+///
+/// Panics only if `serde_json` fails to serialize plain string/integer/enum fields.
+pub fn canonical_playbook_digest(envelope: &SignedPlaybookEnvelope) -> String {
+    #[derive(Serialize)]
+    struct CanonicalPlaybookSigningPayload<'a> {
+        id: &'a str,
+        version: &'a str,
+        content_hash: &'a str,
+        review_status: ReviewStatus,
+        risk: RepairRisk,
+        compatible_platforms: &'a [String],
+        expires_at: Option<UnixMillis>,
+        key_id: &'a str,
+        algorithm: &'a str,
+        signed_at: UnixMillis,
+        signature_expires_at: Option<UnixMillis>,
+    }
+
+    let payload = CanonicalPlaybookSigningPayload {
+        id: &envelope.id,
+        version: &envelope.version,
+        content_hash: &envelope.content_hash,
+        review_status: envelope.review_status,
+        risk: envelope.risk,
+        compatible_platforms: &envelope.compatible_platforms,
+        expires_at: envelope.expires_at,
+        key_id: &envelope.signature.key_id,
+        algorithm: &envelope.signature.algorithm,
+        signed_at: envelope.signature.signed_at,
+        signature_expires_at: envelope.signature.expires_at,
+    };
+    let canonical_json =
+        serde_json::to_vec(&payload).expect("canonical playbook signing payload serializes");
+    sha256_hex(&canonical_json)
 }
 
 /// Computes the lowercase hexadecimal SHA-256 digest of `bytes`.
@@ -248,10 +296,11 @@ pub fn verify_playbook_envelope<V: SignatureVerifier>(
         return Err(playbook_invalid("Playbook content hash mismatch."));
     }
 
+    let signing_digest = canonical_playbook_digest(envelope);
     let key = trust_store.lookup_valid_key(&envelope.signature, now)?;
-    verifier.verify(key, &computed_hash, &envelope.signature)?;
+    verifier.verify(key, &signing_digest, &envelope.signature)?;
 
-    validate_playbook_yaml(&envelope.content_yaml, &envelope.id, &envelope.version)
+    validate_playbook_yaml(&envelope.content_yaml, envelope)
 }
 
 /// Validates review status, SHA-256 content hash, and optional signature of a knowledge article.
@@ -297,11 +346,18 @@ pub fn verify_article_trust<V: SignatureVerifier>(
     Ok(())
 }
 
-fn validate_playbook_yaml(
-    yaml: &str,
-    expected_id: &str,
-    expected_version: &str,
-) -> Result<(), AppError> {
+const DISALLOWED_SHELL_FIELDS: &[&str] = &[
+    "shell",
+    "command",
+    "cmd",
+    "script",
+    "exec",
+    "bash",
+    "sh",
+    "raw_command",
+];
+
+fn validate_playbook_yaml(yaml: &str, envelope: &SignedPlaybookEnvelope) -> Result<(), AppError> {
     let parsed: serde_yaml_ng::Value = serde_yaml_ng::from_str(yaml)
         .map_err(|_| playbook_invalid("Playbook YAML could not be parsed."))?;
     let map = parsed
@@ -315,10 +371,19 @@ fn validate_playbook_yaml(
         .get(serde_yaml_ng::Value::String("version".to_owned()))
         .and_then(serde_yaml_ng::Value::as_str)
         .ok_or_else(|| playbook_invalid("Playbook YAML missing string 'version'."))?;
-    if id != expected_id || version != expected_version {
+    if id != envelope.id || version != envelope.version {
         return Err(playbook_invalid(
             "Playbook YAML id/version does not match envelope.",
         ));
+    }
+    if let Some(yaml_risk) = map.get(serde_yaml_ng::Value::String("risk".to_owned())) {
+        let parsed_risk: RepairRisk = serde_yaml_ng::from_value(yaml_risk.clone())
+            .map_err(|_| playbook_invalid("Playbook YAML has invalid 'risk' value."))?;
+        if parsed_risk != envelope.risk {
+            return Err(playbook_invalid(
+                "Playbook YAML risk does not match envelope metadata.",
+            ));
+        }
     }
     let ops = map
         .get(serde_yaml_ng::Value::String("operations".to_owned()))
@@ -328,6 +393,35 @@ fn validate_playbook_yaml(
         return Err(playbook_invalid(
             "Playbook YAML must declare at least one operation.",
         ));
+    }
+    for op in ops {
+        let op_map = op
+            .as_mapping()
+            .ok_or_else(|| playbook_invalid("Each playbook operation entry must be a mapping."))?;
+        for field in DISALLOWED_SHELL_FIELDS {
+            if op_map.contains_key(serde_yaml_ng::Value::String((*field).to_owned())) {
+                return Err(playbook_invalid(
+                    "Playbook operations must not include arbitrary shell or script fields.",
+                ));
+            }
+        }
+        let step_id = op_map
+            .get(serde_yaml_ng::Value::String("id".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| playbook_invalid("Playbook operation missing non-empty 'id'."))?;
+        let operation_id = op_map
+            .get(serde_yaml_ng::Value::String("operation_id".to_owned()))
+            .and_then(serde_yaml_ng::Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| {
+                playbook_invalid("Playbook operation missing non-empty 'operation_id' (ADR-007).")
+            })?;
+        if step_id.chars().any(char::is_control) || operation_id.chars().any(char::is_control) {
+            return Err(playbook_invalid(
+                "Playbook operation identifiers must not contain control characters.",
+            ));
+        }
     }
     Ok(())
 }

@@ -1,9 +1,0 @@
-target/release/privileged-agent usr/libexec/linux-doctor
-packaging/systemd/linux-doctor-agent.service usr/lib/systemd/system
-packaging/dbus/org.linuxdoctor.Agent1.conf usr/share/dbus-1/system.d
-packaging/dbus/org.linuxdoctor.Agent1.service usr/share/dbus-1/system-services
-packaging/polkit/org.linuxdoctor.agent.policy usr/share/polkit-1/actions
-rules/catalog usr/share/linux-doctor/rules
-rules/schemas usr/share/linux-doctor/rules
-LICENSE usr/share/doc/linux-doctor-agent
-README.md usr/share/doc/linux-doctor-agent

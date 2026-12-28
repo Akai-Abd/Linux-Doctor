@@ -16,8 +16,8 @@ use ld_knowledge::{
     KnowledgeClientConfig, KnowledgeSearchItem, KnowledgeSearchRequest, KnowledgeSearchResponse,
     KnowledgeTransport, OfflineTransport, PROTOCOL_VERSION, PlatformQuery, PlaybookIndexEntry,
     PlaybookIndexResponse, ReportPlatform, SignatureVerifier, SignedPlaybookEnvelope,
-    TransportRequest, TransportResponse, TrustedKey, sha256_hex, validate_api_id,
-    validate_transport_request,
+    TransportRequest, TransportResponse, TrustedKey, canonical_playbook_digest, sha256_hex,
+    validate_api_id, validate_transport_request,
 };
 use ld_reporting::build_redacted_report;
 use serde_json::{Value, json};
@@ -37,7 +37,7 @@ risk: low
 requires_reboot: false
 operations:
   - id: inspect_pipewire
-    operation: systemd.user_service.inspect
+    operation_id: systemd.user_service.inspect
     arguments:
       service_name: pipewire
 ";
@@ -144,8 +144,7 @@ fn sample_trust_store() -> ContentTrustStore {
 
 fn sample_signed_playbook(yaml: &str, review_status: ReviewStatus) -> SignedPlaybookEnvelope {
     let hash = sha256_hex(yaml.as_bytes());
-    let sig = format!("test-sig:release-key-2026:{hash}");
-    SignedPlaybookEnvelope {
+    let mut envelope = SignedPlaybookEnvelope {
         id: "audio.restart_pipewire_user_service".to_owned(),
         version: "1.0.0".to_owned(),
         content_yaml: yaml.to_owned(),
@@ -157,13 +156,16 @@ fn sample_signed_playbook(yaml: &str, review_status: ReviewStatus) -> SignedPlay
         signature: ContentSignature {
             algorithm: "ed25519".to_owned(),
             key_id: "release-key-2026".to_owned(),
-            signature_b64: sig,
+            signature_b64: String::new(),
             signed_at: UnixMillis(1_750_000_000_000),
             expires_at: Some(UnixMillis(1_850_000_000_000)),
         },
         fetched_at: NOW,
         expires_at: Some(UnixMillis(NOW.0 + 3_600_000)),
-    }
+    };
+    let signing_digest = canonical_playbook_digest(&envelope);
+    envelope.signature.signature_b64 = format!("test-sig:release-key-2026:{signing_digest}");
+    envelope
 }
 
 #[allow(clippy::too_many_lines)]
@@ -184,7 +186,7 @@ fn sample_preview_with_sensitive_data() -> ld_reporting::ReportPreview {
         id: EvidenceId::new(),
         scan_id,
         collector_id: "services".to_owned(),
-        key: "service.pipewire.active".to_owned(),
+        key: "service.user.pipewire.active".to_owned(),
         value: json!(false),
         unit: None,
         observed_at: NOW,
@@ -393,8 +395,10 @@ async fn strict_payload_scrubs_journals_usernames_paths_mac_ip_serials_and_comma
         .iter()
         .map(|e| e.key.as_str())
         .collect();
-    assert!(keys.contains(&"service.pipewire.active"));
+    assert!(keys.contains(&"service.user.pipewire.active"));
     assert!(keys.contains(&"audio.alsa.card_note"));
+    assert!(!keys.contains(&"session.user"));
+    assert!(!keys.contains(&"session.username"));
 }
 
 #[tokio::test]
@@ -1011,7 +1015,6 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
     let required = [
         "packaging/distro/deb/control",
         "packaging/distro/deb/rules",
-        "packaging/distro/deb/install",
         "packaging/distro/deb/postinst",
         "packaging/distro/deb/prerm",
         "packaging/distro/deb/postrm",
@@ -1026,11 +1029,22 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
     for rel in required {
         assert!(root.join(rel).is_file(), "missing required file: {rel}");
     }
+    assert!(
+        !root.join("packaging/distro/deb/install").exists(),
+        "deb/install must not coexist with override_dh_auto_install"
+    );
+
+    let rpm_spec = std::fs::read_to_string(root.join("packaging/distro/rpm/linux-doctor.spec"))
+        .expect("read rpm spec");
+    assert!(rpm_spec.contains("%autosetup -n Linux-Doctor-%{version}"));
+    assert!(rpm_spec.contains("archive/refs/tags/v%{version}.tar.gz"));
 
     let release_yml = std::fs::read_to_string(root.join(".github/workflows/release.yml"))
         .expect("read release.yml");
     assert!(!release_yml.contains("curl | sh"));
     assert!(!release_yml.contains("curl -fsSL") || !release_yml.contains("| sh"));
+    assert!(!release_yml.contains("dtolnay/rust-toolchain@master"));
+    assert!(!release_yml.contains("--passphrase \""));
     for needle in [
         "permissions:",
         "contents: read",
@@ -1041,6 +1055,12 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "attest-build-provenance",
         "x86_64-unknown-linux-gnu",
         "aarch64-unknown-linux-gnu",
+        "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31",
+        "--passphrase-fd 0",
+        "GNUPGHOME=",
+        "allow_unsigned",
+        "meta[\"resolve\"][\"nodes\"]",
+        "linux-doctor-agent-{version}-{os.environ['TARGET']}.cdx.json",
     ] {
         assert!(
             release_yml.contains(needle),
@@ -1089,5 +1109,287 @@ fn cache_rejects_unverified_and_respects_expiry() {
                 .await
                 .is_none()
         );
+        // Empty or 1-char query must not dump all cached entries.
+        assert!(cache.search_knowledge("", 10, NOW).await.is_empty());
+        assert!(cache.search_knowledge("a", 10, NOW).await.is_empty());
     });
+}
+
+#[tokio::test]
+async fn playbook_signature_binds_envelope_metadata_and_enforces_adr007_operation_fields() {
+    let valid_pb = sample_signed_playbook(VALID_PLAYBOOK_YAML, ReviewStatus::Verified);
+    let trust = sample_trust_store();
+    let verifier = TestOnlySignatureVerifier;
+
+    // 1. Tampering with risk, compatible_platforms, or expires_at invalidates the signature.
+    let mut risk_downgrade = valid_pb.clone();
+    risk_downgrade.risk = RepairRisk::High;
+    assert_eq!(
+        ld_knowledge::verify_playbook_envelope(
+            &risk_downgrade,
+            &valid_pb.id,
+            &trust,
+            &verifier,
+            NOW
+        )
+        .expect_err("risk tampering must fail")
+        .code,
+        ErrorCode::PlaybookInvalid
+    );
+
+    let mut platform_tamper = valid_pb.clone();
+    platform_tamper.compatible_platforms.push("arch".to_owned());
+    assert_eq!(
+        ld_knowledge::verify_playbook_envelope(
+            &platform_tamper,
+            &valid_pb.id,
+            &trust,
+            &verifier,
+            NOW
+        )
+        .expect_err("compatible_platforms tampering must fail")
+        .code,
+        ErrorCode::PlaybookInvalid
+    );
+
+    let mut expiry_extend = valid_pb.clone();
+    expiry_extend.expires_at = Some(UnixMillis(NOW.0 + 999_999_999));
+    assert_eq!(
+        ld_knowledge::verify_playbook_envelope(
+            &expiry_extend,
+            &valid_pb.id,
+            &trust,
+            &verifier,
+            NOW
+        )
+        .expect_err("expires_at tampering must fail")
+        .code,
+        ErrorCode::PlaybookInvalid
+    );
+
+    // 2. ADR-007 requires `operation_id` (not `operation`) and forbids shell fields.
+    let legacy_op_yaml = "\
+id: audio.restart_pipewire_user_service
+version: 1.0.0
+risk: low
+operations:
+  - id: inspect_pipewire
+    operation: systemd.user_service.inspect
+";
+    let legacy_pb = sample_signed_playbook(legacy_op_yaml, ReviewStatus::Verified);
+    assert_eq!(
+        ld_knowledge::verify_playbook_envelope(&legacy_pb, &legacy_pb.id, &trust, &verifier, NOW)
+            .expect_err("operation field without operation_id must fail")
+            .code,
+        ErrorCode::PlaybookInvalid
+    );
+
+    let shell_yaml = "\
+id: audio.restart_pipewire_user_service
+version: 1.0.0
+risk: low
+operations:
+  - id: bad_step
+    operation_id: systemd.user_service.inspect
+    shell: rm -rf /
+";
+    let shell_pb = sample_signed_playbook(shell_yaml, ReviewStatus::Verified);
+    assert_eq!(
+        ld_knowledge::verify_playbook_envelope(&shell_pb, &shell_pb.id, &trust, &verifier, NOW)
+            .expect_err("arbitrary shell field must fail")
+            .code,
+        ErrorCode::PlaybookInvalid
+    );
+
+    // 3. YAML risk mismatch against envelope risk fails even if re-signed.
+    let mut mismatch_pb = sample_signed_playbook(VALID_PLAYBOOK_YAML, ReviewStatus::Verified);
+    mismatch_pb.risk = RepairRisk::Medium;
+    let digest = canonical_playbook_digest(&mismatch_pb);
+    mismatch_pb.signature.signature_b64 = format!("test-sig:release-key-2026:{digest}");
+    assert_eq!(
+        ld_knowledge::verify_playbook_envelope(
+            &mismatch_pb,
+            &mismatch_pb.id,
+            &trust,
+            &verifier,
+            NOW
+        )
+        .expect_err("YAML vs envelope risk mismatch must fail")
+        .code,
+        ErrorCode::PlaybookInvalid
+    );
+}
+
+#[tokio::test]
+async fn search_fallback_propagates_invalid_argument_instead_of_dumping_cache() {
+    let cache = InMemoryKnowledgeCache::new();
+    cache
+        .put_knowledge(ld_knowledge::KnowledgeCacheEntry {
+            id: "kb-cached-1".to_owned(),
+            content_type: "article".to_owned(),
+            title: "PipeWire guide".to_owned(),
+            summary: "Troubleshooting PipeWire audio".to_owned(),
+            content_json: json!({}),
+            source_url: None,
+            review_status: ReviewStatus::Verified,
+            compatibility_json: json!({}),
+            content_hash: sha256_hex(b"pipewire"),
+            fetched_at: NOW,
+            expires_at: Some(UnixMillis(NOW.0 + 60_000)),
+        })
+        .await
+        .expect("seed cache");
+
+    let client = KnowledgeClient::new(
+        enabled_config(),
+        MockTransport::default(),
+        TestOnlySignatureVerifier,
+        sample_trust_store(),
+        cache,
+    )
+    .expect("client init");
+
+    let platform = PlatformQuery {
+        distribution_id: "fedora".to_owned(),
+        version_id: "42".to_owned(),
+        kernel_release: "6.x".to_owned(),
+        architecture: "x86_64".to_owned(),
+    };
+    let empty_req = KnowledgeSearchRequest {
+        query: String::new(),
+        platform: platform.clone(),
+        categories: vec![],
+        limit: 10,
+        language: "en".to_owned(),
+        cursor: None,
+    };
+    assert_eq!(
+        client
+            .search_knowledge_with_fallback(&empty_req, NOW)
+            .await
+            .expect_err("empty query must return InvalidArgument")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    let zero_limit_req = KnowledgeSearchRequest {
+        query: "PipeWire".to_owned(),
+        platform,
+        categories: vec![],
+        limit: 0,
+        language: "en".to_owned(),
+        cursor: None,
+    };
+    assert_eq!(
+        client
+            .search_knowledge_with_fallback(&zero_limit_req, NOW)
+            .await
+            .expect_err("limit 0 must return InvalidArgument")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+}
+
+#[tokio::test]
+async fn verify_safe_for_upload_validates_platform_rule_id_keys_and_nested_object_keys() {
+    let transport = MockTransport::default();
+    let client = KnowledgeClient::new(
+        enabled_config(),
+        transport.clone(),
+        TestOnlySignatureVerifier,
+        sample_trust_store(),
+        InMemoryKnowledgeCache::new(),
+    )
+    .expect("client init");
+
+    let preview = sample_preview_with_sensitive_data();
+    let base =
+        DiagnosticReportPayload::from_preview(&valid_consent(), &sample_platform(), &preview)
+            .expect("valid base payload");
+
+    let mut bad_distro = base.clone();
+    bad_distro.platform.distribution_id = "fedora /home/alice".to_owned();
+    assert_eq!(
+        client
+            .upload_diagnostic_report(&bad_distro)
+            .await
+            .expect_err("bad distribution_id must fail")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    let mut bad_version = base.clone();
+    bad_version.platform.version_id = "42;rm".to_owned();
+    assert_eq!(
+        client
+            .upload_diagnostic_report(&bad_version)
+            .await
+            .expect_err("bad version_id must fail")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    let mut bad_arch = base.clone();
+    bad_arch.platform.architecture = "x86_64 token=abc".to_owned();
+    assert_eq!(
+        client
+            .upload_diagnostic_report(&bad_arch)
+            .await
+            .expect_err("bad architecture must fail")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    let mut bad_rule_id = base.clone();
+    bad_rule_id.findings[0].rule_id = "audio.rule./home/alice".to_owned();
+    assert_eq!(
+        client
+            .upload_diagnostic_report(&bad_rule_id)
+            .await
+            .expect_err("unredacted rule_id must fail")
+            .code,
+        ErrorCode::UnsafeOperation
+    );
+
+    let mut bad_ev_key = base.clone();
+    bad_ev_key.findings[0].evidence[0].key = "audio.192.168.1.5.status".to_owned();
+    assert_eq!(
+        client
+            .upload_diagnostic_report(&bad_ev_key)
+            .await
+            .expect_err("unredacted evidence key must fail")
+            .code,
+        ErrorCode::UnsafeOperation
+    );
+
+    let mut bad_nested_key = base.clone();
+    bad_nested_key.findings[0].evidence[0].value = json!({"/home/alice/path": true});
+    assert_eq!(
+        client
+            .upload_diagnostic_report(&bad_nested_key)
+            .await
+            .expect_err("unredacted nested object key must fail")
+            .code,
+        ErrorCode::UnsafeOperation
+    );
+
+    // Explicitly allowlisted non-PII user-service keys are accepted, while arbitrary user keys fail.
+    let mut allowed_user_key = base.clone();
+    allowed_user_key.findings[0].evidence[0].key = "service.user.pipewire.active".to_owned();
+    assert!(allowed_user_key.verify_safe_for_upload().is_ok());
+
+    let mut tdd_user_key = base.clone();
+    tdd_user_key.findings[0].evidence[0].key = "service.pipewire.user.active".to_owned();
+    assert!(tdd_user_key.verify_safe_for_upload().is_ok());
+
+    let mut denied_user_key = base;
+    denied_user_key.findings[0].evidence[0].key = "service.user.alice.active".to_owned();
+    assert_eq!(
+        denied_user_key
+            .verify_safe_for_upload()
+            .expect_err("arbitrary service.user.<name> key must stay blocked")
+            .code,
+        ErrorCode::UnsafeOperation
+    );
+    assert_eq!(transport.call_count(), 0);
 }

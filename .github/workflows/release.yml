@@ -5,6 +5,12 @@ on:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      allow_unsigned:
+        description: "Allow skipping GPG detached signing on manual workflow_dispatch runs"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -34,7 +40,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.95.0
           targets: ${{ matrix.target }}
@@ -80,17 +86,33 @@ jobs:
             | gzip -n > "dist/linux-doctor-agent-${VERSION}-${{ matrix.target }}.tar.gz"
           rm -rf "${STAGE}"
 
-      - name: Generate CycloneDX/Cargo metadata SBOM
+      - name: Generate CycloneDX SBOM for privileged-agent dependency graph
         env:
           TARGET: ${{ matrix.target }}
+          VERSION: ${{ github.ref_name }}
         run: |
           python3 - <<'EOF'
           import datetime, json, os, subprocess
           meta = json.loads(subprocess.check_output(
               ["cargo", "metadata", "--format-version", "1", "--locked"]
           ))
+          pkgs = {p["id"]: p for p in meta["packages"]}
+          nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
+          root = next(p["id"] for p in meta["packages"] if p["name"] == "privileged-agent")
+          seen = set()
+          stack = [root]
+          while stack:
+              cid = stack.pop()
+              if cid in seen:
+                  continue
+              seen.add(cid)
+              for dep in nodes[cid].get("deps", []):
+                  kinds = [dk.get("kind") for dk in dep.get("dep_kinds", [])]
+                  if any(k in (None, "build") for k in kinds) or not kinds:
+                      stack.append(dep["pkg"])
           epoch = int(os.environ["SOURCE_DATE_EPOCH"])
           ts = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+          version = os.environ.get("VERSION") or "0.1.0-manual"
           components = [
               {
                   "type": "library",
@@ -99,7 +121,7 @@ jobs:
                   "purl": f"pkg:cargo/{pkg['name']}@{pkg['version']}",
                   "licenses": [{"license": {"id": pkg["license"]}}] if pkg.get("license") else [],
               }
-              for pkg in sorted(meta["packages"], key=lambda p: (p["name"], p["version"]))
+              for pkg in sorted((pkgs[i] for i in seen), key=lambda p: (p["name"], p["version"]))
           ]
           sbom = {
               "bomFormat": "CycloneDX",
@@ -107,11 +129,11 @@ jobs:
               "version": 1,
               "metadata": {
                   "timestamp": ts,
-                  "component": {"type": "application", "name": "linux-doctor-agent"},
+                  "component": {"type": "application", "name": "linux-doctor-agent", "version": version},
               },
               "components": components,
           }
-          out_path = os.path.join("dist", f"linux-doctor-agent-{os.environ['TARGET']}.cdx.json")
+          out_path = os.path.join("dist", f"linux-doctor-agent-{version}-{os.environ['TARGET']}.cdx.json")
           with open(out_path, "w", encoding="utf-8") as fh:
               json.dump(sbom, fh, indent=2, sort_keys=True)
               fh.write("\n")
@@ -130,19 +152,28 @@ jobs:
             dist/*.tar.gz
             dist/*.cdx.json
 
-      - name: Optional GPG detached signing (requires GPG_PRIVATE_KEY secret)
+      - name: GPG detached signing (required on tags; secret-gated on manual dispatch)
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned || 'false' }}
         run: |
           if [ -z "${GPG_PRIVATE_KEY}" ]; then
-            echo "GPG_PRIVATE_KEY secret not configured; skipping detached GPG signing."
-            exit 0
+            if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${ALLOW_UNSIGNED}" = "true" ]; then
+              echo "GPG_PRIVATE_KEY not configured; allow_unsigned=true on workflow_dispatch."
+              exit 0
+            fi
+            echo "ERROR: GPG_PRIVATE_KEY secret is required for release signing." >&2
+            exit 1
           fi
+          GNUPGHOME="$(mktemp -d)"
+          export GNUPGHOME
+          chmod 700 "${GNUPGHOME}"
+          trap 'rm -rf "${GNUPGHOME}"' EXIT
           printf '%s' "${GPG_PRIVATE_KEY}" | gpg --batch --import
           for artifact in dist/*.tar.gz dist/SHA256SUMS-*.txt; do
-            gpg --batch --yes --armor --detach-sign \
-              --pinentry-mode loopback --passphrase "${GPG_PASSPHRASE}" \
+            printf '%s' "${GPG_PASSPHRASE}" | gpg --batch --yes --armor --detach-sign \
+              --pinentry-mode loopback --passphrase-fd 0 \
               --output "${artifact}.asc" "${artifact}"
           done
 

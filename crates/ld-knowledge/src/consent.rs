@@ -36,6 +36,11 @@ const FORBIDDEN_KEY_SUBSTRINGS: &[&str] = &[
 ];
 
 const FORBIDDEN_KEY_SEGMENTS: &[&str] = &["user", "home", "mac", "ip", "ipv4", "ipv6"];
+/// Exact verified non-PII keys containing a `"user"` segment (systemd user-session booleans).
+const ALLOWLISTED_NON_PII_KEYS: &[&str] = &[
+    "service.user.pipewire.active",
+    "service.pipewire.user.active",
+];
 
 /// Explicit user consent metadata required before building or uploading a report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,14 +203,19 @@ impl DiagnosticReportPayload {
                 "Only strict schema-v1 diagnostic uploads are permitted.",
             ));
         }
+        let _ = sanitize_platform_token(&self.platform.distribution_id, "distribution_id")?;
+        let _ = sanitize_platform_token(&self.platform.version_id, "version_id")?;
         let _ = normalize_kernel_major_minor(&self.platform.kernel_release_major_minor)?;
+        let _ = sanitize_platform_token(&self.platform.architecture, "architecture")?;
         for finding in &self.findings {
+            assert_redacted_string(&finding.rule_id, "finding rule_id")?;
             for item in &finding.evidence {
                 if is_forbidden_key(&item.key) {
                     return Err(unsafe_payload(
                         "Diagnostic payload contains a disallowed evidence key.",
                     ));
                 }
+                assert_redacted_string(&item.key, "evidence key")?;
                 assert_json_clean(&item.value)?;
             }
         }
@@ -295,6 +305,9 @@ fn is_forbidden_key(key: &str) -> bool {
         return true;
     }
     let lower = key.to_ascii_lowercase();
+    if ALLOWLISTED_NON_PII_KEYS.contains(&lower.as_str()) {
+        return false;
+    }
     if FORBIDDEN_KEY_SUBSTRINGS
         .iter()
         .any(|needle| lower.contains(needle))
@@ -336,17 +349,19 @@ fn scrub_json_value(value: &Value) -> Option<Value> {
     }
 }
 
+fn assert_redacted_string(text: &str, field: &str) -> Result<(), AppError> {
+    let (re_redacted, _) = redact_text(text);
+    if re_redacted != text {
+        return Err(unsafe_payload(&format!(
+            "Diagnostic payload contains unredacted sensitive patterns in {field}."
+        )));
+    }
+    Ok(())
+}
+
 fn assert_json_clean(value: &Value) -> Result<(), AppError> {
     match value {
-        Value::String(text) => {
-            let (re_redacted, _) = redact_text(text);
-            if re_redacted != *text {
-                return Err(unsafe_payload(
-                    "Diagnostic payload contains unredacted sensitive patterns.",
-                ));
-            }
-            Ok(())
-        }
+        Value::String(text) => assert_redacted_string(text, "evidence value"),
         Value::Array(items) => {
             for item in items {
                 assert_json_clean(item)?;
@@ -360,6 +375,7 @@ fn assert_json_clean(value: &Value) -> Result<(), AppError> {
                         "Diagnostic payload contains a disallowed nested key.",
                     ));
                 }
+                assert_redacted_string(k, "nested evidence key")?;
                 assert_json_clean(v)?;
             }
             Ok(())

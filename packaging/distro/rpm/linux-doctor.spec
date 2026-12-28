@@ -5,7 +5,7 @@ Summary:        Linux Doctor privileged D-Bus agent and system policies
 
 License:        MIT
 URL:            https://github.com/Akai-Abd/Linux-Doctor
-Source0:        %{name}-%{version}.tar.gz
+Source0:        https://github.com/Akai-Abd/Linux-Doctor/archive/refs/tags/v%{version}.tar.gz#/Linux-Doctor-%{version}.tar.gz
 
 BuildRequires:  cargo
 BuildRequires:  rust >= 1.89
@@ -22,7 +22,7 @@ Note: Unprivileged Qt 6/QML desktop GUI binary is pending merge of Task 8 and
 is not yet packaged in this spec.
 
 %prep
-%autosetup
+%autosetup -n Linux-Doctor-%{version}
 
 %build
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(date -u +%s)}"

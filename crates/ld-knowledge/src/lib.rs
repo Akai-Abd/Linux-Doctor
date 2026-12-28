@@ -32,6 +32,6 @@ pub use transport::{
 };
 pub use trust::{
     ContentSignature, ContentTrustStore, DenyAllSignatureVerifier, DeprecationNotice,
-    SignatureVerifier, SignedPlaybookEnvelope, TrustedKey, sha256_hex, verify_article_trust,
-    verify_playbook_envelope,
+    SignatureVerifier, SignedPlaybookEnvelope, TrustedKey, canonical_playbook_digest, sha256_hex,
+    verify_article_trust, verify_playbook_envelope,
 };
