@@ -293,6 +293,7 @@ fn queue_repair_failure(qt_thread: &cxx_qt::CxxQtThread<ffi::LinuxDoctorBridge>,
     let _ = qt_thread.queue(move |mut qobject| {
         qobject.as_mut().rust_mut().active_repair_cancel = None;
         qobject.as_mut().set_is_repairing(false);
+        apply_terminal_repair_progress_on_qobject(qobject.as_mut(), "failure", &message);
         let qmsg = QString::from(message.as_str());
         qobject.as_mut().set_approval_message(qmsg.clone());
         qobject.as_mut().set_status_message(qmsg.clone());
@@ -377,6 +378,48 @@ pub(crate) fn apply_repair_review(
     Ok((shell, json))
 }
 
+/// Builds a terminal repair progress DTO that clears `can_cancel` and replaces loading state
+/// while preserving any existing active transaction metadata.
+pub(crate) fn terminal_repair_progress_dto(
+    existing: Option<&RepairProgressScreenDto>,
+    banner_status: &str,
+    label: &str,
+) -> RepairProgressScreenDto {
+    RepairProgressScreenDto {
+        active_transaction: existing.and_then(|dto| dto.active_transaction.clone()),
+        banner_status: banner_status.to_owned(),
+        progress: ProgressState::Indeterminate {
+            label: label.to_owned(),
+        },
+        can_cancel: false,
+        backend_status: label.to_owned(),
+    }
+}
+
+fn apply_terminal_repair_progress_on_qobject(
+    mut qobject: Pin<&mut ffi::LinuxDoctorBridge>,
+    banner_status: &str,
+    label: &str,
+) {
+    let progress = terminal_repair_progress_dto(
+        qobject
+            .rust()
+            .cached_shell
+            .as_ref()
+            .map(|shell| &shell.repair_progress),
+        banner_status,
+        label,
+    );
+    if let Ok((shell, json)) =
+        apply_repair_progress(qobject.rust().cached_shell.as_ref(), progress)
+    {
+        qobject.as_mut().rust_mut().cached_shell = Some(shell);
+        qobject
+            .as_mut()
+            .set_shell_json(QString::from(json.as_str()));
+    }
+}
+
 /// Updates the active repair progress state on a cached shell view model and serializes it to JSON.
 ///
 /// Fails closed with a user-safe error if no snapshot is cached yet or serialization fails.
@@ -445,6 +488,87 @@ pub(crate) fn evaluate_bridge_approval(
     })
 }
 
+fn apply_repair_completion_on_qobject(
+    mut qobject: Pin<&mut ffi::LinuxDoctorBridge>,
+    result: AsyncActionState<ld_app_service::RepairTransactionDto>,
+    snapshot_result: Result<(DesktopShellViewModel, String), String>,
+) {
+    let _ = qobject.rust().requests.begin_snapshot();
+    qobject.rust().requests.invalidate_finding();
+    qobject.rust().requests.invalidate_repair_review();
+    qobject.as_mut().rust_mut().active_repair_cancel = None;
+    qobject.as_mut().set_is_repairing(false);
+
+    let snapshot_err = match snapshot_result {
+        Ok((shell, json)) => {
+            qobject.as_mut().rust_mut().cached_shell = Some(shell);
+            qobject
+                .as_mut()
+                .set_shell_json(QString::from(json.as_str()));
+            None
+        }
+        Err(err_msg) => Some(err_msg),
+    };
+
+    match result {
+        AsyncActionState::Success { data } => {
+            let msg = data.outcome_label;
+            if let Some(err_msg) = snapshot_err {
+                let banner = if msg == "Repaired and verified" {
+                    "success"
+                } else {
+                    "failure"
+                };
+                let combined = format!("{msg} ({err_msg})");
+                apply_terminal_repair_progress_on_qobject(qobject.as_mut(), banner, &combined);
+                let qerr = QString::from(err_msg.as_str());
+                qobject.as_mut().set_status_message(qerr.clone());
+                qobject.as_mut().error_occurred(qerr);
+            } else {
+                qobject
+                    .as_mut()
+                    .set_status_message(QString::from(msg.as_str()));
+            }
+        }
+        AsyncActionState::Cancelled { message } => {
+            if let Some(err_msg) = snapshot_err {
+                let combined = format!("{message} ({err_msg})");
+                apply_terminal_repair_progress_on_qobject(qobject.as_mut(), "cancelled", &combined);
+                let qerr = QString::from(err_msg.as_str());
+                qobject.as_mut().set_status_message(qerr.clone());
+                qobject.as_mut().error_occurred(qerr);
+            } else {
+                qobject
+                    .as_mut()
+                    .set_status_message(QString::from(message.as_str()));
+            }
+        }
+        AsyncActionState::Failure { error } => {
+            let mut msg = format_safe_error(&error);
+            if let Some(err_msg) = snapshot_err {
+                msg = format!("{msg} (snapshot reload failed: {err_msg})");
+                apply_terminal_repair_progress_on_qobject(qobject.as_mut(), "failure", &msg);
+            }
+            let qmsg = QString::from(msg.as_str());
+            qobject.as_mut().set_approval_message(qmsg.clone());
+            qobject.as_mut().set_status_message(qmsg.clone());
+            qobject.as_mut().error_occurred(qmsg);
+        }
+        AsyncActionState::Idle | AsyncActionState::Loading { .. } => {
+            let had_snapshot_err = snapshot_err.is_some();
+            let msg =
+                snapshot_err.unwrap_or_else(|| "Repair ended without a final result.".to_owned());
+            if had_snapshot_err {
+                apply_terminal_repair_progress_on_qobject(qobject.as_mut(), "failure", &msg);
+            }
+            let qmsg = QString::from(msg.as_str());
+            qobject.as_mut().set_approval_message(qmsg.clone());
+            qobject.as_mut().set_status_message(qmsg.clone());
+            qobject.as_mut().error_occurred(qmsg);
+        }
+    }
+}
+
 async fn run_repair_background(
     qt_thread: cxx_qt::CxxQtThread<ffi::LinuxDoctorBridge>,
     playbook_id: String,
@@ -497,61 +621,8 @@ async fn run_repair_background(
         Err(err) => Err(format_safe_error(&err)),
     };
 
-    let _ = qt_thread.queue(move |mut qobject| {
-        let _ = qobject.rust().requests.begin_snapshot();
-        qobject.rust().requests.invalidate_finding();
-        qobject.rust().requests.invalidate_repair_review();
-        qobject.as_mut().rust_mut().active_repair_cancel = None;
-        qobject.as_mut().set_is_repairing(false);
-
-        let snapshot_err = match snapshot_result {
-            Ok((shell, json)) => {
-                qobject.as_mut().rust_mut().cached_shell = Some(shell);
-                qobject
-                    .as_mut()
-                    .set_shell_json(QString::from(json.as_str()));
-                None
-            }
-            Err(err_msg) => Some(err_msg),
-        };
-
-        match result {
-            AsyncActionState::Success { data } => {
-                let msg = data.outcome_label;
-                qobject
-                    .as_mut()
-                    .set_status_message(QString::from(msg.as_str()));
-                if let Some(err_msg) = snapshot_err {
-                    let qerr = QString::from(err_msg.as_str());
-                    qobject.as_mut().set_status_message(qerr.clone());
-                    qobject.as_mut().error_occurred(qerr);
-                }
-            }
-            AsyncActionState::Cancelled { message } => {
-                qobject
-                    .as_mut()
-                    .set_status_message(QString::from(message.as_str()));
-                if let Some(err_msg) = snapshot_err {
-                    let qerr = QString::from(err_msg.as_str());
-                    qobject.as_mut().error_occurred(qerr);
-                }
-            }
-            AsyncActionState::Failure { error } => {
-                let msg = format_safe_error(&error);
-                let qmsg = QString::from(msg.as_str());
-                qobject.as_mut().set_approval_message(qmsg.clone());
-                qobject.as_mut().set_status_message(qmsg.clone());
-                qobject.as_mut().error_occurred(qmsg);
-            }
-            AsyncActionState::Idle | AsyncActionState::Loading { .. } => {
-                let msg = snapshot_err
-                    .unwrap_or_else(|| "Repair ended without a final result.".to_owned());
-                let qmsg = QString::from(msg.as_str());
-                qobject.as_mut().set_approval_message(qmsg.clone());
-                qobject.as_mut().set_status_message(qmsg.clone());
-                qobject.as_mut().error_occurred(qmsg);
-            }
-        }
+    let _ = qt_thread.queue(move |qobject| {
+        apply_repair_completion_on_qobject(qobject, result, snapshot_result);
     });
 }
 
@@ -1073,7 +1144,9 @@ impl ffi::LinuxDoctorBridge {
         if !spawned {
             self.as_mut().rust_mut().active_repair_cancel = None;
             self.as_mut().set_is_repairing(false);
-            let msg = QString::from("Failed to dispatch repair execution to background worker.");
+            let err_text = "Failed to dispatch repair execution to background worker.";
+            apply_terminal_repair_progress_on_qobject(self.as_mut(), "failure", err_text);
+            let msg = QString::from(err_text);
             self.as_mut().set_approval_message(msg.clone());
             self.as_mut().set_status_message(msg.clone());
             self.as_mut().error_occurred(msg);
@@ -1570,6 +1643,66 @@ mod tests {
             parsed_progress["repair_progress"]["can_cancel"].as_bool(),
             Some(true)
         );
+    }
+
+    #[test]
+    fn terminal_repair_progress_dto_clears_cancel_replaces_loading_and_preserves_tx() {
+        use ld_app_service::{ProgressState, RepairProgressScreenDto, RepairTransactionDto};
+
+        let tx: RepairTransactionDto = serde_json::from_value(serde_json::json!({
+            "id": "tx-42",
+            "plan_id": "plan-1",
+            "playbook_id": "audio.restart_pipewire_user_service",
+            "risk": {
+                "label": "Low",
+                "icon": "info",
+                "requires_separate_step": false,
+                "requires_typed_confirmation": false
+            },
+            "state": "executing",
+            "outcome_label": "Running",
+            "created_at": 1_000,
+            "updated_at": 1_500,
+            "steps": [],
+            "audit_correlation_id": "corr-42",
+            "rollback_status": "Backup ready"
+        }))
+        .expect("sample RepairTransactionDto JSON should deserialize");
+        let existing = RepairProgressScreenDto {
+            active_transaction: Some(tx.clone()),
+            banner_status: "loading".to_owned(),
+            progress: ProgressState::Indeterminate {
+                label: "Preparing repair transaction…".to_owned(),
+            },
+            can_cancel: true,
+            backend_status: "Preparing repair transaction…".to_owned(),
+        };
+
+        let updated = terminal_repair_progress_dto(
+            Some(&existing),
+            "failure",
+            "Failed to dispatch repair execution to background worker.",
+        );
+        assert_eq!(updated.active_transaction, Some(tx));
+        assert_eq!(updated.banner_status, "failure");
+        assert!(!updated.can_cancel);
+        assert_eq!(
+            updated.backend_status,
+            "Failed to dispatch repair execution to background worker."
+        );
+        assert_eq!(
+            updated.progress,
+            ProgressState::Indeterminate {
+                label: "Failed to dispatch repair execution to background worker.".to_owned(),
+            }
+        );
+
+        let without_existing =
+            terminal_repair_progress_dto(None, "cancelled", "Cancelled by user.");
+        assert!(without_existing.active_transaction.is_none());
+        assert_eq!(without_existing.banner_status, "cancelled");
+        assert!(!without_existing.can_cancel);
+        assert_eq!(without_existing.backend_status, "Cancelled by user.");
     }
 
     #[test]

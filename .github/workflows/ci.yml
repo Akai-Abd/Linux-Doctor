@@ -121,7 +121,8 @@ jobs:
           DESKTOP_PATHS="$(dpkg-deb -c "${DESKTOP_DEB}" | awk '{ print $6 }')"
           for required_path in \
             "/usr/share/applications/org.linuxdoctor.Desktop.desktop" \
-            "/usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg"; do
+            "/usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg" \
+            "/usr/share/linux-doctor/playbooks/catalog/audio.restart_pipewire_user_service.yaml"; do
             if ! grep -Fxq ".${required_path}" <<< "${DESKTOP_PATHS}"; then
               echo "ERROR: Missing ${required_path} in ${DESKTOP_DEB}" >&2
               exit 1

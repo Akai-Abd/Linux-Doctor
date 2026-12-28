@@ -44,9 +44,18 @@ pub const SYSTEM_PLAYBOOKS_CATALOG_DIR: &str = "/usr/share/linux-doctor/playbook
 const MAX_TRUST_FILE_BYTES: u64 = 64 * 1024;
 const MAX_PLAYBOOK_FILE_BYTES: u64 = 128 * 1024;
 const MAX_CATALOG_PLAYBOOKS: usize = 128;
-/// Linux `x86_64` `O_NOFOLLOW` flag (prevents following symlinks on open).
+/// Linux `O_NOFOLLOW` flag (prevents following symlinks on open).
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const O_NOFOLLOW: i32 = 0o400_000;
-/// Linux `x86_64` `O_NONBLOCK` flag (prevents blocking if path is a FIFO before `is_file` check).
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64")
+)))]
+compile_error!("Unsupported target for O_NOFOLLOW constant");
+/// Linux `O_NONBLOCK` flag (prevents blocking if path is a FIFO before `is_file` check).
+/// Identical on Linux `x86_64` and `aarch64`.
 const O_NONBLOCK: i32 = 0o4000;
 const CORRELATION_ID: &str = "ld-app-service";
 
