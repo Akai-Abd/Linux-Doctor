@@ -34,7 +34,7 @@ authors = ["Abdurrahman"]
 
 [workspace.dependencies]
 async-trait = "0.1"
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "zeroize"] }
 ld-agent = { path = "crates/ld-agent" }
 ld-agent-client = { path = "crates/ld-agent-client" }
 ld-agent-protocol = { path = "crates/ld-agent-protocol" }
