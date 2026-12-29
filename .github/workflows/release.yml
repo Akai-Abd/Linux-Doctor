@@ -174,6 +174,17 @@ jobs:
           RUSTFLAGS="-D warnings -C link-arg=-fuse-ld=lld --remap-path-prefix=${GITHUB_WORKSPACE}=/build --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo" \
             cargo build --release --locked --target x86_64-unknown-linux-gnu --package privileged-agent --package ld-desktop --features ld-desktop/qt
 
+      - name: Verify playbook trust store and signatures
+        env:
+          ALLOW_UNSIGNED: ${{ inputs.allow_unsigned || 'false' }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ] && [ "${ALLOW_UNSIGNED}" = "true" ]; then
+            echo "allow_unsigned=true on workflow_dispatch; running non-strict playbook verification."
+            cargo run --locked -p ld-playbook-signer -- verify --catalog playbooks/catalog --trusted-keys playbooks/trusted-keys.json
+          else
+            cargo run --locked -p ld-playbook-signer -- verify --catalog playbooks/catalog --trusted-keys playbooks/trusted-keys.json --require-signed
+          fi
+
       - name: Package Ubuntu 24.04 amd64 Qt 6 split .deb packages
         env:
           VERSION: ${{ steps.version.outputs.value }}
@@ -181,6 +192,15 @@ jobs:
           DEB_ARCH: amd64
           OUT_DIR: dist
         run: ./scripts/build-deb-packages.sh
+
+      - name: Verify packaged trust store in desktop .deb
+        run: |
+          set -euo pipefail
+          DESKTOP_DEB="dist/linux-doctor-desktop_${DEB_VERSION}_amd64.deb"
+          if ! dpkg-deb -c "${DESKTOP_DEB}" | awk '{ print $6 }' | grep -Fxq "./usr/share/linux-doctor/trusted-keys.json"; then
+            echo "ERROR: Missing /usr/share/linux-doctor/trusted-keys.json in ${DESKTOP_DEB}" >&2
+            exit 1
+          fi
 
       - name: Generate and verify SHA256SUMS for Qt 6 .deb packages
         run: |

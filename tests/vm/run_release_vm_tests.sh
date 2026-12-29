@@ -458,6 +458,9 @@ test -f /usr/share/polkit-1/actions/org.linuxdoctor.agent.policy
 test -d /usr/share/linux-doctor/rules/catalog
 test -d /usr/share/linux-doctor/rules/schemas
 test -f /usr/share/linux-doctor/qml/Main.qml
+test -f /usr/share/linux-doctor/trusted-keys.json
+test "$(stat -c '%a' /usr/share/linux-doctor/trusted-keys.json)" = "644"
+test "$(stat -c '%u:%g' /usr/share/linux-doctor/trusted-keys.json)" = "0:0"
 test "$(stat -c '%a' /usr/share/applications/org.linuxdoctor.Desktop.desktop)" = "644"
 test "$(stat -c '%a' /usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg)" = "644"
 
@@ -760,6 +763,7 @@ test ! -e /usr/share/dbus-1/system-services/org.linuxdoctor.Agent1.service
 test ! -e /usr/share/polkit-1/actions/org.linuxdoctor.agent.policy
 test ! -e /usr/share/linux-doctor/rules
 test ! -e /usr/share/linux-doctor/qml
+test ! -e /usr/share/linux-doctor/trusted-keys.json
 test ! -e /usr/share/applications/org.linuxdoctor.Desktop.desktop
 test ! -e /usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg
 

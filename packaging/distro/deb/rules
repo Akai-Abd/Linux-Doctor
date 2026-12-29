@@ -32,6 +32,8 @@ override_dh_auto_install:
 	cp -r apps/desktop/qml/. debian/linux-doctor-desktop/usr/share/linux-doctor/qml/
 	mkdir -p debian/linux-doctor-desktop/usr/share/linux-doctor/playbooks
 	cp -r playbooks/catalog playbooks/schemas debian/linux-doctor-desktop/usr/share/linux-doctor/playbooks/
+	install -Dm0644 playbooks/trusted-keys.json \
+		debian/linux-doctor-desktop/usr/share/linux-doctor/trusted-keys.json
 	install -Dm0644 packaging/desktop/org.linuxdoctor.Desktop.desktop \
 		debian/linux-doctor-desktop/usr/share/applications/org.linuxdoctor.Desktop.desktop
 	install -Dm0644 packaging/icons/org.linuxdoctor.Desktop.svg \

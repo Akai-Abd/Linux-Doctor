@@ -100,6 +100,8 @@ jobs:
         run: cargo clippy --locked -p ld-desktop --features qt --all-targets -- -D warnings
       - name: Test (ld-desktop --features qt)
         run: cargo test --locked -p ld-desktop --features qt
+      - name: Verify playbook trust store and signed playbooks
+        run: cargo run --locked -p ld-playbook-signer -- verify --catalog playbooks/catalog --trusted-keys playbooks/trusted-keys.json
       - name: Build release binaries with Qt 6
         run: cargo build --release --locked --package privileged-agent --package ld-desktop --features ld-desktop/qt
       - name: Build split .deb packages
@@ -122,7 +124,8 @@ jobs:
           for required_path in \
             "/usr/share/applications/org.linuxdoctor.Desktop.desktop" \
             "/usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg" \
-            "/usr/share/linux-doctor/playbooks/catalog/audio.restart_pipewire_user_service.yaml"; do
+            "/usr/share/linux-doctor/playbooks/catalog/audio.restart_pipewire_user_service.yaml" \
+            "/usr/share/linux-doctor/trusted-keys.json"; do
             if ! grep -Fxq ".${required_path}" <<< "${DESKTOP_PATHS}"; then
               echo "ERROR: Missing ${required_path} in ${DESKTOP_DEB}" >&2
               exit 1
