@@ -644,11 +644,12 @@ mod tests {
         ResultStatus, ReviewStatus, ScanId, Severity, UnixMillis,
     };
     use ld_knowledge::offline_articles;
-    use ld_playbooks::Playbook;
+    use ld_playbooks::{Playbook, PlaybookSignature};
 
     use super::{
         BUNDLED_CATALOG_PLAYBOOKS, GUIDE_LINKS, RECOMMENDATIONS_DISCLAIMER,
-        RECOMMENDATIONS_ENGINE_MODE, UNSIGNED_PLAYBOOK_EXECUTION_STATUS, build_recommendations,
+        RECOMMENDATIONS_ENGINE_MODE, SIGNED_PLAYBOOK_EXECUTION_STATUS,
+        UNSIGNED_PLAYBOOK_EXECUTION_STATUS, build_recommendations, match_playbooks,
     };
     use crate::dto::{RecommendationCompatibility, RecommendationTargetKind};
 
@@ -934,16 +935,23 @@ mod tests {
                 .iter()
                 .any(|article| article.id == "kb.audio.pipewire_inactive")
         );
+        let parsed = Playbook::from_yaml(BUNDLED_CATALOG_PLAYBOOKS[0])
+            .expect("bundled pipewire catalog playbook should parse");
+        assert_eq!(parsed.id, "audio.restart_pipewire_user_service");
+        let expected_signed = parsed.signature.is_some();
+
         let pb = finding_bundle
             .playbooks
             .iter()
             .find(|pb| pb.id == "audio.restart_pipewire_user_service")
             .expect("expected pipewire playbook on finding");
-        assert!(!pb.is_signed);
-        assert_eq!(
-            pb.execution_status_label,
+        assert_eq!(pb.is_signed, expected_signed);
+        let expected_status_label = if expected_signed {
+            SIGNED_PLAYBOOK_EXECUTION_STATUS
+        } else {
             UNSIGNED_PLAYBOOK_EXECUTION_STATUS
-        );
+        };
+        assert_eq!(pb.execution_status_label, expected_status_label);
         assert_eq!(pb.compatibility, RecommendationCompatibility::Compatible);
         assert_eq!(pb.risk.label, "Low");
         assert_eq!(
@@ -975,6 +983,52 @@ mod tests {
                 .limitations
                 .iter()
                 .any(|note| note.contains("correlation does not prove causation"))
+        );
+    }
+
+    #[test]
+    fn match_playbooks_labels_signed_and_unsigned_metadata_honestly() {
+        let base = Playbook::from_yaml(BUNDLED_CATALOG_PLAYBOOKS[0])
+            .expect("bundled pipewire catalog playbook should parse");
+        let rule_set = BTreeSet::from(["audio.pipewire.user_service_inactive"]);
+        let declared_remediation_ids = BTreeSet::new();
+        let os = make_os("ubuntu", "x86_64", InitSystem::Systemd);
+
+        let mut unsigned = base.clone();
+        unsigned.signature = None;
+        let unsigned_matched = match_playbooks(
+            &[unsigned],
+            None,
+            &rule_set,
+            &declared_remediation_ids,
+            Some(&os),
+        );
+        assert_eq!(unsigned_matched.len(), 1);
+        assert!(!unsigned_matched[0].is_signed);
+        assert_eq!(
+            unsigned_matched[0].execution_status_label,
+            UNSIGNED_PLAYBOOK_EXECUTION_STATUS
+        );
+
+        let mut signed = base;
+        signed.signature = Some(PlaybookSignature {
+            key_id: "release-test-key".to_owned(),
+            algorithm: "ed25519".to_owned(),
+            signature_hex: "00".repeat(64),
+            signed_at: UnixMillis(1_700_000_000_000),
+        });
+        let signed_matched = match_playbooks(
+            &[signed],
+            None,
+            &rule_set,
+            &declared_remediation_ids,
+            Some(&os),
+        );
+        assert_eq!(signed_matched.len(), 1);
+        assert!(signed_matched[0].is_signed);
+        assert_eq!(
+            signed_matched[0].execution_status_label,
+            SIGNED_PLAYBOOK_EXECUTION_STATUS
         );
     }
 
