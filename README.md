@@ -241,14 +241,14 @@ cargo test --locked -p ld-desktop --features qt
 
 ```bash
 cargo build --release --locked --package privileged-agent --package ld-desktop --features ld-desktop/qt
-VERSION=0.1.1 ./scripts/build-deb-packages.sh
-# Output: dist/deb/linux-doctor_0.1.1_amd64.deb
+VERSION=0.1.2 ./scripts/build-deb-packages.sh
+# Output: dist/deb/linux-doctor_0.1.2_amd64.deb
 ```
 
 ### Build Portable Release Bundles
 
 ```bash
-VERSION=0.1.1 ./scripts/build-release-bundles.sh
+VERSION=0.1.2 ./scripts/build-release-bundles.sh
 ```
 
 ---

@@ -1,3 +1,14 @@
+linux-doctor (0.1.2-1) unstable; urgency=medium
+
+  * Align workspace version to 0.1.2 ahead of the v0.1.2 release tag.
+  * Include security, trust-store, rollback, audit-anchor (migration 0004),
+    redaction, FIFO, symlink-containment, probe-env, and privileged-agent
+    boundary hardening fixes.
+  * Include desktop dashboard UX, backend data-wiring, and collector fixes,
+    plus playbook/trust-store bundling in portable desktop tarballs.
+
+ -- Abdurrahman <maintainers@linuxdoctor.invalid>  Wed, 30 Dec 2026 01:34:12 +0530
+
 linux-doctor (0.1.0-3) unstable; urgency=medium
 
   * Consolidate linux-doctor-agent and linux-doctor-desktop into a single

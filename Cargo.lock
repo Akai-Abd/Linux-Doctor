@@ -626,7 +626,7 @@ dependencies = [
 
 [[package]]
 name = "ld-agent"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ld-agent-client",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "ld-agent-client"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ld-agent-protocol",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "ld-agent-protocol"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "ld-domain",
  "serde",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "ld-app-service"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ed25519-dalek",
@@ -697,7 +697,7 @@ dependencies = [
 
 [[package]]
 name = "ld-backup"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "ld-config",
  "ld-domain",
@@ -710,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "ld-capabilities"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "ld-domain",
  "ld-platform",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "ld-collectors"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ld-config",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "ld-config"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "ld-domain",
  "regex",
@@ -743,7 +743,7 @@ dependencies = [
 
 [[package]]
 name = "ld-contracts"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ld-domain",
@@ -753,7 +753,7 @@ dependencies = [
 
 [[package]]
 name = "ld-desktop"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "cxx",
  "cxx-qt",
@@ -768,7 +768,7 @@ dependencies = [
 
 [[package]]
 name = "ld-diagnostics"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ld-collectors",
@@ -781,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "ld-domain"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -790,7 +790,7 @@ dependencies = [
 
 [[package]]
 name = "ld-knowledge"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ed25519-dalek",
@@ -807,7 +807,7 @@ dependencies = [
 
 [[package]]
 name = "ld-operation-registry"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ld-agent-protocol",
@@ -824,7 +824,7 @@ dependencies = [
 
 [[package]]
 name = "ld-platform"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ld-domain",
@@ -835,7 +835,7 @@ dependencies = [
 
 [[package]]
 name = "ld-playbook-signer"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "ed25519-dalek",
  "ld-app-service",
@@ -848,7 +848,7 @@ dependencies = [
 
 [[package]]
 name = "ld-playbooks"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "ed25519-dalek",
  "ld-agent-protocol",
@@ -861,7 +861,7 @@ dependencies = [
 
 [[package]]
 name = "ld-repair"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ld-agent-client",
@@ -881,7 +881,7 @@ dependencies = [
 
 [[package]]
 name = "ld-reporting"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "ld-config",
  "ld-domain",
@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "ld-rules"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ld-domain",
@@ -903,7 +903,7 @@ dependencies = [
 
 [[package]]
 name = "ld-storage"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "async-trait",
  "ld-config",
@@ -1017,7 +1017,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "privileged-agent"
-version = "0.1.0"
+version = "0.1.2"
 dependencies = [
  "ld-agent",
  "ld-backup",
