@@ -5,11 +5,13 @@ import "../components"
 
 ScrollView {
     id: page
+    property var theme: null
     property var viewModel: ({})
     property bool isScanning: false
     readonly property bool scanActive: page.isScanning || Boolean(page.viewModel.can_cancel)
     property var selectedCategories: []
     property bool categoriesInitialized: false
+    readonly property bool hasSelectedCategory: page.selectedCategories.length > 0
     signal startScanClicked(var categories)
     signal cancelScanClicked()
 
@@ -43,36 +45,103 @@ ScrollView {
         width: page.availableWidth
         spacing: 16
 
-        Label { text: qsTr("Diagnostics"); font.pixelSize: 24; font.bold: true; Accessible.role: Accessible.Heading; Accessible.name: qsTr("Diagnostics") }
+        Label {
+            text: qsTr("Diagnostics")
+            font.pixelSize: 22
+            font.bold: true
+            color: page.theme ? page.theme.textPrimary : palette.windowText
+            Accessible.role: Accessible.Heading
+            Accessible.name: qsTr("Diagnostics")
+        }
 
-        CategoryGrid {
+        Frame {
             Layout.fillWidth: true
-            categories: page.viewModel.available_categories || []
-            selectedCategories: page.selectedCategories
-            onCategoryToggled: function(category, enabled) { page.updateCategory(category, enabled) }
+            padding: 14
+            background: Rectangle {
+                color: page.theme ? page.theme.bgCard : palette.base
+                border.color: page.theme ? page.theme.border : palette.mid
+                border.width: 1
+                radius: page.theme ? page.theme.radiusMd : 8
+            }
+            contentItem: ColumnLayout {
+                spacing: 8
+                Label {
+                    text: qsTr("SCAN CATEGORIES")
+                    font.pixelSize: 11
+                    font.bold: true
+                    font.letterSpacing: 0.6
+                    color: page.theme ? page.theme.textMuted : palette.windowText
+                }
+                CategoryGrid {
+                    Layout.fillWidth: true
+                    theme: page.theme
+                    categories: page.viewModel.available_categories || []
+                    selectedCategories: page.selectedCategories
+                    onCategoryToggled: function(category, enabled) { page.updateCategory(category, enabled) }
+                }
+                Label {
+                    visible: page.categoriesInitialized && !page.hasSelectedCategory
+                    text: qsTr("Select at least one category to run a diagnostic scan.")
+                    font.pixelSize: 12
+                    color: page.theme ? page.theme.warningText : palette.windowText
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+            }
         }
 
         ScanControls {
+            theme: page.theme
             isScanning: page.scanActive
             canCancel: page.scanActive
+            canStart: !page.categoriesInitialized || page.hasSelectedCategory
             onStartRequested: page.startScanClicked(page.selectedCategories)
             onCancelRequested: page.cancelScanClicked()
         }
 
         ScanProgress {
             Layout.fillWidth: true
+            theme: page.theme
             running: page.scanActive
             progress: page.isScanning
                 ? ({ mode: "indeterminate", label: qsTr("Running diagnostic scan…") })
                 : (page.viewModel.progress || ({ mode: "indeterminate", label: "Ready" }))
         }
 
-        Label { text: qsTr("Scan history"); font.bold: true }
-        Repeater {
-            model: page.viewModel.scan_history || []
-            Frame {
-                Layout.fillWidth: true
-                contentItem: Label { text: qsTr("%1 • Findings: %2 • Errors: %3").arg(modelData.status_label || "").arg(modelData.findings_total || 0).arg(modelData.errors_total || 0) }
+        ColumnLayout {
+            Layout.fillWidth: true
+            spacing: 8
+            Label {
+                text: qsTr("SCAN HISTORY")
+                font.pixelSize: 11
+                font.bold: true
+                font.letterSpacing: 0.6
+                color: page.theme ? page.theme.textMuted : palette.windowText
+            }
+            Label {
+                visible: !(page.viewModel.scan_history && page.viewModel.scan_history.length > 0)
+                text: qsTr("No scans recorded yet.")
+                font.pixelSize: 12
+                color: page.theme ? page.theme.textMuted : palette.windowText
+            }
+            Repeater {
+                model: page.viewModel.scan_history || []
+                Frame {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    padding: 12
+                    background: Rectangle {
+                        color: page.theme ? page.theme.bgCard : palette.base
+                        border.color: page.theme ? page.theme.border : palette.mid
+                        border.width: 1
+                        radius: page.theme ? page.theme.radiusMd : 8
+                    }
+                    contentItem: Label {
+                        text: qsTr("%1 • Findings: %2 • Errors: %3").arg(modelData.status_label || "").arg(modelData.findings_total || 0).arg(modelData.errors_total || 0)
+                        font.pixelSize: 13
+                        color: page.theme ? page.theme.textPrimary : palette.windowText
+                    }
+                }
             }
         }
     }

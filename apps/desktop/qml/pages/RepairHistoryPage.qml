@@ -5,6 +5,7 @@ import "../components"
 
 ScrollView {
     id: page
+    property var theme: null
     property var viewModel: ({})
 
     Accessible.role: Accessible.Pane
@@ -13,28 +14,77 @@ ScrollView {
 
     ColumnLayout {
         width: page.availableWidth
-        spacing: 12
+        spacing: 14
 
-        Label { text: qsTr("Repair history"); font.pixelSize: 24; font.bold: true; Accessible.role: Accessible.Heading; Accessible.name: qsTr("Repair history") }
-        Label { text: page.viewModel.notice || ""; wrapMode: Text.WordWrap; Layout.fillWidth: true }
+        Label {
+            text: qsTr("Repair history")
+            font.pixelSize: 22
+            font.bold: true
+            color: page.theme ? page.theme.textPrimary : palette.windowText
+            Accessible.role: Accessible.Heading
+            Accessible.name: qsTr("Repair history")
+        }
+        Frame {
+            visible: Boolean(page.viewModel.notice)
+            Layout.fillWidth: true
+            padding: 10
+            background: Rectangle {
+                color: page.theme ? page.theme.bgSubtle : palette.alternateBase
+                border.color: page.theme ? page.theme.border : palette.mid
+                border.width: 1
+                radius: page.theme ? page.theme.radiusSm : 6
+            }
+            contentItem: Label {
+                text: page.viewModel.notice || ""
+                font.pixelSize: 12
+                color: page.theme ? page.theme.textMuted : palette.windowText
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+        }
 
         Label {
             visible: !page.viewModel.transactions || page.viewModel.transactions.length === 0
             text: qsTr("No repair transactions recorded.")
+            color: page.theme ? page.theme.textMuted : palette.windowText
         }
 
         Repeater {
             model: page.viewModel.transactions || []
             Frame {
+                required property var modelData
                 Layout.fillWidth: true
+                padding: 14
+                background: Rectangle {
+                    color: page.theme ? page.theme.bgCard : palette.base
+                    border.color: page.theme ? page.theme.border : palette.mid
+                    border.width: 1
+                    radius: page.theme ? page.theme.radiusMd : 8
+                }
                 contentItem: ColumnLayout {
+                    spacing: 4
                     RiskBadge {
+                        theme: page.theme
                         labelText: (modelData.risk && modelData.risk.label) ? modelData.risk.label : qsTr("Unavailable")
                         iconToken: (modelData.risk && modelData.risk.icon) ? modelData.risk.icon : "info-circle"
                     }
-                    Label { text: qsTr("%1 • %2").arg(modelData.playbook_id || qsTr("Unavailable")).arg(modelData.outcome_label || qsTr("Unknown")); font.bold: true }
-                    Label { text: modelData.rollback_status || "" }
-                    Label { text: qsTr("Correlation ID: %1").arg(modelData.audit_correlation_id || "") }
+                    Label {
+                        text: qsTr("%1 • %2").arg(modelData.playbook_id || qsTr("Unavailable")).arg(modelData.outcome_label || qsTr("Unknown"))
+                        font.bold: true
+                        font.pixelSize: 13
+                        color: page.theme ? page.theme.textPrimary : palette.windowText
+                    }
+                    Label {
+                        text: modelData.rollback_status || ""
+                        font.pixelSize: 12
+                        color: page.theme ? page.theme.textMuted : palette.windowText
+                    }
+                    Label {
+                        text: qsTr("Correlation ID: %1").arg(modelData.audit_correlation_id || "")
+                        font.pixelSize: 12
+                        font.family: "monospace"
+                        color: page.theme ? page.theme.textMuted : palette.windowText
+                    }
                 }
             }
         }

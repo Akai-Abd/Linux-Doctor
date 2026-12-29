@@ -775,10 +775,19 @@ fn qml_feedback_wiring_non_eager_nav_and_mnemonic_escaping() {
         header_bar.contains("Layout.preferredWidth: 320"),
         "HeaderBar.qml must widen GlobalSearch to 320px"
     );
+    assert!(
+        header_bar.contains("AppIcon"),
+        "HeaderBar.qml must render AppIcon"
+    );
+    assert!(
+        header_bar.contains("unreadCount: bar.unreadCount"),
+        "HeaderBar.qml must forward unreadCount to NotificationButton"
+    );
 
     let scan_controls = fs::read_to_string(qml_root.join("components/ScanControls.qml")).unwrap();
     assert!(scan_controls.contains("property bool isScanning: false"));
     assert!(scan_controls.contains("enabled: !controls.isScanning"));
+    assert!(scan_controls.contains("property bool canStart: true"));
 
     let overview_page = fs::read_to_string(qml_root.join("pages/OverviewPage.qml")).unwrap();
     assert!(overview_page.contains("property bool isScanning: false"));
@@ -787,6 +796,10 @@ fn qml_feedback_wiring_non_eager_nav_and_mnemonic_escaping() {
     let diagnostics_page = fs::read_to_string(qml_root.join("pages/DiagnosticsPage.qml")).unwrap();
     assert!(diagnostics_page.contains("property bool isScanning: false"));
     assert!(diagnostics_page.contains("readonly property bool scanActive:"));
+    assert!(
+        diagnostics_page
+            .contains("canStart: !page.categoriesInitialized || page.hasSelectedCategory")
+    );
 
     let reports_page = fs::read_to_string(qml_root.join("pages/ReportsPage.qml")).unwrap();
     assert!(reports_page.contains("property var reportPreview"));

@@ -5,6 +5,7 @@ import "../components"
 
 ScrollView {
     id: page
+    property var theme: null
     property var viewModel: ({})
     property bool isRepairing: false
     signal cancelRepairClicked()
@@ -48,10 +49,18 @@ ScrollView {
         width: page.availableWidth
         spacing: 14
 
-        Label { text: qsTr("Repair progress"); font.pixelSize: 24; font.bold: true; Accessible.role: Accessible.Heading; Accessible.name: qsTr("Repair progress") }
+        Label {
+            text: qsTr("Repair progress")
+            font.pixelSize: 22
+            font.bold: true
+            color: page.theme ? page.theme.textPrimary : palette.windowText
+            Accessible.role: Accessible.Heading
+            Accessible.name: qsTr("Repair progress")
+        }
 
         AsyncStateBanner {
             Layout.fillWidth: true
+            theme: page.theme
             status: page.derivedBannerStatus()
             progress: page.viewModel.progress || ({ mode: "indeterminate", label: "" })
             message: page.viewModel.backend_status || ""
@@ -67,11 +76,13 @@ ScrollView {
 
         TransactionTimeline {
             Layout.fillWidth: true
+            theme: page.theme
             transaction: page.viewModel.active_transaction || ({})
         }
 
         VerificationSummary {
             Layout.fillWidth: true
+            theme: page.theme
             outcomeLabel: (page.viewModel.active_transaction && page.viewModel.active_transaction.outcome_label) ? page.viewModel.active_transaction.outcome_label : qsTr("Unavailable")
             rollbackStatus: (page.viewModel.active_transaction && page.viewModel.active_transaction.rollback_status) ? page.viewModel.active_transaction.rollback_status : qsTr("No backup recorded")
         }

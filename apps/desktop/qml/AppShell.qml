@@ -28,6 +28,22 @@ FocusScope {
     signal dismissErrorRequested()
     signal clearSearchResultsRequested()
 
+    Theme {
+        id: uiTheme
+    }
+
+    function unreadNotificationsCount() {
+        var ov = shell.shellViewModel && shell.shellViewModel.overview ? shell.shellViewModel.overview : null
+        var list = (ov && Array.isArray(ov.recent_activity)) ? ov.recent_activity : []
+        var count = 0
+        for (var i = 0; i < list.length; i++) {
+            if (list[i] && list[i].is_read === false) {
+                count += 1
+            }
+        }
+        return count
+    }
+
     Accessible.role: Accessible.Pane
     Accessible.name: qsTr("Application shell")
     Accessible.description: qsTr("Main navigation, header toolbar, and active diagnostic screen")
@@ -62,13 +78,21 @@ FocusScope {
         }
     }
 
+    Rectangle {
+        anchors.fill: parent
+        color: uiTheme.bgContent
+        z: -1
+    }
+
     ColumnLayout {
         anchors.fill: parent
         spacing: 0
 
         HeaderBar {
             Layout.fillWidth: true
+            theme: uiTheme
             searchQuery: shell.searchQuery
+            unreadCount: shell.unreadNotificationsCount()
             onSearchTextChanged: function(query) { shell.searchQuery = query }
             onNotificationsClicked: shell.navigateRequested("overview")
             onSettingsClicked: shell.navigateRequested("settings")
@@ -80,16 +104,17 @@ FocusScope {
             Layout.leftMargin: 12
             Layout.rightMargin: 12
             Layout.topMargin: 8
+            padding: 10
 
             Accessible.role: Accessible.AlertMessage
             Accessible.name: qsTr("Error notification")
             Accessible.description: shell.errorMessage
 
             background: Rectangle {
-                color: palette.window
-                border.color: "#d9534f"
-                border.width: 2
-                radius: 4
+                color: uiTheme.errorBg
+                border.color: uiTheme.errorBorder
+                border.width: 1
+                radius: uiTheme.radiusSm
             }
 
             contentItem: RowLayout {
@@ -99,6 +124,7 @@ FocusScope {
                     text: qsTr("Error: %1").arg(shell.errorMessage)
                     wrapMode: Text.WordWrap
                     font.bold: true
+                    color: uiTheme.errorText
                     Layout.fillWidth: true
                     Accessible.role: Accessible.StaticText
                     Accessible.name: qsTr("Error: %1").arg(shell.errorMessage)
@@ -120,6 +146,14 @@ FocusScope {
             Layout.rightMargin: 12
             Layout.topMargin: 8
             Layout.maximumHeight: 240
+            padding: 12
+
+            background: Rectangle {
+                color: uiTheme.bgCard
+                border.color: uiTheme.border
+                border.width: 1
+                radius: uiTheme.radiusMd
+            }
 
             Accessible.role: Accessible.List
             Accessible.name: qsTr("Offline knowledge search results")
@@ -134,6 +168,7 @@ FocusScope {
                     Label {
                         text: qsTr("Offline search (%1 match(es))").arg(shell.searchResults.total_matches || 0)
                         font.bold: true
+                        color: uiTheme.textPrimary
                         Layout.fillWidth: true
                         Accessible.role: Accessible.Heading
                         Accessible.name: text
@@ -155,7 +190,7 @@ FocusScope {
                     text: shell.searchResults.limitation_note || ""
                     wrapMode: Text.WordWrap
                     font.pixelSize: 12
-                    opacity: 0.8
+                    color: uiTheme.textMuted
                     Layout.fillWidth: true
                 }
 
@@ -163,6 +198,7 @@ FocusScope {
                     visible: (shell.searchResults.results || []).length === 0
                     text: qsTr("No offline knowledge matches found for this query.")
                     wrapMode: Text.WordWrap
+                    color: uiTheme.textMuted
                     Layout.fillWidth: true
                 }
 
@@ -190,6 +226,7 @@ FocusScope {
                                 Label {
                                     text: resultItem.modelData.title || qsTr("Untitled entry")
                                     font.bold: true
+                                    color: uiTheme.textPrimary
                                     wrapMode: Text.WordWrap
                                     Layout.fillWidth: true
                                 }
@@ -200,7 +237,7 @@ FocusScope {
                                         .arg(resultItem.modelData.review_status_label || qsTr("Unverified"))
                                         .arg(resultItem.modelData.match_count || 0)
                                     font.pixelSize: 12
-                                    opacity: 0.8
+                                    color: uiTheme.textMuted
                                     wrapMode: Text.WordWrap
                                     Layout.fillWidth: true
                                 }
@@ -208,6 +245,7 @@ FocusScope {
                                 Label {
                                     visible: Boolean(resultItem.modelData.summary)
                                     text: resultItem.modelData.summary || ""
+                                    color: uiTheme.textPrimary
                                     wrapMode: Text.WordWrap
                                     Layout.fillWidth: true
                                 }
@@ -217,14 +255,14 @@ FocusScope {
                                     text: qsTr("Warning: %1").arg(resultItem.modelData.risk_notice || "")
                                     wrapMode: Text.WordWrap
                                     font.bold: true
+                                    color: uiTheme.warningText
                                     Layout.fillWidth: true
                                 }
 
                                 Rectangle {
                                     Layout.fillWidth: true
                                     Layout.preferredHeight: 1
-                                    color: palette.mid
-                                    opacity: 0.5
+                                    color: uiTheme.border
                                 }
                             }
                         }
@@ -241,6 +279,7 @@ FocusScope {
             NavigationRail {
                 Layout.preferredWidth: 220
                 Layout.fillHeight: true
+                theme: uiTheme
                 currentPage: shell.currentPage
                 items: shell.shellViewModel.navigation || []
                 onPageSelected: function(pageId) { shell.navigateRequested(pageId) }
@@ -265,7 +304,20 @@ FocusScope {
 
         Frame {
             Layout.fillWidth: true
-            padding: 6
+            padding: 8
+            leftPadding: 14
+            rightPadding: 14
+
+            background: Rectangle {
+                color: uiTheme.bgSidebar
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.top: parent.top
+                    height: 1
+                    color: uiTheme.border
+                }
+            }
 
             Accessible.role: Accessible.StatusBar
             Accessible.name: qsTr("Application status")
@@ -286,6 +338,8 @@ FocusScope {
                 Label {
                     text: shell.statusMessage || qsTr("Ready")
                     elide: Text.ElideRight
+                    font.pixelSize: 12
+                    color: uiTheme.textMuted
                     Layout.fillWidth: true
                     Accessible.role: Accessible.StaticText
                     Accessible.name: qsTr("Status: %1").arg(shell.statusMessage || qsTr("Ready"))
@@ -313,6 +367,7 @@ FocusScope {
     Component {
         id: overviewPageComponent
         OverviewPage {
+            theme: uiTheme
             viewModel: shell.shellViewModel.overview || ({})
             isScanning: shell.isScanning
             onRunScanClicked: shell.runScanRequested([])
@@ -322,6 +377,7 @@ FocusScope {
     Component {
         id: diagnosticsPageComponent
         DiagnosticsPage {
+            theme: uiTheme
             viewModel: shell.shellViewModel.diagnostics || ({})
             isScanning: shell.isScanning
             onStartScanClicked: function(cats) { shell.runScanRequested(cats) }
@@ -331,45 +387,47 @@ FocusScope {
     Component {
         id: findingDetailPageComponent
         FindingDetailPage {
+            theme: uiTheme
             viewModel: shell.shellViewModel.finding_detail || ({})
             onReviewRepairClicked: function(playbookId) { shell.reviewRepairRequested(playbookId) }
         }
     }
     Component {
         id: hardwarePageComponent
-        HardwarePage { viewModel: shell.shellViewModel.hardware || ({}) }
+        HardwarePage { theme: uiTheme; viewModel: shell.shellViewModel.hardware || ({}) }
     }
     Component {
         id: cpuMemoryPageComponent
-        CpuMemoryPage { viewModel: shell.shellViewModel.cpu_memory || ({}) }
+        CpuMemoryPage { theme: uiTheme; viewModel: shell.shellViewModel.cpu_memory || ({}) }
     }
     Component {
         id: gpuDisplayPageComponent
-        GpuDisplayPage { viewModel: shell.shellViewModel.gpu_display || ({}) }
+        GpuDisplayPage { theme: uiTheme; viewModel: shell.shellViewModel.gpu_display || ({}) }
     }
     Component {
         id: audioPageComponent
-        AudioPage { viewModel: shell.shellViewModel.audio || ({}) }
+        AudioPage { theme: uiTheme; viewModel: shell.shellViewModel.audio || ({}) }
     }
     Component {
         id: storagePageComponent
-        StoragePage { viewModel: shell.shellViewModel.storage || ({}) }
+        StoragePage { theme: uiTheme; viewModel: shell.shellViewModel.storage || ({}) }
     }
     Component {
         id: networkPageComponent
-        NetworkPage { viewModel: shell.shellViewModel.network || ({}) }
+        NetworkPage { theme: uiTheme; viewModel: shell.shellViewModel.network || ({}) }
     }
     Component {
         id: packagesPageComponent
-        PackagesPage { viewModel: shell.shellViewModel.packages || ({}) }
+        PackagesPage { theme: uiTheme; viewModel: shell.shellViewModel.packages || ({}) }
     }
     Component {
         id: bootKernelPageComponent
-        BootKernelPage { viewModel: shell.shellViewModel.boot_kernel || ({}) }
+        BootKernelPage { theme: uiTheme; viewModel: shell.shellViewModel.boot_kernel || ({}) }
     }
     Component {
         id: repairReviewPageComponent
         RepairReviewPage {
+            theme: uiTheme
             viewModel: shell.shellViewModel.repair_review || ({})
             approvalMessage: shell.approvalMessage
             onProceedToProgress: function(acknowledged, typedPhrase) { shell.repairApprovalSubmitted(acknowledged, typedPhrase) }
@@ -378,6 +436,7 @@ FocusScope {
     Component {
         id: repairProgressPageComponent
         RepairProgressPage {
+            theme: uiTheme
             viewModel: shell.shellViewModel.repair_progress || ({})
             isRepairing: shell.isRepairing
             onCancelRepairClicked: shell.cancelRepairRequested()
@@ -385,11 +444,12 @@ FocusScope {
     }
     Component {
         id: repairHistoryPageComponent
-        RepairHistoryPage { viewModel: shell.shellViewModel.repair_history || ({}) }
+        RepairHistoryPage { theme: uiTheme; viewModel: shell.shellViewModel.repair_history || ({}) }
     }
     Component {
         id: reportsPageComponent
         ReportsPage {
+            theme: uiTheme
             viewModel: shell.shellViewModel.reports || ({})
             reportPreview: shell.reportPreview
             onExportClicked: shell.exportReportRequested()
@@ -397,6 +457,6 @@ FocusScope {
     }
     Component {
         id: settingsPageComponent
-        SettingsPage { viewModel: shell.shellViewModel.settings || ({}) }
+        SettingsPage { theme: uiTheme; viewModel: shell.shellViewModel.settings || ({}) }
     }
 }

@@ -10,6 +10,7 @@ ApplicationWindow {
     minimumWidth: 960
     minimumHeight: 640
     title: qsTr("Linux Doctor")
+    color: palette.window
 
     function parseJsonObject(rawJson) {
         if (!rawJson || typeof rawJson !== "string") {

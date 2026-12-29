@@ -5,6 +5,7 @@ import "../components"
 
 ScrollView {
     id: page
+    property var theme: null
     property var viewModel: ({})
     signal reviewRepairClicked(string playbookId)
 
@@ -18,22 +19,26 @@ ScrollView {
 
         FindingHeader {
             Layout.fillWidth: true
+            theme: page.theme
             headerDto: page.viewModel.header || ({})
         }
 
         ExplanationPanel {
             Layout.fillWidth: true
+            theme: page.theme
             explanation: page.viewModel.explanation || ""
             limitations: page.viewModel.limitations || []
         }
 
         EvidenceTable {
             Layout.fillWidth: true
+            theme: page.theme
             evidence: page.viewModel.evidence || []
         }
 
         RepairOptionList {
             Layout.fillWidth: true
+            theme: page.theme
             remediationIds: page.viewModel.remediation_ids || []
             availabilityNote: page.viewModel.repair_availability_note || ""
             onReviewRequested: function(pbId) { page.reviewRepairClicked(pbId) }
