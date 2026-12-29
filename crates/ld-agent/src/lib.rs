@@ -55,6 +55,10 @@ const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_JOURNAL_LINE_BYTES: u64 = 16 * 1024;
 /// Maximum journal entries loaded into memory.
 const MAX_JOURNAL_ENTRIES: usize = 10_000;
+/// Entry count threshold at which completed journal entries are compacted.
+const JOURNAL_COMPACT_THRESHOLD_ENTRIES: usize = 2_000;
+/// Number of most recent entries from completed transactions retained during compaction.
+const JOURNAL_RETAIN_TERMINAL_ENTRIES: usize = 500;
 
 /// Static metadata describing a compiled, allowlisted privileged operation (`ADR-003`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,7 +213,7 @@ impl AgentCore {
         }
 
         ensure_private_journal(&journal_path)?;
-        let mut journal = load_journal(&journal_path)?;
+        let (mut journal, torn_tail_quarantined) = load_journal(&journal_path)?;
         let now = now_unix_millis();
 
         let mut latest_by_step: Vec<((String, String), JournalEntry)> = Vec::new();
@@ -238,6 +242,27 @@ impl AgentCore {
         }
         journal.extend(recovered);
 
+        if journal.len() >= JOURNAL_COMPACT_THRESHOLD_ENTRIES {
+            let compacted = compact_journal_entries(&journal, JOURNAL_RETAIN_TERMINAL_ENTRIES);
+            if compacted.len() < journal.len() {
+                rewrite_journal_atomic(&journal_path, &compacted)?;
+                journal = compacted;
+            }
+        }
+
+        let mut audit = VecDeque::with_capacity(MAX_AUDIT_EVENTS.min(128));
+        if torn_tail_quarantined {
+            push_audit(
+                &mut audit,
+                make_audit_event(
+                    "ld-agent",
+                    "journal.torn_tail_quarantined",
+                    None,
+                    "quarantined",
+                ),
+            );
+        }
+
         Ok(Self {
             authorizer,
             registry: Arc::new(registry),
@@ -248,7 +273,7 @@ impl AgentCore {
                 journal_path,
                 journal,
                 tokens: HashMap::new(),
-                audit: VecDeque::with_capacity(MAX_AUDIT_EVENTS.min(128)),
+                audit,
             })),
         })
     }
@@ -1036,6 +1061,14 @@ impl AgentCore {
         }
         append_journal_entry(&guard.journal_path, &entry)?;
         guard.journal.push(entry);
+        if guard.journal.len() >= JOURNAL_COMPACT_THRESHOLD_ENTRIES {
+            let compacted =
+                compact_journal_entries(&guard.journal, JOURNAL_RETAIN_TERMINAL_ENTRIES);
+            if compacted.len() < guard.journal.len() {
+                rewrite_journal_atomic(&guard.journal_path, &compacted)?;
+                guard.journal = compacted;
+            }
+        }
         Ok(())
     }
 
@@ -1596,7 +1629,158 @@ fn verify_regular_file_fd(file: &File) -> Result<(), AppError> {
     Ok(())
 }
 
-fn load_journal(path: &Path) -> Result<Vec<JournalEntry>, AppError> {
+fn compact_journal_entries(entries: &[JournalEntry], retain_terminal: usize) -> Vec<JournalEntry> {
+    let mut latest_state_by_step: HashMap<(&str, &str), &str> = HashMap::new();
+    for entry in entries {
+        latest_state_by_step.insert(
+            (entry.transaction_id.as_str(), entry.step_id.as_str()),
+            entry.state.as_str(),
+        );
+    }
+
+    let active_txs: HashSet<&str> = latest_state_by_step
+        .into_iter()
+        .filter_map(|((tx_id, _), state)| {
+            matches!(state, "executing" | "needs_recovery").then_some(tx_id)
+        })
+        .collect();
+
+    let total_terminal = entries
+        .iter()
+        .filter(|entry| !active_txs.contains(entry.transaction_id.as_str()))
+        .count();
+    let mut terminal_to_skip = total_terminal.saturating_sub(retain_terminal);
+
+    entries
+        .iter()
+        .filter(|entry| {
+            if active_txs.contains(entry.transaction_id.as_str()) {
+                true
+            } else if terminal_to_skip > 0 {
+                terminal_to_skip -= 1;
+                false
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+fn write_journal_entries(file: &mut File, entries: &[JournalEntry]) -> Result<(), AppError> {
+    let mut total_bytes: u64 = 0;
+    for entry in entries {
+        let encoded = serde_json::to_string(entry).map_err(|_| {
+            agent_error(ErrorCode::InternalError, "Failed to encode journal entry.")
+        })?;
+        let line_bytes = u64::try_from(encoded.len().saturating_add(1)).unwrap_or(u64::MAX);
+        if line_bytes > MAX_JOURNAL_LINE_BYTES {
+            return Err(agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Agent journal line exceeded maximum safe length.",
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(line_bytes);
+        if total_bytes > MAX_JOURNAL_BYTES {
+            return Err(agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Agent journal exceeded maximum safe size.",
+            ));
+        }
+        writeln!(file, "{encoded}").map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to write temporary agent journal.",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn rewrite_journal_atomic(path: &Path, entries: &[JournalEntry]) -> Result<(), AppError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Journal path must include a parent directory.",
+            )
+        })?;
+    let mut tmp_name = path
+        .file_name()
+        .ok_or_else(|| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Journal path must include a file name.",
+            )
+        })?
+        .to_os_string();
+    tmp_name.push(format!(".tmp-{}", Uuid::new_v4()));
+    let tmp_path = parent.join(tmp_name);
+
+    let result = (|| -> Result<(), AppError> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp_path)
+            .map_err(|_| {
+                agent_error(
+                    ErrorCode::DatabaseUnavailable,
+                    "Failed to create temporary agent journal file.",
+                )
+            })?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| {
+                agent_error(
+                    ErrorCode::DatabaseUnavailable,
+                    "Failed to enforce 0600 on temporary journal file.",
+                )
+            })?;
+
+        write_journal_entries(&mut file, entries)?;
+        file.sync_data().map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to sync temporary agent journal.",
+            )
+        })?;
+        drop(file);
+
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(parent)
+            .map_err(|_| {
+                agent_error(
+                    ErrorCode::DatabaseUnavailable,
+                    "Journal directory failed O_NOFOLLOW safety check.",
+                )
+            })?;
+        fs::rename(&tmp_path, path).map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to atomically replace agent journal.",
+            )
+        })?;
+        dir_file.sync_all().map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to fsync agent journal directory.",
+            )
+        })?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+fn load_journal(path: &Path) -> Result<(Vec<JournalEntry>, bool), AppError> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -1612,6 +1796,7 @@ fn load_journal(path: &Path) -> Result<Vec<JournalEntry>, AppError> {
     let mut reader = BufReader::new(file);
     let mut entries = Vec::new();
     let mut line_buf = String::new();
+    let mut pending_malformed = false;
     loop {
         line_buf.clear();
         let read = (&mut reader)
@@ -1636,21 +1821,29 @@ fn load_journal(path: &Path) -> Result<Vec<JournalEntry>, AppError> {
         if trimmed.is_empty() {
             continue;
         }
+        if pending_malformed {
+            return Err(agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Agent journal contains malformed entry; refusing to replay mutations.",
+            ));
+        }
         if entries.len() >= MAX_JOURNAL_ENTRIES {
             return Err(agent_error(
                 ErrorCode::DatabaseUnavailable,
                 "Agent journal exceeded maximum entry limit.",
             ));
         }
-        let parsed: JournalEntry = serde_json::from_str(trimmed).map_err(|_| {
-            agent_error(
-                ErrorCode::DatabaseUnavailable,
-                "Agent journal contains malformed entry; refusing to replay mutations.",
-            )
-        })?;
-        entries.push(parsed);
+        if let Ok(parsed) = serde_json::from_str::<JournalEntry>(trimmed) {
+            entries.push(parsed);
+        } else {
+            pending_malformed = true;
+        }
     }
-    Ok(entries)
+    if pending_malformed {
+        rewrite_journal_atomic(path, &entries)?;
+        return Ok((entries, true));
+    }
+    Ok((entries, false))
 }
 
 fn append_journal_entry(path: &Path, entry: &JournalEntry) -> Result<(), AppError> {
@@ -1759,5 +1952,99 @@ mod tests {
         assert!(result.is_err());
         assert!(limiter.auth.per_sender.lock().unwrap().is_empty());
         assert!(limiter.try_acquire_auth(":1.panic").is_some());
+    }
+
+    #[test]
+    fn compact_journal_entries_keeps_active_history_and_recent_terminal_in_order() {
+        let mk = |tx: &str, step: &str, state: &str, ts: i64| JournalEntry {
+            transaction_id: tx.to_owned(),
+            step_id: step.to_owned(),
+            operation_id: "op.demo".to_owned(),
+            state: state.to_owned(),
+            updated_at_ms: ts,
+            owner_sender: ":1.5".to_owned(),
+        };
+
+        let entries = vec![
+            mk("tx-finished", "step-1", "executing", 1),
+            mk("tx-active", "step-1", "succeeded", 2),
+            mk("tx-old-done", "step-1", "succeeded", 3),
+            mk("tx-active", "step-2", "needs_recovery", 4),
+            mk("tx-finished", "step-1", "succeeded", 5),
+            mk("tx-latest-done", "step-1", "failed", 6),
+        ];
+
+        // Retain only the single most recent terminal entry; both entries for tx-active survive.
+        let compacted = compact_journal_entries(&entries, 1);
+        let summary: Vec<(&str, &str, &str)> = compacted
+            .iter()
+            .map(|e| {
+                (
+                    e.transaction_id.as_str(),
+                    e.step_id.as_str(),
+                    e.state.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("tx-active", "step-1", "succeeded"),
+                ("tx-active", "step-2", "needs_recovery"),
+                ("tx-latest-done", "step-1", "failed"),
+            ]
+        );
+
+        // Zero terminal retention still keeps all entries for active transactions.
+        let active_only = compact_journal_entries(&entries, 0);
+        assert_eq!(active_only.len(), 2);
+        assert!(active_only.iter().all(|e| e.transaction_id == "tx-active"));
+    }
+
+    #[test]
+    fn append_journal_compacts_at_threshold() {
+        let dir = std::env::temp_dir().join(format!(
+            "ld-agent-unit-compact-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = dir.join("agent-journal.jsonl");
+
+        let mut initial = String::new();
+        for idx in 0..(JOURNAL_COMPACT_THRESHOLD_ENTRIES - 1) {
+            let entry = JournalEntry {
+                transaction_id: format!("tx-{idx}"),
+                step_id: "step-1".to_owned(),
+                operation_id: "op.demo".to_owned(),
+                state: "succeeded".to_owned(),
+                updated_at_ms: i64::try_from(idx).unwrap_or(0),
+                owner_sender: ":1.1".to_owned(),
+            };
+            initial.push_str(&serde_json::to_string(&entry).unwrap());
+            initial.push('\n');
+        }
+        fs::write(&journal, initial).unwrap();
+
+        let core = AgentCore::new(journal.clone(), Arc::new(DenyAllAuthorizer)).unwrap();
+        assert_eq!(
+            core.journal_entries().len(),
+            JOURNAL_COMPACT_THRESHOLD_ENTRIES - 1
+        );
+
+        core.append_journal(":1.1", "tx-trigger", "step-1", "op.demo", "succeeded")
+            .unwrap();
+        assert_eq!(
+            core.journal_entries().len(),
+            JOURNAL_RETAIN_TERMINAL_ENTRIES
+        );
+        let on_disk_lines = fs::read_to_string(&journal).unwrap().lines().count();
+        assert_eq!(on_disk_lines, JOURNAL_RETAIN_TERMINAL_ENTRIES);
+        assert_eq!(
+            core.journal_entries().last().unwrap().transaction_id,
+            "tx-trigger"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
