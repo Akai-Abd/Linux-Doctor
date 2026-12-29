@@ -39,8 +39,14 @@ const MAX_ACTIVE_TOKENS: usize = 64;
 const MAX_AUDIT_EVENTS: usize = 1_000;
 /// Maximum audit page size returned per D-Bus call.
 const MAX_AUDIT_PAGE_LIMIT: usize = 200;
-/// Maximum concurrent in-flight D-Bus calls handled by the agent.
+/// Maximum concurrent in-flight non-auth D-Bus calls handled by the agent.
 const MAX_CONCURRENT_REQUESTS: usize = 16;
+/// Maximum concurrent in-flight `AuthorizePlan` calls handled by the agent.
+const MAX_CONCURRENT_AUTHORIZATIONS: usize = 4;
+/// Maximum concurrent in-flight non-auth D-Bus calls per caller sender.
+const MAX_IN_FLIGHT_PER_SENDER: usize = 2;
+/// Maximum concurrent in-flight `AuthorizePlan` calls per caller sender.
+const MAX_IN_FLIGHT_AUTH_PER_SENDER: usize = 1;
 /// Server-side timeout for unauthenticated `CheckOperation` preflight calls.
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum journal file size read on startup (`16 MiB`).
@@ -821,7 +827,7 @@ impl AgentCore {
     pub fn into_dbus_interface(self) -> AgentDbusInterface {
         AgentDbusInterface {
             core: self,
-            concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            limiter: Arc::new(RequestLimiter::new()),
         }
     }
 
@@ -1064,12 +1070,99 @@ impl AgentCore {
     }
 }
 
+struct ConcurrencyLane {
+    semaphore: Arc<Semaphore>,
+    per_sender: Arc<Mutex<HashMap<String, usize>>>,
+    max_per_sender: usize,
+}
+
+impl ConcurrencyLane {
+    fn new(max_total: usize, max_per_sender: usize) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(max_total)),
+            per_sender: Arc::new(Mutex::new(HashMap::new())),
+            max_per_sender,
+        }
+    }
+
+    fn try_acquire(&self, sender: &str) -> Option<PermitGuard> {
+        let permit = Arc::clone(&self.semaphore).try_acquire_owned().ok()?;
+        let tracked_sender = if sender.is_empty() {
+            None
+        } else {
+            let Ok(mut counts) = self.per_sender.lock() else {
+                return None;
+            };
+            let current = counts.get(sender).copied().unwrap_or(0);
+            if current >= self.max_per_sender {
+                return None;
+            }
+            counts.insert(sender.to_owned(), current + 1);
+            Some(sender.to_owned())
+        };
+        Some(PermitGuard {
+            _permit: permit,
+            per_sender: Arc::clone(&self.per_sender),
+            sender: tracked_sender,
+        })
+    }
+}
+
+struct PermitGuard {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    per_sender: Arc<Mutex<HashMap<String, usize>>>,
+    sender: Option<String>,
+}
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            let mut counts = self
+                .per_sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(count) = counts.get_mut(&sender) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(&sender);
+                }
+            }
+        }
+    }
+}
+
+/// Separate global and per-sender concurrency limits so `AuthorizePlan` cannot starve general RPCs.
+struct RequestLimiter {
+    general: ConcurrencyLane,
+    auth: ConcurrencyLane,
+}
+
+impl RequestLimiter {
+    fn new() -> Self {
+        Self {
+            general: ConcurrencyLane::new(MAX_CONCURRENT_REQUESTS, MAX_IN_FLIGHT_PER_SENDER),
+            auth: ConcurrencyLane::new(
+                MAX_CONCURRENT_AUTHORIZATIONS,
+                MAX_IN_FLIGHT_AUTH_PER_SENDER,
+            ),
+        }
+    }
+
+    fn try_acquire(&self, sender: &str) -> Option<PermitGuard> {
+        self.general.try_acquire(sender)
+    }
+
+    fn try_acquire_auth(&self, sender: &str) -> Option<PermitGuard> {
+        self.auth.try_acquire(sender)
+    }
+}
+
 #[allow(missing_docs, clippy::unused_async)]
 mod dbus_iface {
     use super::{
         AgentCore, Arc, AuditQueryRequest, AuthorizePlanRequest, CheckOperationRequest,
         CheckOperationResponse, ErrorCode, ExecuteOperationRequest, MAX_PAYLOAD_BYTES,
-        PREFLIGHT_TIMEOUT, RepairRisk, RollbackOperationRequest, Semaphore, SnapshotRequest,
+        PREFLIGHT_TIMEOUT, RepairRisk, RequestLimiter, RollbackOperationRequest, SnapshotRequest,
         TransactionIdRequest, VerifyOperationRequest, agent_error, decode_request, encode_err,
         encode_ok, header_sender, json,
     };
@@ -1077,19 +1170,13 @@ mod dbus_iface {
     /// `zbus` D-Bus object exposing the 10 canonical `ADR-011` methods and 3 signals.
     pub struct AgentDbusInterface {
         pub(super) core: AgentCore,
-        pub(super) concurrency: Arc<Semaphore>,
-    }
-
-    impl AgentDbusInterface {
-        fn try_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-            Arc::clone(&self.concurrency).try_acquire_owned().ok()
-        }
+        pub(super) limiter: Arc<RequestLimiter>,
     }
 
     #[zbus::interface(name = "org.linuxdoctor.Agent1")]
     impl AgentDbusInterface {
         async fn get_agent_info(&self, raw_request: String) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let Some(_permit) = self.limiter.try_acquire("") else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
             match decode_request::<serde_json::Value>(&raw_request, MAX_PAYLOAD_BYTES) {
@@ -1099,7 +1186,7 @@ mod dbus_iface {
         }
 
         async fn get_system_snapshot(&self, raw_request: String) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let Some(_permit) = self.limiter.try_acquire("") else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
             match decode_request::<SnapshotRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
@@ -1111,8 +1198,13 @@ mod dbus_iface {
             }
         }
 
-        async fn check_operation(&self, raw_request: String) -> String {
-            let Some(_permit) = self.try_permit() else {
+        async fn check_operation(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            raw_request: String,
+        ) -> String {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
             match decode_request::<CheckOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
@@ -1142,10 +1234,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire_auth(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<AuthorizePlanRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => match self.core.authorize_plan(&sender, &req.payload).await {
                     Ok(data) => encode_ok(req.request_id, data),
@@ -1160,10 +1252,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<ExecuteOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => match self.core.execute_operation(&sender, &req.payload).await {
                     Ok(data) => encode_ok(req.request_id, data),
@@ -1178,10 +1270,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<VerifyOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => match self.core.verify_operation(&sender, &req.payload).await {
                     Ok(passed) => encode_ok(req.request_id, passed),
@@ -1196,10 +1288,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<RollbackOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => match self.core.rollback_operation(&sender, &req.payload).await {
                     Ok(()) => encode_ok(req.request_id, json!({ "rolled_back": true })),
@@ -1214,10 +1306,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<TransactionIdRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => match self
                     .core
@@ -1235,10 +1327,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<TransactionIdRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => encode_ok(
                     req.request_id,
@@ -1254,10 +1346,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<AuditQueryRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => encode_ok(
                     req.request_id,
@@ -1608,5 +1700,64 @@ fn agent_error(code: ErrorCode, message: &str) -> AppError {
         user_action: None,
         correlation_id: "ld-agent".to_owned(),
         details: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_limiter_enforces_lane_and_per_sender_caps_and_cleans_up_on_drop() {
+        let limiter = RequestLimiter::new();
+
+        // General per-sender cap is 2; another sender still acquires cleanly.
+        let g1 = limiter.try_acquire(":1.1").expect("first general permit");
+        let g2 = limiter.try_acquire(":1.1").expect("second general permit");
+        assert!(limiter.try_acquire(":1.1").is_none());
+        let g_other = limiter.try_acquire(":1.2").expect("other sender permit");
+
+        // Auth lane is isolated and capped at 1 per sender.
+        let a1 = limiter.try_acquire_auth(":1.1").expect("first auth permit");
+        assert!(limiter.try_acquire_auth(":1.1").is_none());
+
+        // Dropping releases the slot and removes zero-count map entries.
+        drop(g1);
+        drop(g2);
+        drop(g_other);
+        assert!(limiter.general.per_sender.lock().unwrap().is_empty());
+
+        drop(a1);
+        assert!(limiter.auth.per_sender.lock().unwrap().is_empty());
+
+        // Empty sender uses only the semaphore and does not insert into per_sender.
+        let empty_guards: Vec<_> = (0..MAX_CONCURRENT_REQUESTS)
+            .map(|_| limiter.try_acquire("").expect("empty sender permit"))
+            .collect();
+        assert!(limiter.try_acquire("").is_none());
+        assert!(limiter.general.per_sender.lock().unwrap().is_empty());
+        drop(empty_guards);
+
+        // Filling the auth pool does not starve the general pool.
+        let auth_guards: Vec<_> = (0..MAX_CONCURRENT_AUTHORIZATIONS)
+            .map(|i| {
+                limiter
+                    .try_acquire_auth(&format!(":1.a{i}"))
+                    .expect("auth pool permit")
+            })
+            .collect();
+        assert!(limiter.try_acquire_auth(":1.extra").is_none());
+        assert!(limiter.try_acquire(":1.extra").is_some());
+        drop(auth_guards);
+        assert!(limiter.auth.per_sender.lock().unwrap().is_empty());
+
+        // Panic unwind drops PermitGuard cleanly and removes sender entry.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = limiter.try_acquire_auth(":1.panic").expect("panic permit");
+            panic!("simulated cancellation/panic");
+        }));
+        assert!(result.is_err());
+        assert!(limiter.auth.per_sender.lock().unwrap().is_empty());
+        assert!(limiter.try_acquire_auth(":1.panic").is_some());
     }
 }
