@@ -729,35 +729,7 @@ impl NetworkCollector {
         ));
 
         if !allow_network_probes {
-            for layer in ["gateway", "dns", "external"] {
-                records.push(make_evidence_with_source(
-                    scan_id,
-                    self.id(),
-                    &format!("network.layer.{layer}.status"),
-                    json!("skipped_offline_default"),
-                    None,
-                    observed_at,
-                    EvidenceSource::Command,
-                ));
-            }
-            records.push(make_evidence_with_source(
-                scan_id,
-                self.id(),
-                "network.dns.status",
-                json!("skipped_offline_default"),
-                None,
-                observed_at,
-                EvidenceSource::Command,
-            ));
-            records.push(make_evidence_with_source(
-                scan_id,
-                self.id(),
-                "network.fault_domain",
-                json!(NetworkFaultDomain::Unknown.as_str()),
-                None,
-                observed_at,
-                EvidenceSource::Command,
-            ));
+            emit_skipped_offline_layers(records, scan_id, self.id(), observed_at);
             return;
         }
 
@@ -849,6 +821,39 @@ impl NetworkCollector {
         };
         Some(result)
     }
+}
+
+fn emit_skipped_offline_layers(
+    records: &mut Vec<Evidence>,
+    scan_id: ScanId,
+    collector_id: &str,
+    observed_at: UnixMillis,
+) {
+    for key in [
+        "network.layer.gateway.status",
+        "network.layer.dns.status",
+        "network.layer.external.status",
+        "network.dns.status",
+    ] {
+        records.push(make_evidence_with_source(
+            scan_id,
+            collector_id,
+            key,
+            json!("skipped_offline_default"),
+            None,
+            observed_at,
+            EvidenceSource::Command,
+        ));
+    }
+    records.push(make_evidence_with_source(
+        scan_id,
+        collector_id,
+        "network.fault_domain",
+        json!(NetworkFaultDomain::Unknown.as_str()),
+        None,
+        observed_at,
+        EvidenceSource::Command,
+    ));
 }
 
 fn emit_layer_evidence<'a>(

@@ -1172,10 +1172,7 @@ async fn gpu_collector_resolves_parent_pci_attributes_for_nested_drm_device() {
     .unwrap();
 
     // Virtual DRM device with no ancestor PCI files still collects cleanly with null IDs.
-    root.write(
-        "sys/devices/virtual/vgem/uevent",
-        "DRIVER=vgem\n",
-    );
+    root.write("sys/devices/virtual/vgem/uevent", "DRIVER=vgem\n");
     root.mkdir("sys/class/drm/card1");
     symlink(
         "../../../devices/virtual/vgem",

@@ -238,13 +238,14 @@ fn push_audio_summary(
         observed_at,
         EvidenceSource::Procfs,
     ));
+    let pipewire_active = pipewire_active_from_user_services(&user_service_states);
     records.push(make_cmd(
         scan_id,
         "audio.user_service_states",
-        user_service_states.clone(),
+        user_service_states,
         observed_at,
     ));
-    if let Some(active) = pipewire_active_from_user_services(&user_service_states) {
+    if let Some(active) = pipewire_active {
         records.push(make_cmd(
             scan_id,
             "service.user.pipewire.active",
@@ -686,11 +687,7 @@ fn is_safe_audio_target(name: &str) -> bool {
 }
 
 fn pipewire_active_from_user_services(user_service_states: &Value) -> Option<bool> {
-    match user_service_states
-        .as_object()?
-        .get("pipewire")?
-        .as_str()?
-    {
+    match user_service_states.as_object()?.get("pipewire")?.as_str()? {
         "active" => Some(true),
         "inactive" | "failed" | "dead" | "deactivating" | "not-found" => Some(false),
         _ => None,

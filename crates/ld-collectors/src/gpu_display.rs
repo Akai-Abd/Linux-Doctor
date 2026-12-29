@@ -360,18 +360,24 @@ fn read_drm_sysfs(root: &Path, max_bytes: usize) -> Result<DrmSnapshot, AppError
                 CardDriverState::Failed => (None, "failed"),
             };
             let pci_dir = resolve_pci_attr_dir(&device_dir, root);
-            let vendor_id = pci_dir
-                .as_deref()
-                .and_then(|dir| read_optional_trimmed(&dir.join("vendor"), max_bytes).ok().flatten());
+            let vendor_id = pci_dir.as_deref().and_then(|dir| {
+                read_optional_trimmed(&dir.join("vendor"), max_bytes)
+                    .ok()
+                    .flatten()
+            });
             if let Some(vendor) = &vendor_id {
                 vendors.insert(vendor.to_ascii_lowercase());
             }
-            let device_id = pci_dir
-                .as_deref()
-                .and_then(|dir| read_optional_trimmed(&dir.join("device"), max_bytes).ok().flatten());
-            let pci_class = pci_dir
-                .as_deref()
-                .and_then(|dir| read_optional_trimmed(&dir.join("class"), max_bytes).ok().flatten());
+            let device_id = pci_dir.as_deref().and_then(|dir| {
+                read_optional_trimmed(&dir.join("device"), max_bytes)
+                    .ok()
+                    .flatten()
+            });
+            let pci_class = pci_dir.as_deref().and_then(|dir| {
+                read_optional_trimmed(&dir.join("class"), max_bytes)
+                    .ok()
+                    .flatten()
+            });
             devices.push(json!({
                 "card": name,
                 "vendor_id": vendor_id,
