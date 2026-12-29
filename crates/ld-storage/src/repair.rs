@@ -824,14 +824,18 @@ impl RepairRepository for SqliteStorage {
 
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction().map_err(map_db_error)?;
-        let previous_hash: Option<String> = tx
+        let previous_hash: Option<String> = match tx
             .query_row(
                 "SELECT event_hash FROM audit_events ORDER BY rowid DESC LIMIT 1",
                 [],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(map_db_error)?;
+            .map_err(map_db_error)?
+        {
+            Some(hash) => Some(hash),
+            None => latest_pruned_audit_anchor(&tx)?,
+        };
 
         let tx_id_str = event.transaction_id.map(|id| id.to_string());
         let event_hash = compute_audit_hash(
@@ -1168,6 +1172,22 @@ fn decode_audit_row(raw: RawAuditRow) -> Result<AuditEventRecord, AppError> {
     })
 }
 
+fn latest_pruned_audit_anchor(conn: &Connection) -> Result<Option<String>, AppError> {
+    let anchor: Option<String> = conn
+        .query_row(
+            "SELECT pruned_audit_anchor_hash
+             FROM retention_runs
+             WHERE pruned_audit_anchor_hash IS NOT NULL
+             ORDER BY rowid DESC
+             LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(map_db_error)?;
+    Ok(anchor)
+}
+
 fn verify_audit_chain_on_conn(conn: &Connection) -> Result<bool, AppError> {
     let mut stmt = conn
         .prepare(
@@ -1178,7 +1198,7 @@ fn verify_audit_chain_on_conn(conn: &Connection) -> Result<bool, AppError> {
         )
         .map_err(map_db_error)?;
     let rows = stmt.query_map([], read_audit_row).map_err(map_db_error)?;
-    let mut expected_prev: Option<String> = None;
+    let mut expected_prev: Option<String> = latest_pruned_audit_anchor(conn)?;
     for row in rows {
         let (
             id,

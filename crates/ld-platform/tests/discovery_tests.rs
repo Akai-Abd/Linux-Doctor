@@ -138,3 +138,46 @@ async fn falls_back_to_usr_lib_os_release() {
     assert_eq!(info.version_id, None);
     assert_eq!(info.init_system, InitSystem::Unknown);
 }
+
+#[test]
+fn read_bounded_file_rejects_fifo_without_blocking() {
+    let root = TempRoot::new("fifo");
+    let fifo_path = root.0.join("pipe");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = read_bounded_file(&fifo_path, 1024);
+        let _ = tx.send(res);
+    });
+    let err = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("read_bounded_file must not block on FIFO")
+        .expect_err("FIFO must be rejected");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+}
+
+#[tokio::test]
+async fn fixture_root_rejects_symlink_escaping_root() {
+    let root = TempRoot::new("symlink-escape");
+    let outside = TempRoot::new("outside-secret");
+    outside.write("secret-os-release", "ID=leaked\nNAME=Leaked\n");
+    root.mkdir("etc");
+    std::os::unix::fs::symlink(
+        outside.0.join("secret-os-release"),
+        root.0.join("etc/os-release"),
+    )
+    .expect("create symlink");
+    root.write("proc/sys/kernel/osrelease", "6.14.0\n");
+
+    let provider = LinuxPlatformProvider::with_root(&root.0, "x86_64");
+    let err = provider
+        .os_info()
+        .await
+        .expect_err("symlink escaping fixture root must be rejected");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+}

@@ -75,19 +75,27 @@ fn redacts_extended_secrets_root_paths_hyphen_macs_and_compressed_ipv6() {
 }
 
 #[test]
-fn preserves_tool_version_strings_while_redacting_ipv4_addresses() {
+fn redacts_valid_ipv4_addresses_even_after_version_label() {
     let aplay = "aplay: version 1.2.15.2 by Jaroslav Kysela <perex@perex.cz>";
     let (redacted, counts) = redact_text(aplay);
-    assert_eq!(redacted, aplay);
+    assert_eq!(
+        redacted,
+        "aplay: version [IP] by Jaroslav Kysela <perex@perex.cz>"
+    );
+    assert_eq!(counts.ip_addresses, 1);
+
+    let non_ipv4_version = "tool version 1.2.300.4 ready";
+    let (redacted, counts) = redact_text(non_ipv4_version);
+    assert_eq!(redacted, non_ipv4_version);
     assert_eq!(counts.ip_addresses, 0);
 
     let mixed = "Tool Version 10.2.3.4 connected to 192.168.1.42 and version 1.2.15.2 ip=10.0.0.1";
     let (redacted, counts) = redact_text(mixed);
     assert_eq!(
         redacted,
-        "Tool Version 10.2.3.4 connected to [IP] and version 1.2.15.2 ip=[IP]"
+        "Tool Version [IP] connected to [IP] and version [IP] ip=[IP]"
     );
-    assert_eq!(counts.ip_addresses, 2);
+    assert_eq!(counts.ip_addresses, 4);
 
     let ip_with_same_octets = "ip=1.2.15.2 dns 1.1.1.1 myversion 1.2.15.2";
     let (redacted, counts) = redact_text(ip_with_same_octets);
@@ -102,8 +110,36 @@ fn preserves_tool_version_strings_while_redacting_ipv4_addresses() {
     );
     assert_eq!(counts.ip_addresses, 2);
 
-    let tab_version = "aplay: version\t1.2.15.2";
+    let tab_version = "aplay: version\t1.2.300.4";
     let (redacted, counts) = redact_text(tab_version);
     assert_eq!(redacted, tab_version);
     assert_eq!(counts.ip_addresses, 0);
+}
+
+#[test]
+fn redacts_trailing_punct_ipv6_extended_auth_schemes_and_version_ipv4() {
+    let sample = concat!(
+        "peer fe80::1. ",
+        "host=2001:db8::1: ",
+        "Authorization: Token tok_secret_12345 ",
+        "Authorization: Digest username=\"alice\", realm=\"app\", response=\"deadbeef1234\"\n",
+        "connected version 192.168.1.42",
+    );
+    let (redacted, counts) = redact_text(sample);
+
+    for leaked in [
+        "fe80::1",
+        "2001:db8::1",
+        "tok_secret_12345",
+        "deadbeef1234",
+        "192.168.1.42",
+    ] {
+        assert!(
+            !redacted.contains(leaked),
+            "leaked '{leaked}' in: {redacted}"
+        );
+    }
+    assert!(redacted.contains("[IP]."));
+    assert!(counts.ip_addresses >= 3);
+    assert!(counts.secrets >= 2);
 }

@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -30,6 +30,9 @@ pub const MIGRATION_0001_SQL: &str = include_str!("../../../migrations/0001_init
 pub const MIGRATION_0002_SQL: &str = include_str!("../../../migrations/0002_knowledge_cache.sql");
 /// Canonical repair integrity & retention migration SQL (`migrations/0003_repair_integrity.sql`).
 pub const MIGRATION_0003_SQL: &str = include_str!("../../../migrations/0003_repair_integrity.sql");
+/// Canonical retention audit-chain anchor migration SQL (`migrations/0004_retention_audit_anchor.sql`).
+pub const MIGRATION_0004_SQL: &str =
+    include_str!("../../../migrations/0004_retention_audit_anchor.sql");
 
 pub mod queries;
 pub use queries::{
@@ -41,6 +44,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
     (1, MIGRATION_0001_SQL),
     (2, MIGRATION_0002_SQL),
     (3, MIGRATION_0003_SQL),
+    (4, MIGRATION_0004_SQL),
 ];
 
 /// Summary returned by [`SqliteStorage::run_retention_cleanup`].
@@ -89,20 +93,19 @@ impl SqliteStorage {
     pub fn open(path: &Path) -> Result<Self, AppError> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
+            && !parent.exists()
         {
-            if !parent.exists() {
-                fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent)
-                    .map_err(|_| {
-                        storage_error(
-                            ErrorCode::DatabaseUnavailable,
-                            "Failed to create database directory.",
-                            false,
-                        )
-                    })?;
-            }
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|_| {
+                    storage_error(
+                        ErrorCode::DatabaseUnavailable,
+                        "Failed to create database directory.",
+                        false,
+                    )
+                })?;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|_| {
                 storage_error(
                     ErrorCode::DatabaseUnavailable,
@@ -112,8 +115,10 @@ impl SqliteStorage {
             })?;
         }
 
-        let existed = path.exists();
-        if !existed {
+        let existed = path.exists() || path.symlink_metadata().is_ok();
+        if existed {
+            verify_existing_db_file(path)?;
+        } else {
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -320,20 +325,53 @@ impl SqliteStorage {
                 params![evidence_cutoff],
             )
             .map_err(map_db_error)?;
-        let audit_deleted = tx
-            .execute(
-                "DELETE FROM audit_events WHERE created_at < ?1",
-                params![audit_cutoff],
+        // Prune only the contiguous oldest prefix of audit_events so the hash chain remains unbroken.
+        let (prune_max_rowid, pruned_anchor_hash) = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT rowid, created_at, event_hash FROM audit_events ORDER BY rowid ASC",
+                )
+                .map_err(map_db_error)?;
+            let mut rows = stmt.query([]).map_err(map_db_error)?;
+            let mut max_rowid: Option<i64> = None;
+            let mut anchor_hash: Option<String> = None;
+            while let Some(row) = rows.next().map_err(map_db_error)? {
+                let rowid: i64 = row.get(0).map_err(map_db_error)?;
+                let created_at: i64 = row.get(1).map_err(map_db_error)?;
+                let event_hash: Option<String> = row.get(2).map_err(map_db_error)?;
+                if created_at < audit_cutoff {
+                    max_rowid = Some(rowid);
+                    anchor_hash = event_hash;
+                } else {
+                    break;
+                }
+            }
+            (max_rowid, anchor_hash)
+        };
+        let audit_deleted = if let Some(max_rowid) = prune_max_rowid {
+            tx.execute(
+                "DELETE FROM audit_events WHERE rowid <= ?1",
+                params![max_rowid],
             )
-            .map_err(map_db_error)?;
+            .map_err(map_db_error)?
+        } else {
+            0
+        };
+        let recorded_anchor = if audit_deleted > 0 {
+            pruned_anchor_hash
+        } else {
+            None
+        };
         tx.execute(
-            "INSERT INTO retention_runs (id, ran_at, evidence_deleted, audit_deleted, integrity_ok)
-             VALUES (?1, ?2, ?3, ?4, 1)",
+            "INSERT INTO retention_runs (
+                id, ran_at, evidence_deleted, audit_deleted, integrity_ok, pruned_audit_anchor_hash
+             ) VALUES (?1, ?2, ?3, ?4, 1, ?5)",
             params![
                 Uuid::new_v4().to_string(),
                 now.0,
                 i64::try_from(evidence_deleted).unwrap_or(i64::MAX),
                 i64::try_from(audit_deleted).unwrap_or(i64::MAX),
+                recorded_anchor,
             ],
         )
         .map_err(map_db_error)?;
@@ -815,6 +853,54 @@ pub(crate) fn to_u32(val: i64) -> Result<u32, AppError> {
             false,
         )
     })
+}
+
+fn verify_existing_db_file(path: &Path) -> Result<(), AppError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| {
+            storage_error(
+                ErrorCode::DatabaseUnavailable,
+                "Refusing to open database file (missing, symlink, or unreadable).",
+                false,
+            )
+        })?;
+    let meta = file.metadata().map_err(|_| {
+        storage_error(
+            ErrorCode::DatabaseUnavailable,
+            "Failed to inspect database file metadata.",
+            false,
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(storage_error(
+            ErrorCode::DatabaseUnavailable,
+            "Database path must be a regular file.",
+            false,
+        ));
+    }
+    if let Some(euid) = current_effective_uid()
+        && meta.uid() != euid
+    {
+        return Err(storage_error(
+            ErrorCode::DatabaseUnavailable,
+            "Database file is not owned by the current user.",
+            false,
+        ));
+    }
+    Ok(())
+}
+
+fn current_effective_uid() -> Option<u32> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            return rest.split_whitespace().nth(1)?.parse().ok();
+        }
+    }
+    None
 }
 
 fn now_unix_millis() -> i64 {

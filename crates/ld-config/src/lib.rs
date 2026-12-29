@@ -3,7 +3,7 @@
 use ld_domain::{AppError, ErrorCode};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::LazyLock;
 
 /// Minimum allowed retention window for repair audit events (`ADR-004`).
@@ -109,6 +109,12 @@ pub fn redact_text(input: &str) -> (String, RedactionCounts) {
     static HOME_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?:/home/[A-Za-z0-9._-]+|/root(?:/[^\s,;'\x22]*)?)").expect("valid home regex")
     });
+    static AUTH_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)(\bAuthorization\s*:\s*[A-Za-z][A-Za-z0-9!#$%&'*+\-.^_`|~]*\s+)(?:(?:[A-Za-z0-9_-]+=(?:"[^"]*"|'[^']*'|[^\s,;]+)(?:\s*,\s*)?)+|[A-Za-z0-9._\-+/=]+)"#,
+        )
+        .expect("valid auth header regex")
+    });
     static AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._\-+/=]+").expect("valid auth regex")
     });
@@ -134,6 +140,8 @@ pub fn redact_text(input: &str) -> (String, RedactionCounts) {
     counts.secrets += c;
     let (text, c) = replace_and_count(&HOME_RE, &text, "[HOME_PATH]");
     counts.home_paths += c;
+    let (text, c) = replace_and_count(&AUTH_HEADER_RE, &text, "${1}[REDACTED]");
+    counts.secrets += c;
     let (text, c) = replace_and_count(&AUTH_RE, &text, "$1 [REDACTED]");
     counts.secrets += c;
     let (text, c) = replace_and_count(&SECRET_KV_RE, &text, "${1}[REDACTED]");
@@ -152,8 +160,11 @@ fn redact_ipv4_candidates(re: &Regex, input: &str) -> (String, usize) {
     let mut count = 0;
     let replaced = re.replace_all(input, |caps: &regex::Captures<'_>| {
         let mat = caps.get(0).expect("full ipv4 match");
-        if is_preceded_by_version_label(&input[..mat.start()]) {
-            mat.as_str().to_owned()
+        let matched = mat.as_str();
+        if matched.parse::<Ipv4Addr>().is_err()
+            && is_preceded_by_version_label(&input[..mat.start()])
+        {
+            matched.to_owned()
         } else {
             count += 1;
             "[IP]".to_owned()
@@ -192,7 +203,17 @@ fn redact_ipv6_candidates(re: &Regex, input: &str) -> (String, usize) {
         let base = token.split('%').next().unwrap_or(token);
         if base.contains(':') && base.parse::<Ipv6Addr>().is_ok() {
             count += 1;
-            "[IP]".to_owned()
+            return "[IP]".to_owned();
+        }
+        let trimmed = token.trim_end_matches(['.', ':']);
+        let suffix = &token[trimmed.len()..];
+        let trimmed_base = trimmed.split('%').next().unwrap_or(trimmed);
+        if !suffix.is_empty()
+            && trimmed_base.contains(':')
+            && trimmed_base.parse::<Ipv6Addr>().is_ok()
+        {
+            count += 1;
+            format!("[IP]{suffix}")
         } else {
             token.to_owned()
         }

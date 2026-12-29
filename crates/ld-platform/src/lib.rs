@@ -8,8 +8,9 @@ use ld_domain::{
     AppError, Device, DeviceClass, DeviceId, ErrorCode, InitSystem, OsInfo, PackageManagerKind,
 };
 use serde_json::json;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Default upper bound (256 KiB) for single `procfs`, `sysfs`, or `os-release` reads.
@@ -62,7 +63,94 @@ pub trait PlatformProvider: Send + Sync {
 /// Returns `AppError` with `NotFound`, `PermissionDenied`, or `InvalidArgument`
 /// (when the file exceeds `max_bytes` or contains invalid UTF-8).
 pub fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<String, AppError> {
-    let file = File::open(path).map_err(|err| map_io_error(&err))?;
+    read_bounded_file_with_flags(path, max_bytes, libc::O_NONBLOCK | libc::O_CLOEXEC)
+}
+
+/// Bounded read-only UTF-8 file reader enforcing canonical-root containment for non-`/` roots
+/// while still permitting internal symlinks within that root (e.g., `etc/resolv.conf` or `sysfs`).
+///
+/// # Errors
+///
+/// Returns `AppError` with `NotFound`, `PermissionDenied`, or `InvalidArgument`
+/// (on root escape, non-regular files, size overflow, or invalid UTF-8).
+pub fn read_bounded_file_contained(
+    root: &Path,
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, AppError> {
+    if root == Path::new("/") {
+        return read_bounded_file(path, max_bytes);
+    }
+    let canonical_root = root.canonicalize().map_err(|err| map_io_error(&err))?;
+    let canonical_path = path.canonicalize().map_err(|err| map_io_error(&err))?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(platform_error(
+            ErrorCode::InvalidArgument,
+            "Fixture path escapes the configured root directory.",
+            false,
+            "Remove symlinks or path traversal outside the fixture root.",
+        ));
+    }
+    read_bounded_file(&canonical_path, max_bytes)
+}
+
+/// Bounded read-only UTF-8 file reader enforcing `O_NOFOLLOW` and canonical-root containment
+/// when reading from a non-root fixture directory.
+///
+/// # Errors
+///
+/// Returns `AppError` with `NotFound`, `PermissionDenied`, or `InvalidArgument`
+/// (on symlinks, root escape, non-regular files, size overflow, or invalid UTF-8).
+pub fn read_bounded_file_under_root(
+    root: &Path,
+    path: &Path,
+    max_bytes: usize,
+) -> Result<String, AppError> {
+    if root == Path::new("/") {
+        return read_bounded_file(path, max_bytes);
+    }
+    let canonical_root = root.canonicalize().map_err(|err| map_io_error(&err))?;
+    let file = open_regular_nonblock(path, libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC)?;
+    let canonical_path = path.canonicalize().map_err(|err| map_io_error(&err))?;
+    if !canonical_path.starts_with(&canonical_root) {
+        return Err(platform_error(
+            ErrorCode::InvalidArgument,
+            "Fixture path escapes the configured root directory.",
+            false,
+            "Remove symlinks or path traversal outside the fixture root.",
+        ));
+    }
+    read_open_file_bounded(file, max_bytes)
+}
+
+fn read_bounded_file_with_flags(
+    path: &Path,
+    max_bytes: usize,
+    flags: i32,
+) -> Result<String, AppError> {
+    let file = open_regular_nonblock(path, flags)?;
+    read_open_file_bounded(file, max_bytes)
+}
+
+fn open_regular_nonblock(path: &Path, flags: i32) -> Result<File, AppError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .map_err(|err| map_io_error(&err))?;
+    let metadata = file.metadata().map_err(|err| map_io_error(&err))?;
+    if !metadata.is_file() {
+        return Err(platform_error(
+            ErrorCode::InvalidArgument,
+            "System metadata path is not a regular file.",
+            false,
+            "Verify the path points to a regular file.",
+        ));
+    }
+    Ok(file)
+}
+
+fn read_open_file_bounded(file: File, max_bytes: usize) -> Result<String, AppError> {
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
@@ -146,7 +234,7 @@ pub fn detect_init_system(root: &Path) -> InitSystem {
         return InitSystem::Systemd;
     }
 
-    let Ok(comm) = read_bounded_file(&root.join("proc/1/comm"), 128) else {
+    let Ok(comm) = read_bounded_file_under_root(root, &root.join("proc/1/comm"), 128) else {
         return InitSystem::Unknown;
     };
 
@@ -228,18 +316,25 @@ impl LinuxPlatformProvider {
 
     fn read_os_release(&self) -> Result<OsReleaseFields, AppError> {
         let primary = self.root.join("etc/os-release");
-        let content = match read_bounded_file(&primary, self.max_file_bytes) {
+        let content = match read_bounded_file_under_root(&self.root, &primary, self.max_file_bytes)
+        {
             Ok(data) => data,
-            Err(err) if err.code == ErrorCode::NotFound => {
-                read_bounded_file(&self.root.join("usr/lib/os-release"), self.max_file_bytes)?
-            }
+            Err(err) if err.code == ErrorCode::NotFound => read_bounded_file_under_root(
+                &self.root,
+                &self.root.join("usr/lib/os-release"),
+                self.max_file_bytes,
+            )?,
             Err(err) => return Err(err),
         };
         parse_os_release(&content)
     }
 
     fn read_kernel_release(&self) -> Result<String, AppError> {
-        let raw = read_bounded_file(&self.root.join("proc/sys/kernel/osrelease"), 256)?;
+        let raw = read_bounded_file_under_root(
+            &self.root,
+            &self.root.join("proc/sys/kernel/osrelease"),
+            256,
+        )?;
         let release = raw.trim().to_owned();
         if release.is_empty() {
             return Err(platform_error(
@@ -281,7 +376,13 @@ impl PlatformProvider for LinuxPlatformProvider {
 
     async fn enumerate_devices(&self) -> Result<Vec<Device>, AppError> {
         let mut devices = Vec::new();
-        if read_bounded_file(&self.root.join("proc/cpuinfo"), self.max_file_bytes).is_ok() {
+        if read_bounded_file_under_root(
+            &self.root,
+            &self.root.join("proc/cpuinfo"),
+            self.max_file_bytes,
+        )
+        .is_ok()
+        {
             devices.push(Device {
                 id: DeviceId::new(),
                 class: DeviceClass::Cpu,
@@ -294,7 +395,13 @@ impl PlatformProvider for LinuxPlatformProvider {
                 attributes: json!({ "source": "procfs" }),
             });
         }
-        if read_bounded_file(&self.root.join("proc/meminfo"), self.max_file_bytes).is_ok() {
+        if read_bounded_file_under_root(
+            &self.root,
+            &self.root.join("proc/meminfo"),
+            self.max_file_bytes,
+        )
+        .is_ok()
+        {
             devices.push(Device {
                 id: DeviceId::new(),
                 class: DeviceClass::Memory,
@@ -370,6 +477,14 @@ fn unquote_os_release_value(raw: &str) -> Result<String, AppError> {
 }
 
 fn map_io_error(err: &io::Error) -> AppError {
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return platform_error(
+            ErrorCode::InvalidArgument,
+            "Refusing to follow symlink while reading system metadata.",
+            false,
+            "Remove symlinks pointing outside the configured fixture root.",
+        );
+    }
     match err.kind() {
         io::ErrorKind::NotFound => platform_error(
             ErrorCode::NotFound,

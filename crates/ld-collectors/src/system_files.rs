@@ -15,7 +15,7 @@ use ld_domain::{
     AppError, DiagnosticCategory, ErrorCode, Evidence, EvidenceSource, ScanId, ScanRequest,
     UnixMillis,
 };
-use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file};
+use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file_contained};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -326,30 +326,35 @@ fn inspect_system_files(
 fn collect_file_outcomes(root: &Path, max_bytes: usize) -> Vec<FileOutcome> {
     let mut outcomes = vec![
         check_config_file(
+            root,
             "/etc/fstab",
             &root.join("etc/fstab"),
             max_bytes,
             validate_fstab,
         ),
         check_config_file(
+            root,
             "/etc/hosts",
             &root.join("etc/hosts"),
             max_bytes,
             validate_hosts,
         ),
         check_config_file(
+            root,
             "/etc/resolv.conf",
             &root.join("etc/resolv.conf"),
             max_bytes,
             validate_resolv_conf,
         ),
         check_config_file(
+            root,
             "/etc/nsswitch.conf",
             &root.join("etc/nsswitch.conf"),
             max_bytes,
             validate_nsswitch,
         ),
         check_config_file(
+            root,
             "/etc/ld.so.conf",
             &root.join("etc/ld.so.conf"),
             max_bytes,
@@ -365,6 +370,7 @@ fn collect_file_outcomes(root: &Path, max_bytes: usize) -> Vec<FileOutcome> {
                 }
                 let logical_path = format!("/etc/ld.so.conf.d/{}", redact_text(&name).0);
                 outcomes.push(check_config_file(
+                    root,
                     &logical_path,
                     &path,
                     max_bytes,
@@ -450,6 +456,7 @@ fn resolve_target_metadata(logical_path: &str, path: &Path) -> Result<fs::Metada
 }
 
 fn check_config_file(
+    root: &Path,
     logical_path: &str,
     path: &Path,
     max_bytes: usize,
@@ -476,7 +483,7 @@ fn check_config_file(
         issues.push("File is world-writable (insecure permissions).".to_owned());
     }
 
-    let content = match read_bounded_file(path, max_bytes) {
+    let content = match read_bounded_file_contained(root, path, max_bytes) {
         Ok(raw) => raw,
         Err(err) if err.code == ErrorCode::PermissionDenied => {
             let count = if is_world_writable { 2 } else { 1 };

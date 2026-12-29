@@ -13,7 +13,7 @@ use ld_domain::{
     AppError, DiagnosticCategory, ErrorCode, Evidence, EvidenceSource, ScanId, ScanRequest,
     UnixMillis,
 };
-use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file};
+use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file_contained};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fmt;
@@ -347,7 +347,7 @@ fn read_drm_sysfs(root: &Path, max_bytes: usize) -> Result<DrmSnapshot, AppError
         if is_drm_card_name(&name) {
             device_count += 1;
             let device_dir = path.join("device");
-            let (driver, driver_status) = match read_card_driver(&device_dir, max_bytes) {
+            let (driver, driver_status) = match read_card_driver(root, &device_dir, max_bytes) {
                 CardDriverState::Bound(drv) => {
                     drivers.insert(drv.clone());
                     (Some(drv), "available")
@@ -361,7 +361,7 @@ fn read_drm_sysfs(root: &Path, max_bytes: usize) -> Result<DrmSnapshot, AppError
             };
             let pci_dir = resolve_pci_attr_dir(&device_dir, root, max_bytes);
             let vendor_id = pci_dir.as_deref().and_then(|dir| {
-                read_optional_trimmed(&dir.join("vendor"), max_bytes)
+                read_optional_trimmed(root, &dir.join("vendor"), max_bytes)
                     .ok()
                     .flatten()
             });
@@ -369,12 +369,12 @@ fn read_drm_sysfs(root: &Path, max_bytes: usize) -> Result<DrmSnapshot, AppError
                 vendors.insert(vendor.to_ascii_lowercase());
             }
             let device_id = pci_dir.as_deref().and_then(|dir| {
-                read_optional_trimmed(&dir.join("device"), max_bytes)
+                read_optional_trimmed(root, &dir.join("device"), max_bytes)
                     .ok()
                     .flatten()
             });
             let pci_class = pci_dir.as_deref().and_then(|dir| {
-                read_optional_trimmed(&dir.join("class"), max_bytes)
+                read_optional_trimmed(root, &dir.join("class"), max_bytes)
                     .ok()
                     .flatten()
             });
@@ -387,7 +387,7 @@ fn read_drm_sysfs(root: &Path, max_bytes: usize) -> Result<DrmSnapshot, AppError
                 "pci_class": pci_class,
             }));
         } else if is_drm_connector_name(&name) {
-            let (connector, has_edid) = read_drm_connector(&name, &path, max_bytes);
+            let (connector, has_edid) = read_drm_connector(root, &name, &path, max_bytes);
             if has_edid {
                 edid_present_count += 1;
             }
@@ -406,11 +406,11 @@ fn read_drm_sysfs(root: &Path, max_bytes: usize) -> Result<DrmSnapshot, AppError
     })
 }
 
-fn read_drm_connector(name: &str, path: &Path, max_bytes: usize) -> (Value, bool) {
-    let status = read_optional_trimmed(&path.join("status"), max_bytes)
+fn read_drm_connector(root: &Path, name: &str, path: &Path, max_bytes: usize) -> (Value, bool) {
+    let status = read_optional_trimmed(root, &path.join("status"), max_bytes)
         .ok()
         .flatten();
-    let modes = read_optional_trimmed(&path.join("modes"), max_bytes)
+    let modes = read_optional_trimmed(root, &path.join("modes"), max_bytes)
         .ok()
         .flatten()
         .map(|raw| {
@@ -435,11 +435,11 @@ fn read_drm_connector(name: &str, path: &Path, max_bytes: usize) -> (Value, bool
     )
 }
 
-fn has_pci_display_attr_files(dir: &Path, max_bytes: usize) -> bool {
+fn has_pci_display_attr_files(root: &Path, dir: &Path, max_bytes: usize) -> bool {
     if !dir.join("vendor").is_file() {
         return false;
     }
-    read_optional_trimmed(&dir.join("class"), max_bytes)
+    read_optional_trimmed(root, &dir.join("class"), max_bytes)
         .ok()
         .flatten()
         .is_some_and(|class| class.to_ascii_lowercase().starts_with("0x03"))
@@ -460,7 +460,7 @@ fn resolve_pci_attr_dir(device_dir: &Path, root: &Path, max_bytes: usize) -> Opt
         if !parent.starts_with(&canonical_root) {
             return None;
         }
-        if has_pci_display_attr_files(parent, max_bytes) {
+        if has_pci_display_attr_files(root, parent, max_bytes) {
             return Some(parent.to_path_buf());
         }
         current = parent;
@@ -475,8 +475,8 @@ enum CardDriverState {
     Failed,
 }
 
-fn read_card_driver(device_dir: &Path, max_bytes: usize) -> CardDriverState {
-    match read_bounded_file(&device_dir.join("uevent"), max_bytes) {
+fn read_card_driver(root: &Path, device_dir: &Path, max_bytes: usize) -> CardDriverState {
+    match read_bounded_file_contained(root, &device_dir.join("uevent"), max_bytes) {
         Ok(uevent) => match uevent
             .lines()
             .find_map(|l| l.strip_prefix("DRIVER="))

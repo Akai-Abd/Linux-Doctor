@@ -96,12 +96,32 @@ impl ContentTrustStore {
         Self::default()
     }
 
-    /// Inserts or replaces a trusted public key.
-    pub fn add_key(&mut self, key: TrustedKey) {
+    /// Inserts a trusted public key, rejecting duplicate `key_id` or duplicate public key bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ErrorCode::PlaybookInvalid` if `key_id` is already present (or revoked) or if
+    /// `public_key_bytes` already exists under another `key_id`.
+    pub fn add_key(&mut self, key: TrustedKey) -> Result<(), AppError> {
+        if self.keys.contains_key(&key.key_id) || self.revoked_ids.contains(&key.key_id) {
+            return Err(playbook_invalid(
+                "Duplicate or previously revoked signing key_id is rejected.",
+            ));
+        }
+        if self
+            .keys
+            .values()
+            .any(|existing| existing.public_key_bytes == key.public_key_bytes)
+        {
+            return Err(playbook_invalid(
+                "Duplicate public key bytes found across distinct signing key_id entries.",
+            ));
+        }
         if key.revoked {
             self.revoked_ids.insert(key.key_id.clone());
         }
         self.keys.insert(key.key_id.clone(), key);
+        Ok(())
     }
 
     /// Marks a key ID as revoked.
@@ -400,11 +420,59 @@ pub fn verify_playbook_envelope<V: SignatureVerifier>(
     validate_playbook_yaml(&envelope.content_yaml, envelope)
 }
 
-/// Validates review status, SHA-256 content hash, and optional signature of a knowledge article.
+/// Computes a deterministic SHA-256 hex digest binding article metadata, `content_hash`, and signature metadata.
+///
+/// # Panics
+///
+/// Panics only if `serde_json` fails to serialize plain string/integer/enum/value fields.
+pub fn canonical_article_digest(
+    article: &KnowledgeArticle,
+    signature: &ContentSignature,
+) -> String {
+    #[derive(Serialize)]
+    struct CanonicalArticleSigningPayload<'a> {
+        id: &'a str,
+        title: &'a str,
+        summary: &'a str,
+        content_hash: &'a str,
+        source: &'a str,
+        source_url: Option<&'a str>,
+        license: Option<&'a str>,
+        review_status: ReviewStatus,
+        updated_at: UnixMillis,
+        compatibility: &'a serde_json::Value,
+        key_id: &'a str,
+        algorithm: &'a str,
+        signed_at: UnixMillis,
+        signature_expires_at: Option<UnixMillis>,
+    }
+
+    let payload = CanonicalArticleSigningPayload {
+        id: &article.id,
+        title: &article.title,
+        summary: &article.summary,
+        content_hash: &article.content_hash,
+        source: &article.source,
+        source_url: article.source_url.as_deref(),
+        license: article.license.as_deref(),
+        review_status: article.review_status,
+        updated_at: article.updated_at,
+        compatibility: &article.compatibility,
+        key_id: &signature.key_id,
+        algorithm: &signature.algorithm,
+        signed_at: signature.signed_at,
+        signature_expires_at: signature.expires_at,
+    };
+    let canonical_json =
+        serde_json::to_vec(&payload).expect("canonical article signing payload serializes");
+    sha256_hex(&canonical_json)
+}
+
+/// Validates review status, SHA-256 content hash, and required signature of a knowledge article.
 ///
 /// # Errors
 ///
-/// Returns `ErrorCode::PlaybookInvalid` if unverified, hash-mismatched, or signature fails.
+/// Returns `ErrorCode::PlaybookInvalid` if unverified, unsigned, hash-mismatched, or signature fails.
 pub fn verify_article_trust<V: SignatureVerifier>(
     article: &KnowledgeArticle,
     expected_id: &str,
@@ -443,10 +511,14 @@ pub fn verify_article_trust<V: SignatureVerifier>(
     if !constant_time_eq_ascii(computed_hash.as_bytes(), article.content_hash.as_bytes()) {
         return Err(playbook_invalid("Article content hash mismatch."));
     }
-    if let Some(sig) = &article.signature {
-        let key = trust_store.lookup_valid_key(sig, now)?;
-        verifier.verify(key, &computed_hash, sig)?;
-    }
+    let sig = article.signature.as_ref().ok_or_else(|| {
+        playbook_invalid(
+            "Verified knowledge article is missing a required cryptographic signature.",
+        )
+    })?;
+    let signing_digest = canonical_article_digest(article, sig);
+    let key = trust_store.lookup_valid_key(sig, now)?;
+    verifier.verify(key, &signing_digest, sig)?;
     Ok(())
 }
 

@@ -44,19 +44,6 @@ pub const SYSTEM_PLAYBOOKS_CATALOG_DIR: &str = "/usr/share/linux-doctor/playbook
 const MAX_TRUST_FILE_BYTES: u64 = 64 * 1024;
 const MAX_PLAYBOOK_FILE_BYTES: u64 = 128 * 1024;
 const MAX_CATALOG_PLAYBOOKS: usize = 128;
-/// Linux `O_NOFOLLOW` flag (prevents following symlinks on open).
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(not(any(
-    all(target_os = "linux", target_arch = "x86_64"),
-    all(target_os = "linux", target_arch = "aarch64")
-)))]
-compile_error!("Unsupported target for O_NOFOLLOW constant");
-/// Linux `O_NONBLOCK` flag (prevents blocking if path is a FIFO before `is_file` check).
-/// Identical on Linux `x86_64` and `aarch64`.
-const O_NONBLOCK: i32 = 0o4000;
 const CORRELATION_ID: &str = "ld-app-service";
 
 /// Configuration controlling where trusted Ed25519 keys and revocations are loaded from.
@@ -310,6 +297,21 @@ fn load_trust_sources(
     Ok(keys.into_values().collect())
 }
 
+pub(crate) fn validate_caller_keys(
+    keys: &[TrustedKeyDto],
+) -> Result<Vec<TrustedKeyDto>, SafeUiError> {
+    let mut validated: BTreeMap<String, TrustedKeyDto> = BTreeMap::new();
+    for dto in keys {
+        if validated.contains_key(&dto.key_id) {
+            return Err(playbook_invalid(
+                "Duplicate trusted signing key_id entries are rejected.",
+            ));
+        }
+        insert_validated_key(&mut validated, dto.clone())?;
+    }
+    Ok(validated.into_values().collect())
+}
+
 fn insert_validated_key(
     keys: &mut BTreeMap<String, TrustedKeyDto>,
     mut dto: TrustedKeyDto,
@@ -393,7 +395,7 @@ fn open_regular_nofollow(
 ) -> Result<Option<String>, SafeUiError> {
     let file = match OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,

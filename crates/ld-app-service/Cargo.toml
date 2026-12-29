@@ -25,6 +25,7 @@ ld-repair.workspace = true
 ld-reporting.workspace = true
 ld-rules.workspace = true
 ld-storage.workspace = true
+libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }

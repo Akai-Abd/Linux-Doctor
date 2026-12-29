@@ -150,7 +150,7 @@ pub fn sign_playbooks(
         io::write_atomic(path, yaml.as_bytes(), 0o644)?;
     }
 
-    let trust_store = trust_file::to_playbooks_trust_store(&entries);
+    let trust_store = trust_file::to_playbooks_trust_store(&entries)?;
     for (path, _) in &prepared {
         verify_single_signed_file(path, &trust_store, signed_at)?;
     }
@@ -201,7 +201,7 @@ pub fn verify_catalog(
     now: UnixMillis,
 ) -> Result<VerifySummary, String> {
     let entries = trust_file::load_trust_file(trusted_keys_path)?;
-    let trust_store = trust_file::to_playbooks_trust_store(&entries);
+    let trust_store = trust_file::to_playbooks_trust_store(&entries)?;
     let paths = collect_catalog_yaml_paths(catalog_dir)?;
 
     let mut seen_ids = BTreeSet::new();

@@ -153,7 +153,7 @@ fn collect_dmi(
     let mut found_any = false;
     let mut denied_any = false;
     for field in DMI_ALLOWED_FILES {
-        match read_optional_trimmed(&dmi_dir.join(field), max_bytes) {
+        match read_optional_trimmed(root, &dmi_dir.join(field), max_bytes) {
             Ok(Some(value)) => {
                 found_any = true;
                 let (redacted, _) = redact_text(&value);
@@ -230,9 +230,9 @@ fn collect_pci(
     let mut devices = Vec::new();
     let mut unbound = Vec::new();
     for (slot, path) in entries {
-        let vendor = read_redacted_opt(&path.join("vendor"), max_bytes);
-        let device = read_redacted_opt(&path.join("device"), max_bytes);
-        let class = read_redacted_opt(&path.join("class"), max_bytes);
+        let vendor = read_redacted_opt(root, &path.join("vendor"), max_bytes);
+        let device = read_redacted_opt(root, &path.join("device"), max_bytes);
+        let class = read_redacted_opt(root, &path.join("class"), max_bytes);
         let driver = read_driver_basename(&path);
         let driver_json = match &driver {
             Ok(Some(name)) => json!(name),
@@ -309,9 +309,9 @@ fn collect_usb(
         if bus_id.contains(':') {
             continue;
         }
-        let vendor_id = read_redacted_opt(&path.join("idVendor"), max_bytes);
-        let product_id = read_redacted_opt(&path.join("idProduct"), max_bytes);
-        let product = read_redacted_opt(&path.join("product"), max_bytes);
+        let vendor_id = read_redacted_opt(root, &path.join("idVendor"), max_bytes);
+        let product_id = read_redacted_opt(root, &path.join("idProduct"), max_bytes);
+        let product = read_redacted_opt(root, &path.join("product"), max_bytes);
         if vendor_id.is_none() && product_id.is_none() && product.is_none() {
             continue;
         }
@@ -370,13 +370,13 @@ fn collect_power_supplies(
 
     let mut devices = Vec::new();
     for (name, path) in entries {
-        let supply_type = read_redacted_opt(&path.join("type"), max_bytes);
-        let status = read_redacted_opt(&path.join("status"), max_bytes);
-        let capacity = read_optional_trimmed(&path.join("capacity"), max_bytes)
+        let supply_type = read_redacted_opt(root, &path.join("type"), max_bytes);
+        let status = read_redacted_opt(root, &path.join("status"), max_bytes);
+        let capacity = read_optional_trimmed(root, &path.join("capacity"), max_bytes)
             .ok()
             .flatten()
             .and_then(|val| val.parse::<u64>().ok());
-        let cycle_count = read_optional_trimmed(&path.join("cycle_count"), max_bytes)
+        let cycle_count = read_optional_trimmed(root, &path.join("cycle_count"), max_bytes)
             .ok()
             .flatten()
             .and_then(|val| val.parse::<u64>().ok());
@@ -442,8 +442,8 @@ fn collect_hwmon(
 
     let mut sensors = Vec::new();
     for (device, path) in entries {
-        let name = read_redacted_opt(&path.join("name"), max_bytes);
-        let (temperatures, fans) = read_hwmon_inputs(&path, max_bytes);
+        let name = read_redacted_opt(root, &path.join("name"), max_bytes);
+        let (temperatures, fans) = read_hwmon_inputs(root, &path, max_bytes);
         sensors.push(json!({
             "device": redact_text(&device).0,
             "name": name,
@@ -462,7 +462,7 @@ fn collect_hwmon(
     push_sysfs(out, scan_id, "hardware.hwmon.sensors", json!(sensors), ts);
 }
 
-fn read_hwmon_inputs(dir: &Path, max_bytes: usize) -> (Vec<Value>, Vec<Value>) {
+fn read_hwmon_inputs(root: &Path, dir: &Path, max_bytes: usize) -> (Vec<Value>, Vec<Value>) {
     let DirEntries::Ready(files) = read_dir_sorted(dir, MAX_SYSFS_ENTRIES) else {
         return (Vec::new(), Vec::new());
     };
@@ -472,10 +472,10 @@ fn read_hwmon_inputs(dir: &Path, max_bytes: usize) -> (Vec<Value>, Vec<Value>) {
         if let Some(prefix) = file_name
             .strip_suffix("_input")
             .filter(|p| p.starts_with("temp") && p[4..].bytes().all(|b| b.is_ascii_digit()))
-            && let Ok(Some(raw)) = read_optional_trimmed(&file_path, max_bytes)
+            && let Ok(Some(raw)) = read_optional_trimmed(root, &file_path, max_bytes)
             && let Ok(millicelsius) = raw.parse::<i64>()
         {
-            let label = read_redacted_opt(&dir.join(format!("{prefix}_label")), max_bytes);
+            let label = read_redacted_opt(root, &dir.join(format!("{prefix}_label")), max_bytes);
             temperatures.push(json!({
                 "sensor": prefix,
                 "label": label,
@@ -484,10 +484,10 @@ fn read_hwmon_inputs(dir: &Path, max_bytes: usize) -> (Vec<Value>, Vec<Value>) {
         } else if let Some(prefix) = file_name
             .strip_suffix("_input")
             .filter(|p| p.starts_with("fan") && p[3..].bytes().all(|b| b.is_ascii_digit()))
-            && let Ok(Some(raw)) = read_optional_trimmed(&file_path, max_bytes)
+            && let Ok(Some(raw)) = read_optional_trimmed(root, &file_path, max_bytes)
             && let Ok(rpm) = raw.parse::<u64>()
         {
-            let label = read_redacted_opt(&dir.join(format!("{prefix}_label")), max_bytes);
+            let label = read_redacted_opt(root, &dir.join(format!("{prefix}_label")), max_bytes);
             fans.push(json!({
                 "sensor": prefix,
                 "label": label,
@@ -529,8 +529,8 @@ fn collect_device_classes(
     );
 }
 
-fn read_redacted_opt(path: &Path, max_bytes: usize) -> Option<String> {
-    read_optional_trimmed(path, max_bytes)
+fn read_redacted_opt(root: &Path, path: &Path, max_bytes: usize) -> Option<String> {
+    read_optional_trimmed(root, path, max_bytes)
         .ok()
         .flatten()
         .map(|raw| redact_text(&raw).0)

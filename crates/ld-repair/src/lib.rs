@@ -240,33 +240,6 @@ pub fn can_transition(from: RepairTransactionState, to: RepairTransactionState) 
     )
 }
 
-/// Validates canonical `ADR-009` step lifecycle transitions.
-pub fn can_step_transition(from: RepairStepState, to: RepairStepState) -> bool {
-    matches!(
-        (from, to),
-        (
-            RepairStepState::Pending,
-            RepairStepState::Checking | RepairStepState::Skipped
-        ) | (
-            RepairStepState::Checking,
-            RepairStepState::Ready | RepairStepState::Failed | RepairStepState::Skipped
-        ) | (
-            RepairStepState::Ready,
-            RepairStepState::Executing | RepairStepState::Skipped | RepairStepState::Failed
-        ) | (
-            RepairStepState::Executing,
-            RepairStepState::Verifying | RepairStepState::Failed | RepairStepState::RollingBack
-        ) | (
-            RepairStepState::Verifying,
-            RepairStepState::Succeeded | RepairStepState::Failed | RepairStepState::RollingBack
-        ) | (RepairStepState::Succeeded, RepairStepState::RollingBack)
-            | (
-                RepairStepState::RollingBack,
-                RepairStepState::RolledBack | RepairStepState::RollbackFailed
-            )
-    )
-}
-
 struct ReversibleHandle {
     step_record: RepairStepRecord,
     rollback_op_id: String,
@@ -1620,13 +1593,14 @@ impl RepairEngine {
             let step_idx = step_records
                 .iter()
                 .position(|rec| rec.id == item.step_record.id);
-            let mut step = item.step_record.clone();
-            step.state = RepairStepState::RollingBack;
+            let step_id = item.step_record.id;
+            let mut fallback_step = item.step_record.clone();
             if let Some(idx) = step_idx {
-                step_records[idx].clone_from(&step);
+                step_records[idx].state = RepairStepState::RollingBack;
                 self.persist_step(tx, step_records, idx, progress).await?;
             } else {
-                self.repository.upsert_step(&step).await?;
+                fallback_step.state = RepairStepState::RollingBack;
+                self.repository.upsert_step(&fallback_step).await?;
                 emit_progress(progress, tx, step_records);
             }
 
@@ -1635,7 +1609,7 @@ impl RepairEngine {
                 .check(FaultPoint::DuringRollback, rb_idx);
             let rb_result = match fault {
                 FaultAction::Continue if self.is_local_user_session_op(&item.rollback_op_id) => {
-                    let ctx = self.local_op_context(tx.id, step.id, &tx.audit_correlation_id, now);
+                    let ctx = self.local_op_context(tx.id, step_id, &tx.audit_correlation_id, now);
                     match self.registry.get(&item.rollback_op_id) {
                         Ok(op) => op.rollback(&item.rollback_handle, &ctx).await,
                         Err(err) => Err(err),
@@ -1672,13 +1646,14 @@ impl RepairEngine {
                 all_ok = false;
                 ("rollback_failed", RepairStepState::RollbackFailed)
             };
-            step.state = step_state;
-            step.completed_at = Some(now);
             if let Some(idx) = step_idx {
-                step_records[idx].clone_from(&step);
+                step_records[idx].state = step_state;
+                step_records[idx].completed_at = Some(now);
                 self.persist_step(tx, step_records, idx, progress).await?;
             } else {
-                self.repository.upsert_step(&step).await?;
+                fallback_step.state = step_state;
+                fallback_step.completed_at = Some(now);
+                self.repository.upsert_step(&fallback_step).await?;
                 emit_progress(progress, tx, step_records);
             }
             self.repository
@@ -2501,7 +2476,8 @@ mod tests {
             public_key_hex: "00112233445566778899aabbccddeeff".to_owned(),
             revoked: false,
             expires_at: UnixMillis(1_900_000_000_000),
-        }]);
+        }])
+        .expect("valid trust store");
         let mut pb = Playbook {
             id: "audio.inspect_local".to_owned(),
             version: "1.0.0".to_owned(),
@@ -2600,7 +2576,8 @@ mod tests {
             public_key_hex: "00112233445566778899aabbccddeeff".to_owned(),
             revoked: false,
             expires_at: UnixMillis(1_900_000_000_000),
-        }]);
+        }])
+        .expect("valid trust store");
         let mut pb = Playbook {
             id: "audio.inspect_local".to_owned(),
             version: "1.0.0".to_owned(),
@@ -2758,5 +2735,161 @@ mod tests {
         let last = recorded.last().expect("last event");
         assert_eq!(last.state, RepairTransactionState::Cancelled);
         assert!(!last.can_cancel);
+    }
+
+    struct FailingVerifyExecutor;
+
+    #[async_trait]
+    impl HostExecutor for FailingVerifyExecutor {
+        async fn run(
+            &self,
+            _program: &'static str,
+            args: &[String],
+            _timeout: Duration,
+        ) -> Result<CommandOutput, AppError> {
+            if args.iter().any(|a| a == "is-active") {
+                Ok(CommandOutput {
+                    exit_code: 3,
+                    stdout: "failed\n".to_owned(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(CommandOutput {
+                    exit_code: 0,
+                    stdout: "active\n".to_owned(),
+                    stderr: String::new(),
+                })
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn rollback_preserves_verification_failure_reason_and_details() {
+        let now = UnixMillis(1_800_000_000_000);
+        let storage = Arc::new(SqliteStorage::open_in_memory().expect("open db"));
+        let registry = Arc::new(OperationRegistry::with_user_session_operations(Arc::new(
+            FailingVerifyExecutor,
+        )));
+        let agent = Arc::new(CountingAgent {
+            calls: AtomicUsize::new(0),
+        });
+        let store = TrustStore::new(vec![TrustedKey {
+            key_id: "test-key-1".to_owned(),
+            algorithm: TEST_ALGORITHM.to_owned(),
+            public_key_hex: "00112233445566778899aabbccddeeff".to_owned(),
+            revoked: false,
+            expires_at: UnixMillis(1_900_000_000_000),
+        }])
+        .expect("valid trust store");
+        let mut pb = Playbook {
+            id: "audio.verify_fail_rollback".to_owned(),
+            version: "1.0.0".to_owned(),
+            title: "Restart PipeWire".to_owned(),
+            description: "Local user-session restart with verify & rollback.".to_owned(),
+            platforms: PlaybookPlatforms {
+                distro_ids: vec!["ubuntu".to_owned()],
+                architectures: vec!["x86_64".to_owned()],
+                init_systems: vec![InitSystem::Systemd],
+                min_kernel: None,
+                max_kernel: None,
+            },
+            risk: RepairRisk::Low,
+            requires_reboot: false,
+            review_status: ReviewStatus::Verified,
+            deprecation: None,
+            evidence_requirements: Vec::new(),
+            operations: vec![PlaybookStep {
+                id: "restart_pipewire".to_owned(),
+                operation_id: "systemd.user_service.restart".to_owned(),
+                arguments: json!({ "service_name": "pipewire" }),
+                timeout_seconds: 15,
+                preconditions: Vec::new(),
+                backup: BackupRequirement::None,
+                verify: Some(ld_playbooks::StepVerification {
+                    operation_id: "systemd.user_service.inspect".to_owned(),
+                    arguments: json!({ "service_name": "pipewire" }),
+                    expected_ok: true,
+                }),
+                rollback: Some(ld_playbooks::StepRollback {
+                    operation_id: "systemd.user_service.restart".to_owned(),
+                    arguments: json!({ "service_name": "pipewire" }),
+                }),
+            }],
+            signature: None,
+        };
+        pb.signature = Some(TestOnlyMockSignatureVerifier::sign_for_test(
+            &pb,
+            "test-key-1",
+            &store,
+            now,
+        ));
+        let engine = RepairEngine::new_local_user_session(
+            registry,
+            storage.clone(),
+            agent,
+            Arc::new(TestOnlyMockSignatureVerifier),
+            store,
+            Arc::new(NoopFaultInjector),
+            RiskPolicy::default(),
+        );
+        let outcome = engine
+            .execute_playbook(
+                &pb,
+                &PlatformTarget {
+                    distro_id: "ubuntu".to_owned(),
+                    architecture: "x86_64".to_owned(),
+                    init_system: InitSystem::Systemd,
+                    kernel_version: Some("6.12.0".to_owned()),
+                },
+                &RepairApprovalInput {
+                    approved_step_ids: vec!["restart_pipewire".to_owned()],
+                    typed_confirmation: None,
+                    impact_disclosed: true,
+                    recovery_guidance: None,
+                    is_fix_all: false,
+                    actor: "local-user".to_owned(),
+                },
+                now,
+            )
+            .await
+            .expect("execution returns rolled back outcome");
+        assert!(
+            matches!(
+                outcome.state,
+                RepairTransactionState::RolledBack | RepairTransactionState::RollbackFailed
+            ),
+            "expected rollback outcome, got {:?}",
+            outcome.state
+        );
+
+        let steps = storage
+            .list_steps(outcome.transaction_id)
+            .await
+            .expect("list steps");
+        assert_eq!(steps.len(), 1);
+        assert!(
+            matches!(
+                steps[0].state,
+                RepairStepState::RolledBack | RepairStepState::RollbackFailed
+            ),
+            "expected rolled back step state, got {:?}",
+            steps[0].state
+        );
+        assert!(
+            steps[0].error_code.is_some(),
+            "rollback must preserve step error_code, got {:#?}",
+            steps[0]
+        );
+        assert_eq!(
+            steps[0].verification_passed,
+            Some(false),
+            "rollback must preserve verification_passed=Some(false)"
+        );
+        assert_ne!(
+            steps[0].verification_details_json,
+            json!({}),
+            "rollback must preserve verification_details_json"
+        );
     }
 }

@@ -96,7 +96,7 @@ fn applies_migrations_0001_through_0003_and_excludes_token_column() {
     for t in ["knowledge_cache", "playbook_cache", "retention_runs"] {
         assert!(tables.contains(&t.to_owned()), "missing {t}");
     }
-    assert_eq!(storage.applied_migrations().unwrap(), vec![1, 2, 3]);
+    assert_eq!(storage.applied_migrations().unwrap(), vec![1, 2, 3, 4]);
     assert!(storage.integrity_check().unwrap());
     assert!(
         !storage
@@ -270,4 +270,86 @@ async fn persists_and_reads_scan_evidence_and_findings_atomically() {
     assert_eq!(storage.get_scan(scan_id).await.unwrap(), Some(finished));
     let listed = storage.list_findings(scan_id).await.unwrap();
     assert_eq!(listed, vec![finding]);
+}
+
+#[test]
+fn open_does_not_chmod_preexisting_parent_directory() {
+    let tmp = TempDir::new("preexisting-parent");
+    let parent = tmp.0.join("shared");
+    fs::create_dir_all(&parent).unwrap();
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).unwrap();
+    let db_path = parent.join("test.db");
+
+    {
+        let _storage = SqliteStorage::open(&db_path).unwrap();
+    }
+
+    let parent_mode = fs::metadata(&parent).unwrap().permissions().mode() & 0o777;
+    let file_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        parent_mode, 0o755,
+        "pre-existing parent directory permissions must not be changed to 0700"
+    );
+    assert_eq!(file_mode, 0o600);
+}
+
+#[tokio::test]
+async fn retention_cleanup_preserves_audit_chain_verification() {
+    use ld_domain::AuditEventId;
+    use ld_storage::{NewAuditEvent, RepairRepository};
+
+    let storage = SqliteStorage::open_in_memory().unwrap();
+    let day_ms = 86_400_000_i64;
+    let now = UnixMillis(400 * day_ms);
+
+    let old_event = NewAuditEvent {
+        id: AuditEventId::new(),
+        transaction_id: None,
+        correlation_id: "corr-old".to_owned(),
+        actor: "engine".to_owned(),
+        event_type: "old.event".to_owned(),
+        operation_id: None,
+        authorization_result: None,
+        outcome: "ok".to_owned(),
+        details_json: json!({}),
+        created_at: UnixMillis(10 * day_ms),
+    };
+    let old_event_2 = NewAuditEvent {
+        id: AuditEventId::new(),
+        created_at: UnixMillis(20 * day_ms),
+        ..old_event.clone()
+    };
+    let recent_event = NewAuditEvent {
+        id: AuditEventId::new(),
+        correlation_id: "corr-recent".to_owned(),
+        event_type: "recent.event".to_owned(),
+        created_at: UnixMillis(350 * day_ms),
+        ..old_event.clone()
+    };
+    storage.append_audit_event(&old_event).await.unwrap();
+    storage.append_audit_event(&old_event_2).await.unwrap();
+    storage.append_audit_event(&recent_event).await.unwrap();
+    assert!(storage.verify_audit_chain().unwrap());
+
+    let report = storage.run_retention_cleanup(now, 30, 180).unwrap();
+    assert_eq!(report.audit_deleted, 2);
+    assert!(
+        storage.verify_audit_chain().unwrap(),
+        "audit chain must remain valid after retention cleanup"
+    );
+
+    // A subsequent no-op retention run must keep the chain valid too.
+    let report2 = storage.run_retention_cleanup(now, 30, 180).unwrap();
+    assert_eq!(report2.audit_deleted, 0);
+    assert!(storage.verify_audit_chain().unwrap());
+
+    // Appending a new event continues the chain validly.
+    let newer_event = NewAuditEvent {
+        id: AuditEventId::new(),
+        correlation_id: "corr-newer".to_owned(),
+        created_at: UnixMillis(399 * day_ms),
+        ..recent_event
+    };
+    storage.append_audit_event(&newer_event).await.unwrap();
+    assert!(storage.verify_audit_chain().unwrap());
 }

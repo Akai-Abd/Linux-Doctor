@@ -13,7 +13,7 @@ use ld_config::redact_text;
 use ld_domain::{
     AppError, DiagnosticCategory, Evidence, EvidenceSource, ScanId, ScanRequest, UnixMillis,
 };
-use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file};
+use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file_contained};
 use serde_json::{Map, Value, json};
 use std::fmt;
 use std::path::PathBuf;
@@ -98,7 +98,8 @@ impl Collector for AudioCollector {
         let (alsa_cards, mut records) = {
             let cards_res = run_bounded(ctx.timeout_ms, move || {
                 // Preserve ErrorCode::NotFound when proc/asound/cards itself is absent.
-                let raw = read_bounded_file(&root.join("proc/asound/cards"), max_bytes)?;
+                let raw =
+                    read_bounded_file_contained(&root, &root.join("proc/asound/cards"), max_bytes)?;
                 let cards: Vec<String> = raw
                     .lines()
                     .filter(|line| is_alsa_card_header(line))

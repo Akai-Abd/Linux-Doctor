@@ -90,9 +90,9 @@ fn redact_finding(finding: &Finding, totals: &mut RedactionCountsSummary) -> Fin
 
 fn redact_evidence(ev: &Evidence, totals: &mut RedactionCountsSummary) -> Evidence {
     let mut out = ev.clone();
+    out.key = apply_redaction(&out.key, totals);
+    out.unit = out.unit.as_deref().map(|u| apply_redaction(u, totals));
     if ev.redaction == RedactionLevel::Public {
-        out.key = apply_redaction(&out.key, totals);
-        out.unit = out.unit.as_deref().map(|u| apply_redaction(u, totals));
         out.value = redact_json_value(&ev.value, totals);
     } else {
         out.value = Value::String("[EXCLUDED_BY_POLICY]".to_owned());
@@ -101,7 +101,8 @@ fn redact_evidence(ev: &Evidence, totals: &mut RedactionCountsSummary) -> Eviden
     out
 }
 
-fn redact_json_value(value: &Value, totals: &mut RedactionCountsSummary) -> Value {
+/// Recursively redacts strings, keys, and sensitive key values inside a JSON value.
+pub fn redact_json_value(value: &Value, totals: &mut RedactionCountsSummary) -> Value {
     match value {
         Value::String(text) => Value::String(apply_redaction(text, totals)),
         Value::Array(items) => Value::Array(

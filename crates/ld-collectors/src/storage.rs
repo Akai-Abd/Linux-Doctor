@@ -13,7 +13,7 @@ use ld_config::redact_text;
 use ld_domain::{
     AppError, DiagnosticCategory, Evidence, EvidenceSource, ScanId, ScanRequest, UnixMillis,
 };
-use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file};
+use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file_contained};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -356,7 +356,7 @@ impl StorageFsSnapshot {
 }
 
 fn collect_storage_fs(root: &Path, max_bytes: usize) -> Result<StorageFsSnapshot, AppError> {
-    let raw_mounts = read_bounded_file(&root.join("proc/mounts"), max_bytes)?;
+    let raw_mounts = read_bounded_file_contained(root, &root.join("proc/mounts"), max_bytes)?;
     let (mount_count, readonly_mounts) = parse_mounts(&raw_mounts);
     let block_info = read_block_devices(root, max_bytes);
     let (raid_arrays, raid_degraded_arrays) = read_mdstat(root, max_bytes);
@@ -456,27 +456,27 @@ fn read_block_devices(root: &Path, max_bytes: usize) -> BlockDeviceInfo {
         if name.starts_with("loop") || name.starts_with("ram") {
             continue;
         }
-        let size_bytes = read_optional_trimmed(&path.join("size"), max_bytes)
+        let size_bytes = read_optional_trimmed(root, &path.join("size"), max_bytes)
             .ok()
             .flatten()
             .and_then(|s| s.parse::<u64>().ok())
             .and_then(|sectors| sectors.checked_mul(512));
-        let removable = read_bool_flag(&path.join("removable"), max_bytes);
-        let read_only = read_bool_flag(&path.join("ro"), max_bytes);
-        let rotational = read_bool_flag(&path.join("queue/rotational"), max_bytes);
-        let model = read_optional_trimmed(&path.join("device/model"), max_bytes)
+        let removable = read_bool_flag(root, &path.join("removable"), max_bytes);
+        let read_only = read_bool_flag(root, &path.join("ro"), max_bytes);
+        let rotational = read_bool_flag(root, &path.join("queue/rotational"), max_bytes);
+        let model = read_optional_trimmed(root, &path.join("device/model"), max_bytes)
             .ok()
             .flatten()
             .map(|m| redact_text(&m).0);
 
         if name.starts_with("dm-") {
             // Inspect dm/uuid prefixes only; never emit raw dm/uuid values.
-            if let Some(uuid) = read_optional_trimmed(&path.join("dm/uuid"), max_bytes)
+            if let Some(uuid) = read_optional_trimmed(root, &path.join("dm/uuid"), max_bytes)
                 .ok()
                 .flatten()
             {
                 if uuid.starts_with("LVM-") {
-                    let dm_name = read_optional_trimmed(&path.join("dm/name"), max_bytes)
+                    let dm_name = read_optional_trimmed(root, &path.join("dm/name"), max_bytes)
                         .ok()
                         .flatten()
                         .map_or_else(|| name.clone(), |raw| redact_uuids(&redact_text(&raw).0));
@@ -518,7 +518,7 @@ fn read_block_devices(root: &Path, max_bytes: usize) -> BlockDeviceInfo {
 }
 
 fn read_mdstat(root: &Path, max_bytes: usize) -> (Vec<String>, Vec<String>) {
-    let Ok(Some(raw)) = read_optional_trimmed(&root.join("proc/mdstat"), max_bytes) else {
+    let Ok(Some(raw)) = read_optional_trimmed(root, &root.join("proc/mdstat"), max_bytes) else {
         return (Vec::new(), Vec::new());
     };
     let mut arrays = Vec::new();
@@ -954,8 +954,8 @@ fn is_kernel_io_error(line: &str) -> bool {
     .any(|pattern| lower.contains(pattern))
 }
 
-fn read_bool_flag(path: &Path, max_bytes: usize) -> Option<bool> {
-    match read_optional_trimmed(path, max_bytes)
+fn read_bool_flag(root: &Path, path: &Path, max_bytes: usize) -> Option<bool> {
+    match read_optional_trimmed(root, path, max_bytes)
         .ok()
         .flatten()?
         .as_str()

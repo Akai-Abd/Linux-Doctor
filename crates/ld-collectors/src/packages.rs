@@ -16,7 +16,7 @@ use ld_domain::{
 };
 use ld_platform::{
     DEFAULT_MAX_FILE_BYTES, detect_init_system, detect_package_managers, parse_os_release,
-    read_bounded_file,
+    read_bounded_file_contained,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -442,15 +442,18 @@ fn collect_apt_fs_snapshot(root: &Path, max_status_bytes: usize) -> AptFsSnapsho
 
 fn discover_os_info_sync(root: &Path) -> Result<OsInfo, AppError> {
     let primary = root.join("etc/os-release");
-    let content = match read_bounded_file(&primary, DEFAULT_MAX_FILE_BYTES) {
+    let content = match read_bounded_file_contained(root, &primary, DEFAULT_MAX_FILE_BYTES) {
         Ok(data) => data,
-        Err(err) if err.code == ErrorCode::NotFound => {
-            read_bounded_file(&root.join("usr/lib/os-release"), DEFAULT_MAX_FILE_BYTES)?
-        }
+        Err(err) if err.code == ErrorCode::NotFound => read_bounded_file_contained(
+            root,
+            &root.join("usr/lib/os-release"),
+            DEFAULT_MAX_FILE_BYTES,
+        )?,
         Err(err) => return Err(err),
     };
     let release = parse_os_release(&content)?;
-    let raw_kernel = read_bounded_file(&root.join("proc/sys/kernel/osrelease"), 256)?;
+    let raw_kernel =
+        read_bounded_file_contained(root, &root.join("proc/sys/kernel/osrelease"), 256)?;
     let kernel_release = raw_kernel.trim().to_owned();
     if kernel_release.is_empty() {
         return Err(package_error(
@@ -1197,7 +1200,7 @@ fn read_dpkg_status(
         return DpkgStatusSummary::default();
     }
 
-    let raw = match read_bounded_file(&path, max_status_bytes) {
+    let raw = match read_bounded_file_contained(root, &path, max_status_bytes) {
         Ok(content) => content,
         Err(err) => {
             limitations.push(format!(
@@ -1348,7 +1351,7 @@ fn scan_apt_repositories(root: &Path, limitations: &mut Vec<String>) -> Vec<Stri
     }
 
     for path in paths {
-        let content = match read_bounded_file(&path, MAX_APT_SOURCE_BYTES) {
+        let content = match read_bounded_file_contained(root, &path, MAX_APT_SOURCE_BYTES) {
             Ok(raw) => raw,
             Err(err) if err.code == ErrorCode::NotFound => continue,
             Err(err) if err.code == ErrorCode::PermissionDenied => {

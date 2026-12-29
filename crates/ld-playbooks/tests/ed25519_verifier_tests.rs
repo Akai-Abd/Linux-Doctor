@@ -115,7 +115,7 @@ fn add_ed25519_order_l_to_s(sig_bytes: &[u8; 64]) -> [u8; 64] {
 #[test]
 fn valid_ed25519_playbook_signature_passes_validate_playbook() {
     let key = signing_key(0x11);
-    let trust_store = TrustStore::new([trusted_key("rel-2026", &key, false, EXPIRES)]);
+    let trust_store = TrustStore::new([trusted_key("rel-2026", &key, false, EXPIRES)]).unwrap();
     let mut playbook = sample_playbook();
     playbook.signature = Some(sign_playbook(&playbook, "rel-2026", &key));
 
@@ -151,10 +151,11 @@ fn rejects_tampered_payload_wrong_key_revoked_expired_empty_trust_store() {
     let mut playbook = sample_playbook();
     playbook.signature = Some(sign_playbook(&playbook, "rel-2026", &key));
 
-    let valid_store = TrustStore::new([trusted_key("rel-2026", &key, false, EXPIRES)]);
-    let wrong_key_store = TrustStore::new([trusted_key("rel-2026", &other_key, false, EXPIRES)]);
-    let revoked_store = TrustStore::new([trusted_key("rel-2026", &key, true, EXPIRES)]);
-    let expired_store = TrustStore::new([trusted_key("rel-2026", &key, false, NOW)]);
+    let valid_store = TrustStore::new([trusted_key("rel-2026", &key, false, EXPIRES)]).unwrap();
+    let wrong_key_store =
+        TrustStore::new([trusted_key("rel-2026", &other_key, false, EXPIRES)]).unwrap();
+    let revoked_store = TrustStore::new([trusted_key("rel-2026", &key, true, EXPIRES)]).unwrap();
+    let expired_store = TrustStore::new([trusted_key("rel-2026", &key, false, NOW)]).unwrap();
     let empty_store = TrustStore::default();
 
     let mut tampered = playbook.clone();
@@ -192,7 +193,7 @@ fn rejects_uppercase_hex_wrong_lengths_and_non_ed25519_algorithm() {
         signed_at: NOW,
     };
 
-    let valid_store = TrustStore::new([trusted_key("rel-2026", &key, false, EXPIRES)]);
+    let valid_store = TrustStore::new([trusted_key("rel-2026", &key, false, EXPIRES)]).unwrap();
 
     // Uppercase hex in signature
     let mut upper_sig = valid_sig.clone();
@@ -208,7 +209,7 @@ fn rejects_uppercase_hex_wrong_lengths_and_non_ed25519_algorithm() {
     // Uppercase hex in trusted public key
     let mut upper_pk = trusted_key("rel-2026", &key, false, EXPIRES);
     upper_pk.public_key_hex = upper_pk.public_key_hex.to_ascii_uppercase();
-    let upper_pk_store = TrustStore::new([upper_pk]);
+    let upper_pk_store = TrustStore::new([upper_pk]).unwrap();
     assert_eq!(
         Ed25519SignatureVerifier
             .verify_signature(&payload, &valid_sig, &upper_pk_store, NOW)
@@ -242,7 +243,7 @@ fn rejects_uppercase_hex_wrong_lengths_and_non_ed25519_algorithm() {
     // Wrong public key byte length (31 bytes)
     let mut short_pk = trusted_key("rel-2026", &key, false, EXPIRES);
     short_pk.public_key_hex = encode_hex(&key.verifying_key().as_bytes()[..31]);
-    let short_pk_store = TrustStore::new([short_pk]);
+    let short_pk_store = TrustStore::new([short_pk]).unwrap();
     assert_eq!(
         Ed25519SignatureVerifier
             .verify_signature(&payload, &valid_sig, &short_pk_store, NOW)
@@ -259,7 +260,7 @@ fn rejects_uppercase_hex_wrong_lengths_and_non_ed25519_algorithm() {
         revoked: false,
         expires_at: EXPIRES,
     };
-    let other_alg_store = TrustStore::new([other_alg_key]);
+    let other_alg_store = TrustStore::new([other_alg_key]).unwrap();
     let mut other_alg_sig = valid_sig.clone();
     other_alg_sig.algorithm = "ed448".to_owned();
     assert_eq!(
@@ -281,4 +282,25 @@ fn rejects_uppercase_hex_wrong_lengths_and_non_ed25519_algorithm() {
             .code,
         ErrorCode::PlaybookInvalid
     );
+}
+
+#[test]
+fn rejects_duplicate_key_id_and_aliased_public_key() {
+    let key = signing_key(0xAB);
+
+    // Duplicate key_id must be rejected instead of overwriting a revoked key.
+    let dup_err = TrustStore::new([
+        trusted_key("rel-2026", &key, true, EXPIRES),
+        trusted_key("rel-2026", &key, false, EXPIRES),
+    ])
+    .expect_err("duplicate key_id must be rejected");
+    assert_eq!(dup_err.code, ErrorCode::PlaybookInvalid);
+
+    // Same public key bytes under a second key_id must be rejected.
+    let alias_err = TrustStore::new([
+        trusted_key("rel-2026", &key, true, EXPIRES),
+        trusted_key("rel-2026-alias", &key, false, EXPIRES),
+    ])
+    .expect_err("aliased public key must be rejected");
+    assert_eq!(alias_err.code, ErrorCode::PlaybookInvalid);
 }

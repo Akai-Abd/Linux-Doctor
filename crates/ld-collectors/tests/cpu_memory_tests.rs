@@ -181,3 +181,21 @@ async fn returns_not_found_when_procfs_files_missing() {
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::NotFound);
 }
+
+#[tokio::test]
+async fn rejects_symlink_escaping_fixture_root() {
+    let root = TempRoot::new("symlink-escape");
+    let outside = TempRoot::new("outside");
+    let secret = outside.0.join("secret-cpuinfo");
+    fs::write(&secret, "processor\t: 0\nmodel name\t: Leaked CPU\n").unwrap();
+    fs::create_dir_all(root.0.join("proc")).unwrap();
+    std::os::unix::fs::symlink(&secret, root.0.join("proc/cpuinfo")).unwrap();
+    root.write("proc/meminfo", "MemTotal: 1024 kB\nMemAvailable: 512 kB\n");
+
+    let collector = CpuMemoryCollector::with_root(&root.0, 64 * 1024);
+    let err = collector
+        .collect(&sample_request(), &sample_context())
+        .await
+        .expect_err("symlink escaping fixture root must be rejected");
+    assert_eq!(err.code, ErrorCode::InvalidArgument);
+}

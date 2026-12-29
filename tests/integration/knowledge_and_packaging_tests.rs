@@ -151,14 +151,16 @@ impl KnowledgeTransport for MockTransport {
 
 fn sample_trust_store() -> ContentTrustStore {
     let mut store = ContentTrustStore::new();
-    store.add_key(TrustedKey {
-        key_id: "release-key-2026".to_owned(),
-        algorithm: "ed25519".to_owned(),
-        public_key_bytes: vec![1_u8; 32],
-        not_before: UnixMillis(1_700_000_000_000),
-        not_after: Some(UnixMillis(1_900_000_000_000)),
-        revoked: false,
-    });
+    store
+        .add_key(TrustedKey {
+            key_id: "release-key-2026".to_owned(),
+            algorithm: "ed25519".to_owned(),
+            public_key_bytes: vec![1_u8; 32],
+            not_before: UnixMillis(1_700_000_000_000),
+            not_after: Some(UnixMillis(1_900_000_000_000)),
+            revoked: false,
+        })
+        .expect("valid sample trust store key");
     store
 }
 
@@ -945,24 +947,36 @@ async fn offline_startup_and_remote_outages_work_across_all_seven_endpoints() {
     assert_eq!(fallback.0.items.len(), 1);
 
     let article_body = "Check PipeWire service status.";
+    let mut article_payload = KnowledgeArticle {
+        id: "kb-audio-0042".to_owned(),
+        title: "Diagnosing PipeWire".to_owned(),
+        summary: "Checks service state.".to_owned(),
+        body_markdown: article_body.to_owned(),
+        source: "Linux Doctor".to_owned(),
+        source_url: Some("https://knowledge.linuxdoctor.example/articles/42".to_owned()),
+        license: Some("CC-BY-SA-4.0".to_owned()),
+        review_status: ReviewStatus::Verified,
+        updated_at: NOW,
+        compatibility: json!({"distribution_ids": ["fedora"]}),
+        content_hash: sha256_hex(article_body.as_bytes()),
+        signature: None,
+    };
+    let mut article_sig = ContentSignature {
+        algorithm: "ed25519".to_owned(),
+        key_id: "release-key-2026".to_owned(),
+        signature_b64: String::new(),
+        signed_at: UnixMillis(1_750_000_000_000),
+        expires_at: Some(UnixMillis(1_850_000_000_000)),
+    };
+    let article_digest =
+        ld_knowledge::trust::canonical_article_digest(&article_payload, &article_sig);
+    article_sig.signature_b64 = format!("test-sig:release-key-2026:{article_digest}");
+    article_payload.signature = Some(article_sig);
     transport
         .set_json(
             "GET /api/v1/knowledge/articles/kb-audio-0042",
             200,
-            &KnowledgeArticle {
-                id: "kb-audio-0042".to_owned(),
-                title: "Diagnosing PipeWire".to_owned(),
-                summary: "Checks service state.".to_owned(),
-                body_markdown: article_body.to_owned(),
-                source: "Linux Doctor".to_owned(),
-                source_url: Some("https://knowledge.linuxdoctor.example/articles/42".to_owned()),
-                license: Some("CC-BY-SA-4.0".to_owned()),
-                review_status: ReviewStatus::Verified,
-                updated_at: NOW,
-                compatibility: json!({"distribution_ids": ["fedora"]}),
-                content_hash: sha256_hex(article_body.as_bytes()),
-                signature: None,
-            },
+            &article_payload,
         )
         .await;
     let article = client

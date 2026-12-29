@@ -193,7 +193,7 @@ fn keygen_sign_verify_and_ld_app_service_roundtrip() {
     assert_eq!(sig.algorithm, "ed25519");
     assert_eq!(sig.signed_at, UnixMillis(SIGNED_AT_MS));
     let payload = canonical_playbook_payload(&playbook).expect("canonical payload");
-    let trust_store = to_playbooks_trust_store(&entries);
+    let trust_store = to_playbooks_trust_store(&entries).expect("valid trust store");
     Ed25519SignatureVerifier
         .verify_signature(&payload, sig, &trust_store, UnixMillis(verify_now))
         .expect("ed25519 verify_strict succeeds");

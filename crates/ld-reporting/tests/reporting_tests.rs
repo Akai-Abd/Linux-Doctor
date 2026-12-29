@@ -136,3 +136,38 @@ fn redacts_json_object_keys_sensitive_key_names_and_excludes_local_only_evidence
     assert_eq!(report.redaction_counts.excluded_evidence, 1);
     assert!(report.redaction_counts.secrets >= 1);
 }
+
+#[test]
+fn redacts_key_and_unit_for_non_public_evidence() {
+    let scan_id = ScanId::new();
+    let summary = ScanSummary {
+        id: scan_id,
+        status: ScanStatus::Completed,
+        started_at: UnixMillis(1),
+        completed_at: Some(UnixMillis(2)),
+        collectors_total: 1,
+        collectors_completed: 1,
+        findings_total: 0,
+        errors_total: 0,
+    };
+    let evidence = vec![Evidence {
+        id: EvidenceId::new(),
+        scan_id,
+        collector_id: "c1".to_owned(),
+        key: "secret./home/eve/token=XYZ_123".to_owned(),
+        value: json!("MUST_BE_EXCLUDED"),
+        unit: Some("peer 192.168.1.50".to_owned()),
+        observed_at: UnixMillis(1),
+        source: EvidenceSource::Journal,
+        redaction: RedactionLevel::Sensitive,
+    }];
+    let report = build_redacted_report(&summary, &[], &evidence, UnixMillis(3));
+    let encoded = serde_json::to_string(&report).unwrap();
+    for leaked in ["eve", "XYZ_123", "192.168.1.50", "MUST_BE_EXCLUDED"] {
+        assert!(!encoded.contains(leaked), "leaked '{leaked}' in: {encoded}");
+    }
+    assert_eq!(report.redaction_counts.excluded_evidence, 1);
+    assert!(report.redaction_counts.home_paths >= 1);
+    assert!(report.redaction_counts.secrets >= 1);
+    assert!(report.redaction_counts.ip_addresses >= 1);
+}

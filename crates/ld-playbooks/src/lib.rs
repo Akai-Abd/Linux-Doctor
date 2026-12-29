@@ -232,10 +232,32 @@ pub struct TrustStore {
 }
 
 impl TrustStore {
-    /// Builds a trust store indexed by `key_id`.
-    pub fn new(keys: impl IntoIterator<Item = TrustedKey>) -> Self {
-        let map = keys.into_iter().map(|k| (k.key_id.clone(), k)).collect();
-        Self { keys: map }
+    /// Builds a trust store indexed by `key_id`, rejecting duplicate IDs or public key aliases.
+    ///
+    /// # Errors
+    ///
+    /// Returns `PlaybookInvalid` if duplicate `key_id` entries or duplicate `public_key_hex`
+    /// values (compared ASCII case-insensitively) are present.
+    pub fn new(keys: impl IntoIterator<Item = TrustedKey>) -> Result<Self, AppError> {
+        let mut map = BTreeMap::new();
+        let mut seen_public_keys = std::collections::BTreeSet::new();
+        for key in keys {
+            if map.contains_key(&key.key_id) {
+                return Err(playbook_error(
+                    ErrorCode::PlaybookInvalid,
+                    "Duplicate trusted signing key_id entries are rejected.",
+                ));
+            }
+            let normalized_pk = key.public_key_hex.to_ascii_lowercase();
+            if !seen_public_keys.insert(normalized_pk) {
+                return Err(playbook_error(
+                    ErrorCode::PlaybookInvalid,
+                    "Duplicate public_key_hex found across distinct trusted key_id entries.",
+                ));
+            }
+            map.insert(key.key_id.clone(), key);
+        }
+        Ok(Self { keys: map })
     }
 
     /// Validates that `signature` references a known, unrevoked, unexpired key with matching algorithm.

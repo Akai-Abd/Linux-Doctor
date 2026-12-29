@@ -1580,12 +1580,13 @@ fn unavailable_risk_display() -> RiskDisplay {
 }
 
 fn evidence_to_dto(ev: &Evidence) -> EvidenceItemDto {
+    let mut totals = ld_reporting::RedactionCountsSummary::default();
     let value_display = if ev.redaction == RedactionLevel::Public {
-        let raw = match &ev.value {
-            serde_json::Value::String(s) => s.clone(),
+        let redacted = ld_reporting::redact_json_value(&ev.value, &mut totals);
+        match redacted {
+            serde_json::Value::String(s) => s,
             other => other.to_string(),
-        };
-        redact_text(&raw).0
+        }
     } else {
         "[EXCLUDED_BY_POLICY]".to_owned()
     };
@@ -3249,5 +3250,43 @@ mod tests {
         assert!(hidden.partitions.is_empty());
         assert!(hidden.complex_layouts_summary.is_none());
         assert!(hidden.io_error_summary.is_none());
+    }
+
+    #[test]
+    fn evidence_to_dto_redacts_sensitive_json_object_keys_for_public_evidence() {
+        let ev = mk_test_ev(
+            "http.headers",
+            serde_json::json!({
+                "authorization": "RAW_HEADER_CRED_999",
+                "peer_ip": "192.168.1.42"
+            }),
+            RedactionLevel::Public,
+        );
+        let dto = evidence_to_dto(&ev);
+        for leaked in ["RAW_HEADER_CRED_999", "192.168.1.42"] {
+            assert!(
+                !dto.value_display.contains(leaked),
+                "leaked '{leaked}' in: {}",
+                dto.value_display
+            );
+        }
+        assert!(dto.value_display.contains("[REDACTED]"));
+
+        // Non-public evidence must also redact key/unit.
+        let mut sensitive = mk_test_ev(
+            "secret./home/eve/token=NONPUBLIC_TOK",
+            serde_json::json!("MUST_BE_EXCLUDED"),
+            RedactionLevel::Sensitive,
+        );
+        sensitive.unit = Some("host 192.168.1.77".to_owned());
+        let sensitive_dto = evidence_to_dto(&sensitive);
+        for leaked in ["eve", "NONPUBLIC_TOK", "192.168.1.77", "MUST_BE_EXCLUDED"] {
+            assert!(
+                !sensitive_dto.key.contains(leaked)
+                    && !sensitive_dto.value_display.contains(leaked)
+                    && !sensitive_dto.unit.as_deref().unwrap_or("").contains(leaked),
+                "leaked '{leaked}' in non-public DTO: {sensitive_dto:?}"
+            );
+        }
     }
 }

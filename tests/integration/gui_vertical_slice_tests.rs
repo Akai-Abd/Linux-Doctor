@@ -1793,7 +1793,7 @@ fn assert_boot_kernel_qml_contract() {
 
 async fn seed_offline_search_cache(db_path: &Path) {
     let storage = SqliteStorage::open(db_path).expect("open sqlite storage");
-    assert_eq!(storage.applied_migrations().unwrap(), vec![1, 2, 3]);
+    assert_eq!(storage.applied_migrations().unwrap(), vec![1, 2, 3, 4]);
 
     let fetched_at = UnixMillis(1_700_000_000_000);
     // Unexpired verified cache entry containing sensitive path/secret/IP to verify redaction.

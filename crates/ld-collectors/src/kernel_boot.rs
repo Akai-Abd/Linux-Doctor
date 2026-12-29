@@ -14,7 +14,7 @@ use ld_domain::{
     AppError, DiagnosticCategory, ErrorCode, Evidence, EvidenceSource, ScanId, ScanRequest,
     UnixMillis,
 };
-use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file};
+use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file_contained};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -850,7 +850,11 @@ impl KernelBootCollector {
 }
 
 fn read_running_kernel(root: &Path) -> (Option<String>, &'static str) {
-    match read_bounded_file(&root.join("proc/sys/kernel/osrelease"), MAX_OSRELEASE_BYTES) {
+    match read_bounded_file_contained(
+        root,
+        &root.join("proc/sys/kernel/osrelease"),
+        MAX_OSRELEASE_BYTES,
+    ) {
         Ok(raw) => {
             let trimmed = redact_trimmed(&raw);
             if trimmed.is_empty() {
@@ -917,7 +921,7 @@ fn has_matching_initramfs(boot_dir: &Path, version: &str) -> bool {
 }
 
 fn read_modules(root: &Path, max_bytes: usize) -> (&'static str, u64, Vec<String>) {
-    match read_bounded_file(&root.join("proc/modules"), max_bytes) {
+    match read_bounded_file_contained(root, &root.join("proc/modules"), max_bytes) {
         Ok(raw) => {
             let mut names = BTreeSet::new();
             for line in raw.lines() {
@@ -935,7 +939,9 @@ fn read_modules(root: &Path, max_bytes: usize) -> (&'static str, u64, Vec<String
 }
 
 fn read_kernel_taint(root: &Path) -> Option<u64> {
-    let raw = read_bounded_file(&root.join("proc/sys/kernel/tainted"), MAX_TAINT_BYTES).ok()?;
+    let raw =
+        read_bounded_file_contained(root, &root.join("proc/sys/kernel/tainted"), MAX_TAINT_BYTES)
+            .ok()?;
     raw.trim().parse::<u64>().ok()
 }
 
@@ -1019,7 +1025,7 @@ fn inspect_bootloader_markers(root: &Path, max_bytes: usize) -> BootloaderFsStat
         let grub_cfg = root.join(rel);
         match marker_presence(&grub_cfg) {
             MarkerState::Present => {
-                return match read_bounded_file(&grub_cfg, max_bytes) {
+                return match read_bounded_file_contained(root, &grub_cfg, max_bytes) {
                     Ok(content) => BootloaderFsState {
                         kind: "grub",
                         entry_count: Some(count_grub_menu_entries(&content)),

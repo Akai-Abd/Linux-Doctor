@@ -15,7 +15,7 @@ use ld_domain::{
     AppError, DiagnosticCategory, ErrorCode, Evidence, EvidenceSource, ScanId, ScanRequest,
     UnixMillis,
 };
-use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file};
+use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file_contained};
 use serde_json::{Value, json};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -175,8 +175,16 @@ impl CpuMemoryCollector {
         scan_id: ScanId,
         observed_at: UnixMillis,
     ) -> Result<Vec<Evidence>, AppError> {
-        let cpu_raw = read_bounded_file(&self.root.join("proc/cpuinfo"), self.max_file_bytes)?;
-        let mem_raw = read_bounded_file(&self.root.join("proc/meminfo"), self.max_file_bytes)?;
+        let cpu_raw = read_bounded_file_contained(
+            &self.root,
+            &self.root.join("proc/cpuinfo"),
+            self.max_file_bytes,
+        )?;
+        let mem_raw = read_bounded_file_contained(
+            &self.root,
+            &self.root.join("proc/meminfo"),
+            self.max_file_bytes,
+        )?;
 
         let cpu = parse_cpuinfo(&cpu_raw)?;
         let mem = parse_meminfo(&mem_raw)?;
@@ -375,7 +383,7 @@ fn collect_load_average(
     observed_at: UnixMillis,
     out: &mut Vec<Evidence>,
 ) {
-    let Ok(Some(raw)) = read_optional_trimmed(&root.join("proc/loadavg"), max_bytes) else {
+    let Ok(Some(raw)) = read_optional_trimmed(root, &root.join("proc/loadavg"), max_bytes) else {
         return;
     };
     let mut parts = raw.split_whitespace();
@@ -419,7 +427,8 @@ fn collect_cpufreq(
     out: &mut Vec<Evidence>,
 ) {
     let cpufreq = root.join("sys/devices/system/cpu/cpu0/cpufreq");
-    if let Ok(Some(gov)) = read_optional_trimmed(&cpufreq.join("scaling_governor"), max_bytes) {
+    if let Ok(Some(gov)) = read_optional_trimmed(root, &cpufreq.join("scaling_governor"), max_bytes)
+    {
         out.push(make_procfs(
             scan_id,
             "cpu.scaling_governor",
@@ -428,11 +437,11 @@ fn collect_cpufreq(
             observed_at,
         ));
     }
-    let freq_raw = read_optional_trimmed(&cpufreq.join("scaling_cur_freq"), max_bytes)
+    let freq_raw = read_optional_trimmed(root, &cpufreq.join("scaling_cur_freq"), max_bytes)
         .ok()
         .flatten()
         .or_else(|| {
-            read_optional_trimmed(&cpufreq.join("cpuinfo_cur_freq"), max_bytes)
+            read_optional_trimmed(root, &cpufreq.join("cpuinfo_cur_freq"), max_bytes)
                 .ok()
                 .flatten()
         });
@@ -458,7 +467,7 @@ fn collect_pressure(
         ("proc/pressure/cpu", "cpu.pressure_some_avg10"),
         ("proc/pressure/memory", "memory.pressure_some_avg10"),
     ] {
-        if let Ok(Some(raw)) = read_optional_trimmed(&root.join(rel), max_bytes)
+        if let Ok(Some(raw)) = read_optional_trimmed(root, &root.join(rel), max_bytes)
             && let Some(avg10) = parse_psi_some_avg10(&raw)
         {
             out.push(make_procfs(scan_id, key, json!(avg10), None, observed_at));
@@ -511,7 +520,7 @@ fn read_thermal_throttle_events(root: &Path, max_bytes: usize) -> Value {
             continue;
         }
         let throttle_dir = path.join("thermal_throttle");
-        match read_optional_trimmed(&throttle_dir.join("core_throttle_count"), max_bytes) {
+        match read_optional_trimmed(root, &throttle_dir.join("core_throttle_count"), max_bytes) {
             Ok(Some(raw)) => {
                 if let Ok(count) = raw.parse::<u64>() {
                     found_any = true;
@@ -521,7 +530,11 @@ fn read_thermal_throttle_events(root: &Path, max_bytes: usize) -> Value {
             Err(err) if err.code == ErrorCode::PermissionDenied => denied_any = true,
             Ok(None) | Err(_) => {}
         }
-        match read_optional_trimmed(&throttle_dir.join("package_throttle_count"), max_bytes) {
+        match read_optional_trimmed(
+            root,
+            &throttle_dir.join("package_throttle_count"),
+            max_bytes,
+        ) {
             Ok(Some(raw)) => {
                 if let Ok(count) = raw.parse::<u64>() {
                     found_any = true;

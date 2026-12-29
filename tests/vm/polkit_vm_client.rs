@@ -242,7 +242,8 @@ async fn run_t2_ed25519_and_dbus() -> Result<(), String> {
         public_key_hex: encode_hex(key.verifying_key().as_bytes()),
         revoked: false,
         expires_at: expires,
-    }]);
+    }])
+    .map_err(|e| format!("trust store error: {:?}: {}", e.code, e.message))?;
 
     let mut playbook = sample_backup_playbook();
     let payload = canonical_playbook_payload(&playbook)

@@ -613,6 +613,18 @@ fn spawn_error_output(err: &io::Error, started: Instant) -> ProbeOutput {
     }
 }
 
+fn is_user_session_probe(program: &str, args: &[String]) -> bool {
+    let bin = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    match bin {
+        "pactl" | "pw-cli" => true,
+        "systemctl" | "journalctl" => args.iter().any(|arg| arg == "--user"),
+        _ => false,
+    }
+}
+
 pub(crate) fn run_command_bounded(
     program: &str,
     args: &[String],
@@ -633,16 +645,26 @@ pub(crate) fn run_command_bounded(
         };
     }
 
-    let mut child = match Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
         .env("LC_ALL", "C")
         .env("LANG", "C")
-        .env_remove("LANGUAGE")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+        .stderr(Stdio::piped());
+    if is_user_session_probe(program, args) {
+        for key in ["HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+    }
+    let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(err) => return spawn_error_output(&err, started),
     };
@@ -1075,5 +1097,60 @@ mod tests {
         );
         assert_eq!(nonzero.status, ProbeStatus::NonZeroExit);
         assert!(nonzero.reason.as_deref().unwrap_or("").contains(&panic_err));
+    }
+
+    #[test]
+    fn run_command_bounded_clears_dangerous_env_vars() {
+        if std::env::var_os("LD_TEST_ENV_SCRUB_CHILD").is_some() {
+            let env_bin = first_existing(&["/usr/bin/env", "/bin/env"]);
+            let out = run_command_bounded(
+                env_bin,
+                &[],
+                Duration::from_secs(2),
+                DEFAULT_MAX_PROBE_OUTPUT_BYTES,
+            );
+            assert_eq!(out.status, ProbeStatus::Ok);
+            for forbidden in [
+                "APT_CONFIG=",
+                "DPKG_ADMINDIR=",
+                "LD_PRELOAD=",
+                "HOME=",
+                "XDG_RUNTIME_DIR=",
+                "DBUS_SESSION_BUS_ADDRESS=",
+                "CUSTOM_SECRET_VAR=",
+            ] {
+                assert!(
+                    out.stdout.lines().all(|line| !line.starts_with(forbidden)),
+                    "forbidden env var {forbidden} leaked into probe env:\n{}",
+                    out.stdout
+                );
+            }
+            assert!(out.stdout.lines().any(|line| line.starts_with("PATH=")));
+            assert!(out.stdout.lines().any(|line| line == "LC_ALL=C"));
+            assert!(out.stdout.lines().any(|line| line == "LANG=C"));
+            return;
+        }
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "probe::tests::run_command_bounded_clears_dangerous_env_vars",
+            ])
+            .env("LD_TEST_ENV_SCRUB_CHILD", "1")
+            .env("APT_CONFIG", "/tmp/evil-apt.conf")
+            .env("DPKG_ADMINDIR", "/tmp/evil-dpkg")
+            .env("LD_PRELOAD", "/tmp/evil.so")
+            .env("HOME", "/tmp/evil-home")
+            .env("XDG_RUNTIME_DIR", "/tmp/evil-runtime")
+            .env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/tmp/evil-bus")
+            .env("CUSTOM_SECRET_VAR", "super-secret")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "env scrub child test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 }

@@ -294,6 +294,7 @@ fn test_trust_store() -> TrustStore {
         revoked: false,
         expires_at: UnixMillis(EXPIRES_MS),
     }])
+    .expect("valid test trust store")
 }
 
 fn sign_playbook(mut pb: Playbook, store: &TrustStore) -> Playbook {
@@ -878,7 +879,8 @@ fn playbook_signature_and_trust_store_reject_all_invalid_cases() {
         public_key_hex: "00112233445566778899aabbccddeeff".to_owned(),
         revoked: true,
         expires_at: UnixMillis(EXPIRES_MS),
-    }]);
+    }])
+    .expect("valid revoked store");
     assert_eq!(
         validate_playbook(
             &pb,
@@ -915,7 +917,8 @@ fn playbook_signature_and_trust_store_reject_all_invalid_cases() {
         public_key_hex: "00112233445566778899aabbccddeeff".to_owned(),
         revoked: false,
         expires_at: UnixMillis(EXPIRES_MS),
-    }]);
+    }])
+    .expect("valid wrong_alg store");
     assert_eq!(
         validate_playbook(
             &pb,

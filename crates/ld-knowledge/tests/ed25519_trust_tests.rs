@@ -104,7 +104,7 @@ fn add_ed25519_order_l_to_s(sig_bytes: &[u8; 64]) -> [u8; 64] {
 fn valid_ed25519_envelope_passes_verify_playbook_trust() {
     let key = signing_key(0x55);
     let mut trust = ContentTrustStore::new();
-    trust.add_key(trusted_key("rel-2026", &key));
+    trust.add_key(trusted_key("rel-2026", &key)).unwrap();
     let envelope = build_signed_envelope("rel-2026", &key);
 
     verify_playbook_envelope(
@@ -135,10 +135,12 @@ fn rejects_tampered_yaml_tampered_risk_tampered_deprecation_and_wrong_key() {
     let envelope = build_signed_envelope("rel-2026", &key);
 
     let mut valid_trust = ContentTrustStore::new();
-    valid_trust.add_key(trusted_key("rel-2026", &key));
+    valid_trust.add_key(trusted_key("rel-2026", &key)).unwrap();
 
     let mut wrong_trust = ContentTrustStore::new();
-    wrong_trust.add_key(trusted_key("rel-2026", &other));
+    wrong_trust
+        .add_key(trusted_key("rel-2026", &other))
+        .unwrap();
 
     // Tampered YAML (with content_hash updated so the signature check is what catches it)
     let mut tampered_yaml = envelope.clone();
@@ -316,4 +318,104 @@ fn empty_trust_store_fails_closed() {
     )
     .expect_err("empty trust store must fail closed");
     assert_eq!(err.code, ErrorCode::PlaybookInvalid);
+}
+
+fn build_article(key_id: &str, key: &SigningKey, signed: bool) -> ld_knowledge::KnowledgeArticle {
+    let body = "# Fix audio\nRestart PipeWire.\n".to_owned();
+    let content_hash = sha256_hex(body.as_bytes());
+    let mut article = ld_knowledge::KnowledgeArticle {
+        id: "audio.pipewire.guide".to_owned(),
+        title: "PipeWire Guide".to_owned(),
+        summary: "Safe restart steps".to_owned(),
+        body_markdown: body,
+        source: "linux-doctor".to_owned(),
+        source_url: Some("https://docs.example.org/pipewire".to_owned()),
+        license: Some("CC-BY-SA-4.0".to_owned()),
+        review_status: ReviewStatus::Verified,
+        updated_at: NOW,
+        compatibility: serde_json::json!({ "distro": "ubuntu" }),
+        content_hash,
+        signature: None,
+    };
+    if signed {
+        let mut sig_meta = ContentSignature {
+            algorithm: "ed25519".to_owned(),
+            key_id: key_id.to_owned(),
+            signature_b64: String::new(),
+            signed_at: NOW,
+            expires_at: Some(EXPIRES),
+        };
+        let digest = ld_knowledge::trust::canonical_article_digest(&article, &sig_meta);
+        let sig = key.sign(digest.as_bytes());
+        sig_meta.signature_b64 = encode_base64_std(&sig.to_bytes());
+        article.signature = Some(sig_meta);
+    }
+    article
+}
+
+#[test]
+fn rejects_unsigned_verified_article() {
+    let key = signing_key(0x41);
+    let mut trust = ContentTrustStore::new();
+    trust.add_key(trusted_key("rel-2026", &key)).unwrap();
+    let unsigned = build_article("rel-2026", &key, false);
+
+    let err = ld_knowledge::trust::verify_article_trust(
+        &unsigned,
+        &unsigned.id,
+        &trust,
+        &Ed25519SignatureVerifier,
+        NOW,
+    )
+    .expect_err("unsigned verified article must be rejected");
+    assert_eq!(err.code, ErrorCode::PlaybookInvalid);
+}
+
+#[test]
+fn rejects_article_with_tampered_title_or_source_url() {
+    let key = signing_key(0x42);
+    let mut trust = ContentTrustStore::new();
+    trust.add_key(trusted_key("rel-2026", &key)).unwrap();
+    let valid = build_article("rel-2026", &key, true);
+    ld_knowledge::trust::verify_article_trust(
+        &valid,
+        &valid.id,
+        &trust,
+        &Ed25519SignatureVerifier,
+        NOW,
+    )
+    .expect("valid signed article must verify");
+
+    let mut article = valid;
+    article.title = "Fake phishing title".to_owned();
+    article.source_url = Some("https://evil.example.net/login".to_owned());
+
+    let err = ld_knowledge::trust::verify_article_trust(
+        &article,
+        &article.id,
+        &trust,
+        &Ed25519SignatureVerifier,
+        NOW,
+    )
+    .expect_err("article with tampered title/URL must fail verification");
+    assert_eq!(err.code, ErrorCode::PlaybookInvalid);
+}
+
+#[test]
+fn rejects_duplicate_key_id_and_aliased_public_key_in_content_trust_store() {
+    let key = signing_key(0x43);
+    let mut trust = ContentTrustStore::new();
+    let mut revoked = trusted_key("rel-2026", &key);
+    revoked.revoked = true;
+    trust.add_key(revoked).unwrap();
+
+    let dup_err = trust
+        .add_key(trusted_key("rel-2026", &key))
+        .expect_err("duplicate key_id must be rejected");
+    assert_eq!(dup_err.code, ErrorCode::PlaybookInvalid);
+
+    let alias_err = trust
+        .add_key(trusted_key("rel-2026-alias", &key))
+        .expect_err("aliased public key must be rejected");
+    assert_eq!(alias_err.code, ErrorCode::PlaybookInvalid);
 }

@@ -116,7 +116,11 @@ pub fn save_trust_file(path: &Path, entries: &[TrustedKeyEntry]) -> Result<(), S
 }
 
 /// Converts validated trust-store entries into an [`ld_playbooks::TrustStore`].
-pub fn to_playbooks_trust_store(entries: &[TrustedKeyEntry]) -> TrustStore {
+///
+/// # Errors
+///
+/// Returns an error string if duplicate `key_id` or aliased `public_key_hex` entries are present.
+pub fn to_playbooks_trust_store(entries: &[TrustedKeyEntry]) -> Result<TrustStore, String> {
     TrustStore::new(entries.iter().map(|entry| TrustedKey {
         key_id: entry.key_id.clone(),
         algorithm: entry.algorithm.clone(),
@@ -124,6 +128,7 @@ pub fn to_playbooks_trust_store(entries: &[TrustedKeyEntry]) -> TrustStore {
         revoked: entry.revoked,
         expires_at: entry.expires_at,
     }))
+    .map_err(|err| err.message)
 }
 
 #[cfg(test)]
@@ -281,7 +286,7 @@ mod tests {
         assert_eq!(loaded[1].key_id, "release-2027-02");
 
         // Conversion to ld_playbooks::TrustStore succeeds and preserves entries.
-        let _store = to_playbooks_trust_store(&loaded);
+        let _store = to_playbooks_trust_store(&loaded).expect("valid trust store");
 
         let _ = fs::remove_dir_all(&dir);
     }

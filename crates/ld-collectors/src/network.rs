@@ -15,7 +15,7 @@ use ld_domain::{
     AppError, DiagnosticCategory, Evidence, EvidenceSource, RedactionLevel, ScanId, ScanRequest,
     UnixMillis,
 };
-use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file};
+use ld_platform::{DEFAULT_MAX_FILE_BYTES, read_bounded_file_contained};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
@@ -478,7 +478,7 @@ async fn collect_local_net_bounded(
 }
 
 fn read_local_net(root: &Path, max_bytes: usize) -> Result<LocalNetSnapshot, AppError> {
-    let raw_dev = read_bounded_file(&root.join("proc/net/dev"), max_bytes)?;
+    let raw_dev = read_bounded_file_contained(root, &root.join("proc/net/dev"), max_bytes)?;
     let mut interfaces: Vec<String> = raw_dev
         .lines()
         .filter_map(|line| {
@@ -493,7 +493,7 @@ fn read_local_net(root: &Path, max_bytes: usize) -> Result<LocalNetSnapshot, App
     let interface_details = read_interface_details(root, max_bytes);
 
     let (default_gateway, ipv4_route_count) =
-        match read_optional_trimmed(&root.join("proc/net/route"), max_bytes) {
+        match read_optional_trimmed(root, &root.join("proc/net/route"), max_bytes) {
             Ok(Some(route_raw)) => (
                 parse_default_ipv4_gateway(&route_raw),
                 route_raw
@@ -505,13 +505,14 @@ fn read_local_net(root: &Path, max_bytes: usize) -> Result<LocalNetSnapshot, App
             _ => (None, 0),
         };
 
-    let ipv6_route_count = read_optional_trimmed(&root.join("proc/net/ipv6_route"), max_bytes)
-        .ok()
-        .flatten()
-        .map(|raw| raw.lines().filter(|l| !l.trim().is_empty()).count());
+    let ipv6_route_count =
+        read_optional_trimmed(root, &root.join("proc/net/ipv6_route"), max_bytes)
+            .ok()
+            .flatten()
+            .map(|raw| raw.lines().filter(|l| !l.trim().is_empty()).count());
 
     let (dns_nameserver_count, dns_nameservers_redacted) =
-        match read_optional_trimmed(&root.join("etc/resolv.conf"), max_bytes) {
+        match read_optional_trimmed(root, &root.join("etc/resolv.conf"), max_bytes) {
             Ok(Some(resolv_raw)) => {
                 let servers: Vec<String> = resolv_raw
                     .lines()
@@ -556,14 +557,14 @@ fn read_interface_details(root: &Path, max_bytes: usize) -> Vec<Value> {
             continue;
         }
         // Intentionally skip sys/class/net/<iface>/address so MACs never enter Public evidence.
-        let operstate = read_optional_trimmed(&path.join("operstate"), max_bytes)
+        let operstate = read_optional_trimmed(root, &path.join("operstate"), max_bytes)
             .ok()
             .flatten();
-        let speed_mbps = read_optional_trimmed(&path.join("speed"), max_bytes)
+        let speed_mbps = read_optional_trimmed(root, &path.join("speed"), max_bytes)
             .ok()
             .flatten()
             .and_then(|s| s.parse::<i64>().ok());
-        let carrier = read_optional_trimmed(&path.join("carrier"), max_bytes)
+        let carrier = read_optional_trimmed(root, &path.join("carrier"), max_bytes)
             .ok()
             .flatten()
             .and_then(|s| match s.as_str() {
@@ -571,7 +572,7 @@ fn read_interface_details(root: &Path, max_bytes: usize) -> Vec<Value> {
                 "0" => Some(false),
                 _ => None,
             });
-        let arp_type = read_optional_trimmed(&path.join("type"), max_bytes)
+        let arp_type = read_optional_trimmed(root, &path.join("type"), max_bytes)
             .ok()
             .flatten()
             .and_then(|s| s.parse::<u32>().ok());

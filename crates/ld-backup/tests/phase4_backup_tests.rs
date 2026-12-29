@@ -358,3 +358,49 @@ fn sha256_file_nofollow_and_verify_backup_streaming_cover_happy_tamper_symlink_a
         .expect_err("symlinked bak must fail streaming verification");
     assert_eq!(err.code, ErrorCode::BackupFailed);
 }
+
+#[test]
+fn fifo_source_and_restore_target_fail_fast_without_blocking() {
+    let temp = TempDir::new("fifo");
+    let store = open_store(temp.path());
+    let src_dir = temp.path().join("boot");
+    fs::create_dir_all(&src_dir).expect("create src_dir");
+    let fifo_path = src_dir.join("pipe.conf");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let src_clone = src_dir.clone();
+    std::thread::spawn(move || {
+        let res = sha256_file_nofollow(&src_clone, "pipe.conf", 1024);
+        let _ = tx.send(res);
+    });
+    let err = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("sha256_file_nofollow must not block on FIFO")
+        .expect_err("FIFO must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+
+    // Also test restore target FIFO check.
+    let regular = src_dir.join("real.conf");
+    write_mode_file(&regular, b"hello", 0o600);
+    let tx_id = RepairTransactionId::new();
+    let artifact = store
+        .create_backup(&src_dir, "real.conf", "resolved_conf", tx_id, UnixMillis(1))
+        .expect("create backup");
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let store_dir = temp.path().join("store");
+    std::thread::spawn(move || {
+        let store_inner = BackupStore::open_or_create(&store_dir).expect("reopen backup store");
+        let res = store_inner.restore_backup(&artifact, &src_dir, "pipe.conf");
+        let _ = tx2.send(res);
+    });
+    let err2 = rx2
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("restore_backup must not block on FIFO target")
+        .expect_err("FIFO restore target must be rejected");
+    assert_eq!(err2.code, ErrorCode::BackupFailed);
+}

@@ -6,7 +6,7 @@ use ld_domain::{
     AppError, DiagnosticCategory, ErrorCode, Evidence, EvidenceId, EvidenceSource, RedactionLevel,
     ScanId, ScanRequest, UnixMillis,
 };
-use ld_platform::read_bounded_file;
+use ld_platform::read_bounded_file_contained;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -108,10 +108,11 @@ pub(crate) fn read_dir_sorted(dir: &Path, max_entries: usize) -> DirEntries {
 }
 
 pub(crate) fn read_optional_trimmed(
+    root: &Path,
     path: &Path,
     max_bytes: usize,
 ) -> Result<Option<String>, AppError> {
-    match read_bounded_file(path, max_bytes) {
+    match read_bounded_file_contained(root, path, max_bytes) {
         Ok(raw) => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {

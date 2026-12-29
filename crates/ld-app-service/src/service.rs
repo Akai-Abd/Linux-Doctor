@@ -1317,14 +1317,16 @@ fn trim_confirmation(raw: Option<String>) -> Option<String> {
     raw.map(|phrase| phrase.trim().to_owned())
 }
 
-fn build_trust_store(keys: &[TrustedKeyDto]) -> TrustStore {
-    TrustStore::new(keys.iter().map(|key| TrustedKey {
-        key_id: key.key_id.clone(),
-        algorithm: key.algorithm.clone(),
-        public_key_hex: key.public_key_hex.clone(),
+fn build_trust_store(keys: &[TrustedKeyDto]) -> Result<TrustStore, SafeUiError> {
+    let validated = crate::trust::validate_caller_keys(keys)?;
+    TrustStore::new(validated.into_iter().map(|key| TrustedKey {
+        key_id: key.key_id,
+        algorithm: key.algorithm,
+        public_key_hex: key.public_key_hex,
         revoked: key.revoked,
         expires_at: key.expires_at,
     }))
+    .map_err(SafeUiError::from_app_error)
 }
 
 fn compare_kernel(a: &str, b: &str) -> std::cmp::Ordering {
@@ -1490,7 +1492,19 @@ fn evaluate_playbook_availability(
         };
     };
 
-    let trust_store = build_trust_store(trust_keys);
+    let trust_store = match build_trust_store(trust_keys) {
+        Ok(store) => store,
+        Err(err) => {
+            return PlaybookAvailability::Blocked {
+                code: err.code,
+                message: format!(
+                    "Blocked: trusted signing key store is invalid (fail-closed). {}",
+                    err.message
+                ),
+                user_action: Some("Fix the local trusted-keys configuration and retry."),
+            };
+        }
+    };
     let payload = match canonical_playbook_payload(playbook) {
         Ok(bytes) => bytes,
         Err(err) => {
@@ -1561,7 +1575,7 @@ fn parse_and_verify_playbook(
         )
     })?;
 
-    let trust_store = build_trust_store(trust_store_keys);
+    let trust_store = build_trust_store(trust_store_keys)?;
     let payload = canonical_playbook_payload(&playbook).map_err(SafeUiError::from_app_error)?;
     Ed25519SignatureVerifier
         .verify_signature(&payload, signature, &trust_store, now)
@@ -2815,5 +2829,52 @@ mod tests {
         assert!(!listed[0].is_signed);
         assert_eq!(listed[1].id, "z.second_playbook");
         assert_eq!(listed[1].risk.label, "Low");
+    }
+
+    #[tokio::test]
+    async fn execute_playbook_repair_rejects_aliased_and_duplicate_caller_keys() {
+        let root = ubuntu_fixture("alias-caller-keys");
+        let (sk, trusted_key) = test_ed25519_keypair(22);
+        let yaml = build_test_playbook(
+            "audio.inspect_alias",
+            ld_domain::RepairRisk::Low,
+            vec!["ubuntu"],
+            vec![user_inspect_step()],
+            Some((&sk, &trusted_key.key_id)),
+        );
+        let mut alias_key = trusted_key.clone();
+        alias_key.key_id = "alias-key-id".to_owned();
+
+        let service = AppService::open_in_memory(root.0.clone(), "x86_64").expect("open service");
+        let approval = RepairApprovalDto {
+            approved_step_ids: vec!["inspect_pipewire".to_owned()],
+            typed_confirmation: None,
+            impact_disclosed: true,
+            recovery_guidance: None,
+            is_fix_all: false,
+            actor: "local-user".to_owned(),
+        };
+
+        let result = service
+            .execute_playbook_repair(&yaml, &[trusted_key.clone(), alias_key], approval.clone())
+            .await;
+        match result {
+            AsyncActionState::Failure { error } => {
+                assert_eq!(error.code, ErrorCode::PlaybookInvalid);
+            }
+            other => panic!("expected PlaybookInvalid for aliased keys, got {other:?}"),
+        }
+
+        let mut revoked = trusted_key.clone();
+        revoked.revoked = true;
+        let dup_result = service
+            .execute_playbook_repair(&yaml, &[revoked, trusted_key], approval)
+            .await;
+        match dup_result {
+            AsyncActionState::Failure { error } => {
+                assert_eq!(error.code, ErrorCode::PlaybookInvalid);
+            }
+            other => panic!("expected PlaybookInvalid for duplicate key_id, got {other:?}"),
+        }
     }
 }

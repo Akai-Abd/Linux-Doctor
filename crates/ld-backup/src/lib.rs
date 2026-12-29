@@ -669,7 +669,7 @@ fn open_regular_file_segments_with_stat(
     let fd = openat(
         &parent_fd,
         *leaf,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(|_| backup_error("Failed to open file safely (missing or symlink rejected)."))?;
@@ -754,7 +754,7 @@ fn existing_file_stat_reject_symlink(
     match openat(
         dir_fd,
         leaf,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => {
