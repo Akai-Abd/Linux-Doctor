@@ -9,19 +9,15 @@ ScrollView {
     property var viewModel: ({})
     property bool isScanning: false
     readonly property bool scanActive: page.isScanning || Boolean(page.viewModel.can_cancel)
-    property var selectedCategories: []
-    property bool categoriesInitialized: false
+    property var userSelectedCategories: null
+    readonly property var selectedCategories: page.userSelectedCategories !== null
+        ? page.userSelectedCategories
+        : (page.viewModel.available_categories || []).slice()
+    readonly property bool categoriesInitialized: page.userSelectedCategories !== null
+        || (page.viewModel.available_categories || []).length > 0
     readonly property bool hasSelectedCategory: page.selectedCategories.length > 0
     signal startScanClicked(var categories)
     signal cancelScanClicked()
-
-    function syncDefaultCategories() {
-        var avail = page.viewModel.available_categories || []
-        if (!page.categoriesInitialized && avail.length > 0) {
-            page.selectedCategories = avail.slice()
-            page.categoriesInitialized = true
-        }
-    }
 
     function updateCategory(category, enabled) {
         var next = page.selectedCategories.slice()
@@ -31,11 +27,8 @@ ScrollView {
         } else if (!enabled && idx >= 0) {
             next.splice(idx, 1)
         }
-        page.selectedCategories = next
+        page.userSelectedCategories = next
     }
-
-    onViewModelChanged: syncDefaultCategories()
-    Component.onCompleted: syncDefaultCategories()
 
     Accessible.role: Accessible.Pane
     Accessible.name: qsTr("Diagnostics")

@@ -800,6 +800,10 @@ fn qml_feedback_wiring_non_eager_nav_and_mnemonic_escaping() {
         diagnostics_page
             .contains("canStart: !page.categoriesInitialized || page.hasSelectedCategory")
     );
+    assert!(
+        !diagnostics_page.contains("page.selectedCategories ="),
+        "DiagnosticsPage should avoid overwriting the selectedCategories QML binding"
+    );
 
     let reports_page = fs::read_to_string(qml_root.join("pages/ReportsPage.qml")).unwrap();
     assert!(reports_page.contains("property var reportPreview"));

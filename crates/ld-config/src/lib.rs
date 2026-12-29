@@ -142,10 +142,47 @@ pub fn redact_text(input: &str) -> (String, RedactionCounts) {
     counts.mac_addresses += c;
     let (text, c) = redact_ipv6_candidates(&IPV6_CANDIDATE_RE, &text);
     counts.ip_addresses += c;
-    let (text, c) = replace_and_count(&IPV4_RE, &text, "[IP]");
+    let (text, c) = redact_ipv4_candidates(&IPV4_RE, &text);
     counts.ip_addresses += c;
 
     (text, counts)
+}
+
+fn redact_ipv4_candidates(re: &Regex, input: &str) -> (String, usize) {
+    let mut count = 0;
+    let replaced = re.replace_all(input, |caps: &regex::Captures<'_>| {
+        let mat = caps.get(0).expect("full ipv4 match");
+        if is_preceded_by_version_label(&input[..mat.start()]) {
+            mat.as_str().to_owned()
+        } else {
+            count += 1;
+            "[IP]".to_owned()
+        }
+    });
+    if count == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (replaced.into_owned(), count)
+    }
+}
+
+fn is_preceded_by_version_label(prefix: &str) -> bool {
+    let trimmed = prefix.trim_end_matches([' ', '\t']);
+    if trimmed.len() == prefix.len() {
+        return false;
+    }
+    let label_len = "version".len();
+    if trimmed.len() < label_len || !trimmed.is_char_boundary(trimmed.len() - label_len) {
+        return false;
+    }
+    let start = trimmed.len() - label_len;
+    if !trimmed[start..].eq_ignore_ascii_case("version") {
+        return false;
+    }
+    trimmed[..start]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !ch.is_alphanumeric() && ch != '_')
 }
 
 fn redact_ipv6_candidates(re: &Regex, input: &str) -> (String, usize) {

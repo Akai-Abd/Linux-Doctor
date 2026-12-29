@@ -73,3 +73,37 @@ fn redacts_extended_secrets_root_paths_hyphen_macs_and_compressed_ipv6() {
     assert!(counts.mac_addresses >= 1);
     assert!(counts.secrets >= 4);
 }
+
+#[test]
+fn preserves_tool_version_strings_while_redacting_ipv4_addresses() {
+    let aplay = "aplay: version 1.2.15.2 by Jaroslav Kysela <perex@perex.cz>";
+    let (redacted, counts) = redact_text(aplay);
+    assert_eq!(redacted, aplay);
+    assert_eq!(counts.ip_addresses, 0);
+
+    let mixed = "Tool Version 10.2.3.4 connected to 192.168.1.42 and version 1.2.15.2 ip=10.0.0.1";
+    let (redacted, counts) = redact_text(mixed);
+    assert_eq!(
+        redacted,
+        "Tool Version 10.2.3.4 connected to [IP] and version 1.2.15.2 ip=[IP]"
+    );
+    assert_eq!(counts.ip_addresses, 2);
+
+    let ip_with_same_octets = "ip=1.2.15.2 dns 1.1.1.1 myversion 1.2.15.2";
+    let (redacted, counts) = redact_text(ip_with_same_octets);
+    assert_eq!(redacted, "ip=[IP] dns [IP] myversion [IP]");
+    assert_eq!(counts.ip_addresses, 3);
+
+    let multiline = "header: version\n192.168.1.42 failed login\r\nversion \r\n10.0.0.5 timeout";
+    let (redacted, counts) = redact_text(multiline);
+    assert_eq!(
+        redacted,
+        "header: version\n[IP] failed login\r\nversion \r\n[IP] timeout"
+    );
+    assert_eq!(counts.ip_addresses, 2);
+
+    let tab_version = "aplay: version\t1.2.15.2";
+    let (redacted, counts) = redact_text(tab_version);
+    assert_eq!(redacted, tab_version);
+    assert_eq!(counts.ip_addresses, 0);
+}
