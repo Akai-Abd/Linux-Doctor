@@ -1065,8 +1065,18 @@ impl AgentCore {
             let compacted =
                 compact_journal_entries(&guard.journal, JOURNAL_RETAIN_TERMINAL_ENTRIES);
             if compacted.len() < guard.journal.len() {
-                rewrite_journal_atomic(&guard.journal_path, &compacted)?;
-                guard.journal = compacted;
+                match rewrite_journal_atomic(&guard.journal_path, &compacted) {
+                    Ok(()) => guard.journal = compacted,
+                    Err(_) => push_audit(
+                        &mut guard.audit,
+                        make_audit_event(
+                            "ld-agent",
+                            "journal.compaction_failed",
+                            Some(operation_id),
+                            "failed",
+                        ),
+                    ),
+                }
             }
         }
         Ok(())
@@ -2044,6 +2054,65 @@ mod tests {
             core.journal_entries().last().unwrap().transaction_id,
             "tx-trigger"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_journal_succeeds_and_audits_when_compaction_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "ld-agent-unit-compact-fail-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = dir.join("agent-journal.jsonl");
+
+        let mut initial = String::new();
+        for idx in 0..(JOURNAL_COMPACT_THRESHOLD_ENTRIES - 1) {
+            let entry = JournalEntry {
+                transaction_id: format!("tx-{idx}"),
+                step_id: "step-1".to_owned(),
+                operation_id: "op.demo".to_owned(),
+                state: "succeeded".to_owned(),
+                updated_at_ms: i64::try_from(idx).unwrap_or(0),
+                owner_sender: ":1.1".to_owned(),
+            };
+            initial.push_str(&serde_json::to_string(&entry).unwrap());
+            initial.push('\n');
+        }
+        fs::write(&journal, initial).unwrap();
+
+        let core = AgentCore::new(journal.clone(), Arc::new(DenyAllAuthorizer)).unwrap();
+
+        // Make parent dir 0o500 so appending to the existing 0o600 journal succeeds
+        // while atomic compaction fails creating its sibling `.tmp-*` file.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let append_result =
+            core.append_journal(":1.1", "tx-trigger", "step-1", "op.demo", "succeeded");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        append_result.unwrap();
+        assert_eq!(
+            core.journal_entries().len(),
+            JOURNAL_COMPACT_THRESHOLD_ENTRIES
+        );
+        assert_eq!(
+            core.journal_entries().last().unwrap().transaction_id,
+            "tx-trigger"
+        );
+        let on_disk_lines = fs::read_to_string(&journal).unwrap().lines().count();
+        assert_eq!(on_disk_lines, JOURNAL_COMPACT_THRESHOLD_ENTRIES);
+
+        {
+            let guard = core.lock_state().unwrap();
+            assert!(guard.audit.iter().any(|ev| {
+                ev.actor == "ld-agent"
+                    && ev.event_type == "journal.compaction_failed"
+                    && ev.operation_id.as_deref() == Some("op.demo")
+                    && ev.outcome == "failed"
+            }));
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

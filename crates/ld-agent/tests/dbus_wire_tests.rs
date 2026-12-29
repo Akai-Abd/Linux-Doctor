@@ -579,6 +579,8 @@ async fn spawn_blocked_auth(
 ) -> tokio::task::JoinHandle<Result<ld_agent_protocol::AuthorizePlanResponse, ld_domain::AppError>>
 {
     let entered_next = entered.notified();
+    tokio::pin!(entered_next);
+    entered_next.as_mut().enable();
     let client = Arc::clone(client);
     let req = AuthorizePlanRequest {
         plan_digest: plan_digest.to_owned(),
