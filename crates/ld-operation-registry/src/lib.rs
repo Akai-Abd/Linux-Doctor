@@ -503,7 +503,7 @@ impl AllowlistedConfigId {
 /// Configuration identifiers editable via `file.apply_config_edit` (`storage-recovery`).
 ///
 /// Structurally excludes `fstab` (handled separately by `file.apply_fstab_edit` under
-/// `boot-repair`), `resolv.conf`, and `wireplumber_conf`.
+/// `boot-repair`), `ld_so_conf`, `resolv.conf`, and `wireplumber_conf`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EditableConfigId {
@@ -513,8 +513,6 @@ pub enum EditableConfigId {
     NsswitchConf,
     /// `etc/systemd/resolved.conf`
     ResolvedConf,
-    /// `etc/ld.so.conf`
-    LdSoConf,
 }
 
 impl EditableConfigId {
@@ -524,7 +522,6 @@ impl EditableConfigId {
             Self::Hosts => AllowlistedConfigId::Hosts,
             Self::NsswitchConf => AllowlistedConfigId::NsswitchConf,
             Self::ResolvedConf => AllowlistedConfigId::ResolvedConf,
-            Self::LdSoConf => AllowlistedConfigId::LdSoConf,
         }
     }
 

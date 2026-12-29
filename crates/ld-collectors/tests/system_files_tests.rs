@@ -832,7 +832,7 @@ fn diff_preview_handles_asymmetric_empty_side_large_diffs_without_unbounded_lcs(
 
 #[test]
 fn validate_ld_so_conf_rejects_parent_traversal_in_path_and_include() {
-    assert!(validate_ld_so_conf("/etc/ld.so.conf.d/foo..bar.conf\n").is_empty());
+    assert!(validate_ld_so_conf("include /etc/ld.so.conf.d/foo..bar.conf\n").is_empty());
     assert!(validate_ld_so_conf("include /etc/ld.so.conf.d/*.conf\n").is_empty());
 
     let path_issues = validate_ld_so_conf("/usr/../lib\n");
@@ -846,4 +846,41 @@ fn validate_ld_so_conf_rejects_parent_traversal_in_path_and_include() {
     let spaced_include_issues = validate_ld_so_conf("include /etc/ld.so.conf.d/*.conf ..\n");
     assert_eq!(spaced_include_issues.len(), 1);
     assert!(spaced_include_issues[0].contains(".."));
+}
+
+#[test]
+fn validate_ld_so_conf_rejects_untrusted_and_world_writable_paths() {
+    for valid in [
+        "/lib\n",
+        "/lib64\n",
+        "/usr/lib\n",
+        "/usr/lib64\n",
+        "/usr/local/lib\n",
+        "/usr/local/lib64\n",
+        "/usr/lib/x86_64-linux-gnu\n",
+        "include /etc/ld.so.conf.d/*.conf\n",
+        "include /usr/lib/ld.so.conf.d/*.conf\n",
+    ] {
+        assert!(
+            validate_ld_so_conf(valid).is_empty(),
+            "expected valid ld.so.conf line to pass: {valid:?}"
+        );
+    }
+
+    for untrusted in [
+        "/tmp/evil\n",
+        "/var/tmp/lib\n",
+        "/dev/shm/lib\n",
+        "/home/user/lib\n",
+        "/usr/libevil\n",
+        "include /tmp/*.conf\n",
+        "include /etc/ld.so.conf.d-evil/*.conf\n",
+        "include /etc/ld.so.conf.d/*.conf /tmp/*.conf\n",
+    ] {
+        let issues = validate_ld_so_conf(untrusted);
+        assert!(
+            !issues.is_empty(),
+            "expected untrusted ld.so.conf line to be rejected: {untrusted:?}"
+        );
+    }
 }

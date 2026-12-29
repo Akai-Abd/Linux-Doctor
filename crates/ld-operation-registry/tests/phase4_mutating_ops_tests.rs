@@ -336,7 +336,7 @@ fn validate_operation_call_exempts_proposed_content_only_for_edit_ops() {
 }
 
 #[tokio::test]
-async fn apply_config_edit_happy_path_for_all_four_editable_configs() {
+async fn apply_config_edit_happy_path_for_all_editable_configs() {
     let cases = [
         (
             "hosts",
@@ -357,13 +357,6 @@ async fn apply_config_edit_happy_path_for_all_four_editable_configs() {
             "etc/systemd/resolved.conf",
             "[Resolve]\n# default\n",
             "[Resolve]\n; tuned\nDNS=9.9.9.9\n",
-            0o644,
-        ),
-        (
-            "ld_so_conf",
-            "etc/ld.so.conf",
-            "include /etc/ld.so.conf.d/*.conf\n",
-            "include /etc/ld.so.conf.d/*.conf\n/usr/local/lib\n",
             0o644,
         ),
     ];
@@ -439,6 +432,50 @@ async fn apply_config_edit_structurally_excludes_fstab_resolv_and_wireplumber() 
             ErrorCode::InvalidArgument
         );
     }
+}
+
+#[tokio::test]
+async fn file_apply_config_edit_rejects_ld_so_conf() {
+    let h = TestHarness::new("reject-ld-so-conf");
+    h.write_ubuntu_os_release();
+    let orig = "include /etc/ld.so.conf.d/*.conf\n";
+    h.write_file("etc/ld.so.conf", orig.as_bytes(), 0o644);
+    let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+    let op = reg.get("file.apply_config_edit").expect("config edit op");
+    let digest = sha256_hex(orig.as_bytes());
+    let args = json!({
+        "config_id": "ld_so_conf",
+        "proposed_content": "include /etc/ld.so.conf.d/*.conf\n/tmp/evil\n",
+        "expected_current_sha256": digest,
+        "source_distro_id": "ubuntu",
+        "source_version_id": "24.04",
+    });
+
+    assert_eq!(
+        op.validate_arguments(&args)
+            .expect_err("validate_arguments must reject ld_so_conf")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    assert_eq!(
+        op.preflight(&args, &h.ctx)
+            .await
+            .expect_err("preflight must reject ld_so_conf")
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    let rb = json!({
+        "pre_edit_backup_id": Uuid::new_v4(),
+        "config_id": "ld_so_conf",
+        "expected_post_sha256": digest,
+    });
+    assert_eq!(
+        op.rollback(&rb, &h.ctx)
+            .await
+            .expect_err("rollback must reject ld_so_conf")
+            .code,
+        ErrorCode::InvalidArgument
+    );
 }
 
 #[tokio::test]
