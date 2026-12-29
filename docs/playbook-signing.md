@@ -3,7 +3,7 @@
 `tools/ld-playbook-signer` is an offline, maintainer-only Ed25519 signing and verification CLI. It reuses `ld-playbooks` canonicalization and verification so signatures stay exact across authoring, CI, and runtime.
 
 - `tools/ld-playbook-signer` is **never** installed into `.deb` packages or release tarballs.
-- `playbooks/trusted-keys.json` is the public trust store packaged into `linux-doctor-desktop` at `/usr/share/linux-doctor/trusted-keys.json` (`0644`, `root:root`).
+- `playbooks/trusted-keys.json` is the public trust store packaged into the `linux-doctor` `.deb` package at `/usr/share/linux-doctor/trusted-keys.json` (`0644`, `root:root`).
 - `EMBEDDED_TRUSTED_KEYS` stays empty (`&[]`); no signing key or private seed lives in runtime crates, CI, or git.
 - Do **not** commit `/usr/share/linux-doctor/revoked-keys.json` equivalents; upstream revocations are delivered via `"revoked": true` in `playbooks/trusted-keys.json`.
 
@@ -118,5 +118,5 @@ git diff --cached
 
 ## Verification Gates
 
-- **Pull requests / `main` CI (`.github/workflows/ci.yml`):** runs `verify` without `--require-signed` so development branches remain green while `playbooks/catalog/*.yaml` transition from unsigned to signed, and verifies `linux-doctor-desktop_0.1.0_amd64.deb` contains `/usr/share/linux-doctor/trusted-keys.json`.
+- **Pull requests / `main` CI (`.github/workflows/ci.yml`):** runs `verify` without `--require-signed` so development branches remain green while `playbooks/catalog/*.yaml` transition from unsigned to signed, and verifies `linux-doctor_0.1.0_amd64.deb` contains `/usr/share/linux-doctor/trusted-keys.json`.
 - **Tagged releases (`.github/workflows/release.yml`):** runs `verify --require-signed` and fails closed on empty, expired, revoked, invalid, or unsigned catalogs. Manual `workflow_dispatch` runs may opt out only with `allow_unsigned=true`.
