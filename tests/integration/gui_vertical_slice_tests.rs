@@ -2500,7 +2500,7 @@ async fn assert_recommendation_redaction_and_playbook_link(
         .iter()
         .find(|pb| pb.id == "audio.restart_pipewire_user_service")
         .expect("expected audio.restart_pipewire_user_service playbook metadata");
-    assert!(!playbook.is_signed);
+    assert!(playbook.is_signed);
     assert_eq!(
         playbook.compatibility,
         RecommendationCompatibility::Compatible

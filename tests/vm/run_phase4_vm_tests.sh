@@ -572,7 +572,7 @@ for group_name in ("chain_recommendations", "finding_recommendations"):
     for bundle in recommend.get(group_name, []):
         for pb in bundle.get("playbooks", []):
             playbook_count += 1
-            assert pb.get("is_signed") is False, (
+            assert pb.get("is_signed") is True, (
                 f"{group_name} playbook {pb.get('id')!r} unexpectedly has is_signed={pb.get('is_signed')!r}"
             )
             label = pb.get("execution_status_label")
