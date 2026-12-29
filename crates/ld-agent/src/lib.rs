@@ -27,8 +27,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-/// Monotonic capability token lifetime (`60 seconds`, in-memory only).
+/// Minimum/fallback capability token lifetime (`60 seconds`, in-memory only).
 const TOKEN_TTL: Duration = Duration::from_secs(60);
+/// Headroom added to planned operation timeouts to cover rollback/post-execution steps.
+const TOKEN_ROLLBACK_BUFFER: Duration = Duration::from_secs(60);
+/// Maximum capability token lifetime (`600 seconds`, in-memory only).
+const MAX_TOKEN_TTL: Duration = Duration::from_secs(600);
 /// Maximum concurrent active capability tokens (`DoS` cap).
 const MAX_ACTIVE_TOKENS: usize = 64;
 /// Maximum retained audit events in the ring buffer (`DoS` cap).
@@ -430,10 +434,11 @@ impl AgentCore {
         }
 
         let token = Uuid::new_v4().to_string();
+        let token_ttl = self.compute_plan_token_ttl(&op_counts);
         let now_instant = Instant::now();
-        let expires_at = now_instant + TOKEN_TTL;
+        let expires_at = now_instant + token_ttl;
         let expires_at_ms = now_unix_millis()
-            .saturating_add(i64::try_from(TOKEN_TTL.as_millis()).unwrap_or(60_000));
+            .saturating_add(i64::try_from(token_ttl.as_millis()).unwrap_or(60_000));
 
         let mut guard = self.lock_state()?;
         guard.tokens.retain(|_, v| v.expires_at > now_instant);
@@ -910,6 +915,22 @@ impl AgentCore {
             guard.tokens.remove(token);
         }
         Ok(())
+    }
+
+    fn compute_plan_token_ttl(&self, op_counts: &HashMap<String, usize>) -> Duration {
+        let Some(op_registry) = &self.op_registry else {
+            return TOKEN_TTL;
+        };
+        let total_op_secs = op_counts.iter().fold(0_u64, |acc, (op_id, &count)| {
+            let op_secs = op_registry
+                .get(op_id)
+                .map_or(0, |op| u64::from(op.metadata().timeout_seconds));
+            let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+            acc.saturating_add(op_secs.saturating_mul(count_u64))
+        });
+        Duration::from_secs(total_op_secs)
+            .saturating_add(TOKEN_ROLLBACK_BUFFER)
+            .clamp(TOKEN_TTL, MAX_TOKEN_TTL)
     }
 
     fn build_rollback_counts(&self, op_counts: &HashMap<String, usize>) -> HashMap<String, usize> {
