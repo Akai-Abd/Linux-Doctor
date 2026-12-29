@@ -22,6 +22,7 @@ members = [
     "crates/ld-app-service",
     "apps/desktop",
     "apps/privileged-agent",
+    "tools/ld-playbook-signer",
 ]
 
 [workspace.package]
