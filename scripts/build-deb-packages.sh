@@ -99,8 +99,11 @@ normalize_tree_modes() {
 }
 
 resolve_shlibs_depends() {
-  local binary_path="$1"
-  local readelf_out
+  if [[ "$#" -eq 0 ]]; then
+    echo "ERROR: resolve_shlibs_depends requires at least one binary path." >&2
+    exit 1
+  fi
+  local binary_path readelf_out
   local -a needed_libs=()
   local -a unique_pkgs=()
   local lib pkg
@@ -111,49 +114,51 @@ resolve_shlibs_depends() {
     exit 1
   fi
 
-  readelf_out="$(readelf -d "${binary_path}")"
-  mapfile -t needed_libs < <(
-    printf '%s\n' "${readelf_out}" | sed -n 's/.*(NEEDED).*Shared library: \[\([^]]*\)\].*/\1/p'
-  )
+  # Fail fast on any unexpected shared library across all packaged binaries.
+  for binary_path in "$@"; do
+    readelf_out="$(readelf -d "${binary_path}")"
+    mapfile -t needed_libs < <(
+      printf '%s\n' "${readelf_out}" | sed -n 's/.*(NEEDED).*Shared library: \[\([^]]*\)\].*/\1/p'
+    )
 
-  if [[ "${#needed_libs[@]}" -eq 0 ]]; then
+    for lib in "${needed_libs[@]}"; do
+      case "${lib}" in
+        libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|ld-linux-*.so.*)
+          pkg="libc6"
+          ;;
+        libgcc_s.so.1)
+          pkg="libgcc-s1"
+          ;;
+        libQt6Core.so.6)
+          pkg="libqt6core6t64"
+          has_qt=1
+          ;;
+        libQt6Gui.so.6)
+          pkg="libqt6gui6"
+          has_qt=1
+          ;;
+        libQt6Qml.so.6)
+          pkg="libqt6qml6"
+          has_qt=1
+          ;;
+        libstdc++.so.6)
+          pkg="libstdc++6"
+          ;;
+        *)
+          echo "ERROR: Unexpected NEEDED shared library '${lib}' in ${binary_path}." >&2
+          echo "Update resolve_shlibs_depends in scripts/build-deb-packages.sh before packaging." >&2
+          exit 1
+          ;;
+      esac
+      if [[ " ${unique_pkgs[*]-} " != *" ${pkg} "* ]]; then
+        unique_pkgs+=("${pkg}")
+      fi
+    done
+  done
+
+  if [[ "${#unique_pkgs[@]}" -eq 0 ]]; then
     return 0
   fi
-
-  # Fail fast on any unexpected shared library (including cross-arch builds).
-  for lib in "${needed_libs[@]}"; do
-    case "${lib}" in
-      libc.so.6|libm.so.6|libpthread.so.0|libdl.so.2|librt.so.1|ld-linux-*.so.*)
-        pkg="libc6"
-        ;;
-      libgcc_s.so.1)
-        pkg="libgcc-s1"
-        ;;
-      libQt6Core.so.6)
-        pkg="libqt6core6t64"
-        has_qt=1
-        ;;
-      libQt6Gui.so.6)
-        pkg="libqt6gui6"
-        has_qt=1
-        ;;
-      libQt6Qml.so.6)
-        pkg="libqt6qml6"
-        has_qt=1
-        ;;
-      libstdc++.so.6)
-        pkg="libstdc++6"
-        ;;
-      *)
-        echo "ERROR: Unexpected NEEDED shared library '${lib}' in ${binary_path}." >&2
-        echo "Update resolve_shlibs_depends in scripts/build-deb-packages.sh before packaging." >&2
-        exit 1
-        ;;
-    esac
-    if [[ " ${unique_pkgs[*]-} " != *" ${pkg} "* ]]; then
-      unique_pkgs+=("${pkg}")
-    fi
-  done
 
   if command -v dpkg-shlibdeps >/dev/null 2>&1 && command -v dpkg >/dev/null 2>&1 \
     && [[ "$(dpkg --print-architecture)" == "${DEB_ARCH}" ]]; then
@@ -161,10 +166,10 @@ resolve_shlibs_depends() {
     local shlib_out shlib_deps
     mkdir -p "${shlib_dir}/debian"
     cp "${REPO_ROOT}/packaging/distro/deb/control" "${shlib_dir}/debian/control"
-    shlib_out="$(cd "${shlib_dir}" && dpkg-shlibdeps -O "${binary_path}")"
+    shlib_out="$(cd "${shlib_dir}" && dpkg-shlibdeps -O "$@")"
     shlib_deps="$(printf '%s\n' "${shlib_out}" | sed -n 's/^shlibs:Depends=//p' | head -n 1)"
     if [[ -z "${shlib_deps}" ]]; then
-      echo "ERROR: dpkg-shlibdeps returned empty shlibs:Depends for ${binary_path}." >&2
+      echo "ERROR: dpkg-shlibdeps returned empty shlibs:Depends for $*" >&2
       exit 1
     fi
     printf '%s\n' "${shlib_deps}"
@@ -173,13 +178,15 @@ resolve_shlibs_depends() {
 
   # Cross-arch / non-dpkg-shlibdeps fallback: derive minimum versions from ELF symbol versions.
   if [[ "${has_qt}" -eq 1 ]]; then
-    echo "ERROR: Refusing non-dpkg-shlibdeps fallback for Qt-linked binary ${binary_path}." >&2
+    echo "ERROR: Refusing non-dpkg-shlibdeps fallback for Qt-linked binaries: $*" >&2
     echo "Build natively on the target Ubuntu/Debian release with dpkg-shlibdeps installed so qt6-*-private-abi pins are emitted." >&2
     exit 1
   fi
-  local readelf_ver max_glibc max_gcc
+  local readelf_ver="" max_glibc max_gcc
   local -a resolved=()
-  readelf_ver="$(readelf -V "${binary_path}")"
+  for binary_path in "$@"; do
+    readelf_ver+="$(readelf -V "${binary_path}")"$'\n'
+  done
   max_glibc="$(printf '%s\n' "${readelf_ver}" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)*' | sed 's/^GLIBC_//' | sort -Vu | tail -n 1 || true)"
   max_gcc="$(printf '%s\n' "${readelf_ver}" | grep -oE 'GCC_[0-9]+(\.[0-9]+)*' | sed 's/^GCC_//' | sort -Vu | tail -n 1 | sed -E 's/^([0-9]+\.[0-9]+)\.0$/\1/' || true)"
 
@@ -201,10 +208,10 @@ resolve_shlibs_depends() {
 write_deb_control() {
   local package_name="$1"
   local pkg_dir="$2"
-  local binary_path="$3"
+  shift 2
   local shlibs_deps installed_size
 
-  shlibs_deps="$(resolve_shlibs_depends "${binary_path}")"
+  shlibs_deps="$(resolve_shlibs_depends "$@")"
   installed_size="$(du -sk "${pkg_dir}" | awk '{ print $1 }')"
 
   python3 - "${REPO_ROOT}/packaging/distro/deb/control" \
@@ -276,6 +283,9 @@ if depends:
     out_lines.append(f"Depends: {depends}")
 if "Recommends" in pkg_map:
     out_lines.append(f"Recommends: {pkg_map['Recommends']}")
+for rel_field in ("Conflicts", "Replaces", "Provides"):
+    if rel_field in pkg_map:
+        out_lines.append(f"{rel_field}: {pkg_map[rel_field]}")
 if "Homepage" in source_map:
     out_lines.append(f"Homepage: {source_map['Homepage']}")
 out_lines.append(f"Description: {pkg_map['Description']}")
@@ -290,84 +300,85 @@ EOF
   chmod 0644 "${pkg_dir}/DEBIAN/control"
 }
 
-# Stage linux-doctor-agent (matches packaging/distro/deb/rules).
-AGENT_STAGE="${STAGE_ROOT}/linux-doctor-agent"
-mkdir -p "${AGENT_STAGE}/usr/libexec/linux-doctor" \
-         "${AGENT_STAGE}/usr/lib/systemd/system" \
-         "${AGENT_STAGE}/usr/share/dbus-1/system.d" \
-         "${AGENT_STAGE}/usr/share/dbus-1/system-services" \
-         "${AGENT_STAGE}/usr/share/polkit-1/actions" \
-         "${AGENT_STAGE}/usr/share/linux-doctor/rules" \
-         "${AGENT_STAGE}/usr/share/doc/linux-doctor-agent"
+# Stage single linux-doctor package (matches packaging/distro/deb/rules).
+# Preserves two separate binaries and the ADR-002 D-Bus/Polkit boundary at runtime.
+PKG_STAGE="${STAGE_ROOT}/linux-doctor"
+mkdir -p "${PKG_STAGE}/usr/libexec/linux-doctor" \
+         "${PKG_STAGE}/usr/lib/systemd/system" \
+         "${PKG_STAGE}/usr/share/dbus-1/system.d" \
+         "${PKG_STAGE}/usr/share/dbus-1/system-services" \
+         "${PKG_STAGE}/usr/share/polkit-1/actions" \
+         "${PKG_STAGE}/usr/share/linux-doctor/rules" \
+         "${PKG_STAGE}/usr/bin" \
+         "${PKG_STAGE}/usr/share/linux-doctor/qml" \
+         "${PKG_STAGE}/usr/share/linux-doctor/playbooks" \
+         "${PKG_STAGE}/usr/share/applications" \
+         "${PKG_STAGE}/usr/share/icons/hicolor/scalable/apps" \
+         "${PKG_STAGE}/usr/share/doc/linux-doctor"
 install -m0755 "${BIN_DIR}/privileged-agent" \
-  "${AGENT_STAGE}/usr/libexec/linux-doctor/privileged-agent"
+  "${PKG_STAGE}/usr/libexec/linux-doctor/privileged-agent"
 install -m0644 packaging/systemd/linux-doctor-agent.service \
-  "${AGENT_STAGE}/usr/lib/systemd/system/linux-doctor-agent.service"
+  "${PKG_STAGE}/usr/lib/systemd/system/linux-doctor-agent.service"
 install -m0644 packaging/dbus/org.linuxdoctor.Agent1.conf \
-  "${AGENT_STAGE}/usr/share/dbus-1/system.d/org.linuxdoctor.Agent1.conf"
+  "${PKG_STAGE}/usr/share/dbus-1/system.d/org.linuxdoctor.Agent1.conf"
 install -m0644 packaging/dbus/org.linuxdoctor.Agent1.service \
-  "${AGENT_STAGE}/usr/share/dbus-1/system-services/org.linuxdoctor.Agent1.service"
+  "${PKG_STAGE}/usr/share/dbus-1/system-services/org.linuxdoctor.Agent1.service"
 install -m0644 packaging/polkit/org.linuxdoctor.agent.policy \
-  "${AGENT_STAGE}/usr/share/polkit-1/actions/org.linuxdoctor.agent.policy"
-cp -r rules/catalog rules/schemas "${AGENT_STAGE}/usr/share/linux-doctor/rules/"
-normalize_tree_modes "${AGENT_STAGE}/usr/share/linux-doctor/rules"
-install -m0644 LICENSE "${AGENT_STAGE}/usr/share/doc/linux-doctor-agent/copyright"
-install -m0644 README.md "${AGENT_STAGE}/usr/share/doc/linux-doctor-agent/README.md"
-
-mkdir -p "${AGENT_STAGE}/DEBIAN"
-write_deb_control "linux-doctor-agent" "${AGENT_STAGE}" "${AGENT_STAGE}/usr/libexec/linux-doctor/privileged-agent"
-install -m0755 packaging/distro/deb/postinst "${AGENT_STAGE}/DEBIAN/postinst"
-install -m0755 packaging/distro/deb/prerm "${AGENT_STAGE}/DEBIAN/prerm"
-install -m0755 packaging/distro/deb/postrm "${AGENT_STAGE}/DEBIAN/postrm"
-
-# Stage linux-doctor-desktop (rules are embedded via include_str! in ld-app-service;
-# omit /usr/share/linux-doctor/rules/ so agent and desktop .debs have zero overlap).
-DESKTOP_STAGE="${STAGE_ROOT}/linux-doctor-desktop"
-mkdir -p "${DESKTOP_STAGE}/usr/bin" \
-         "${DESKTOP_STAGE}/usr/share/linux-doctor/qml" \
-         "${DESKTOP_STAGE}/usr/share/linux-doctor/playbooks" \
-         "${DESKTOP_STAGE}/usr/share/applications" \
-         "${DESKTOP_STAGE}/usr/share/icons/hicolor/scalable/apps" \
-         "${DESKTOP_STAGE}/usr/share/doc/linux-doctor-desktop"
+  "${PKG_STAGE}/usr/share/polkit-1/actions/org.linuxdoctor.agent.policy"
+cp -r rules/catalog rules/schemas "${PKG_STAGE}/usr/share/linux-doctor/rules/"
+normalize_tree_modes "${PKG_STAGE}/usr/share/linux-doctor/rules"
 install -m0755 "${BIN_DIR}/linux-doctor-desktop" \
-  "${DESKTOP_STAGE}/usr/bin/linux-doctor-desktop"
-cp -r apps/desktop/qml/. "${DESKTOP_STAGE}/usr/share/linux-doctor/qml/"
-normalize_tree_modes "${DESKTOP_STAGE}/usr/share/linux-doctor/qml"
-cp -r playbooks/catalog playbooks/schemas "${DESKTOP_STAGE}/usr/share/linux-doctor/playbooks/"
-normalize_tree_modes "${DESKTOP_STAGE}/usr/share/linux-doctor/playbooks"
+  "${PKG_STAGE}/usr/bin/linux-doctor-desktop"
+cp -r apps/desktop/qml/. "${PKG_STAGE}/usr/share/linux-doctor/qml/"
+normalize_tree_modes "${PKG_STAGE}/usr/share/linux-doctor/qml"
+cp -r playbooks/catalog playbooks/schemas "${PKG_STAGE}/usr/share/linux-doctor/playbooks/"
+normalize_tree_modes "${PKG_STAGE}/usr/share/linux-doctor/playbooks"
 if [[ ! -f playbooks/trusted-keys.json ]]; then
   echo "ERROR: Expected trust store file not found: playbooks/trusted-keys.json" >&2
   exit 1
 fi
 install -m0644 playbooks/trusted-keys.json \
-  "${DESKTOP_STAGE}/usr/share/linux-doctor/trusted-keys.json"
+  "${PKG_STAGE}/usr/share/linux-doctor/trusted-keys.json"
 install -m0644 packaging/desktop/org.linuxdoctor.Desktop.desktop \
-  "${DESKTOP_STAGE}/usr/share/applications/org.linuxdoctor.Desktop.desktop"
+  "${PKG_STAGE}/usr/share/applications/org.linuxdoctor.Desktop.desktop"
 install -m0644 packaging/icons/org.linuxdoctor.Desktop.svg \
-  "${DESKTOP_STAGE}/usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg"
-install -m0644 LICENSE "${DESKTOP_STAGE}/usr/share/doc/linux-doctor-desktop/copyright"
-install -m0644 README.md "${DESKTOP_STAGE}/usr/share/doc/linux-doctor-desktop/README.md"
+  "${PKG_STAGE}/usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg"
+install -m0644 LICENSE "${PKG_STAGE}/usr/share/doc/linux-doctor/copyright"
+install -m0644 README.md "${PKG_STAGE}/usr/share/doc/linux-doctor/README.md"
 
-mkdir -p "${DESKTOP_STAGE}/DEBIAN"
-write_deb_control "linux-doctor-desktop" "${DESKTOP_STAGE}" "${DESKTOP_STAGE}/usr/bin/linux-doctor-desktop"
+mkdir -p "${PKG_STAGE}/DEBIAN"
+write_deb_control "linux-doctor" "${PKG_STAGE}" \
+  "${PKG_STAGE}/usr/libexec/linux-doctor/privileged-agent" \
+  "${PKG_STAGE}/usr/bin/linux-doctor-desktop"
+install -m0755 packaging/distro/deb/postinst "${PKG_STAGE}/DEBIAN/postinst"
+install -m0755 packaging/distro/deb/prerm "${PKG_STAGE}/DEBIAN/prerm"
+install -m0755 packaging/distro/deb/postrm "${PKG_STAGE}/DEBIAN/postrm"
 
-AGENT_DEB="${OUT_DIR}/linux-doctor-agent_${VERSION}_${DEB_ARCH}.deb"
-DESKTOP_DEB="${OUT_DIR}/linux-doctor-desktop_${VERSION}_${DEB_ARCH}.deb"
+PKG_DEB="${OUT_DIR}/linux-doctor_${VERSION}_${DEB_ARCH}.deb"
+"${DPKG_DEB}" --root-owner-group --build "${PKG_STAGE}" "${PKG_DEB}"
 
-"${DPKG_DEB}" --root-owner-group --build "${AGENT_STAGE}" "${AGENT_DEB}"
-"${DPKG_DEB}" --root-owner-group --build "${DESKTOP_STAGE}" "${DESKTOP_DEB}"
-
-AGENT_PATHS="${STAGE_ROOT}/agent-paths.txt"
-DESKTOP_PATHS="${STAGE_ROOT}/desktop-paths.txt"
-"${DPKG_DEB}" --contents "${AGENT_DEB}" | awk '$1 !~ /^d/ { print $6 }' | sort -u > "${AGENT_PATHS}"
-"${DPKG_DEB}" --contents "${DESKTOP_DEB}" | awk '$1 !~ /^d/ { print $6 }' | sort -u > "${DESKTOP_PATHS}"
-OVERLAP="$(comm -12 "${AGENT_PATHS}" "${DESKTOP_PATHS}")"
-if [[ -n "${OVERLAP}" ]]; then
-  echo "ERROR: Overlapping file paths between linux-doctor-agent and linux-doctor-desktop .deb packages:" >&2
-  echo "${OVERLAP}" >&2
+PKG_PATHS="${STAGE_ROOT}/pkg-paths.txt"
+"${DPKG_DEB}" --contents "${PKG_DEB}" | awk '{ print $6 }' | sort -u > "${PKG_PATHS}"
+for required_path in \
+  "./usr/libexec/linux-doctor/privileged-agent" \
+  "./usr/bin/linux-doctor-desktop" \
+  "./usr/lib/systemd/system/linux-doctor-agent.service" \
+  "./usr/share/dbus-1/system.d/org.linuxdoctor.Agent1.conf" \
+  "./usr/share/dbus-1/system-services/org.linuxdoctor.Agent1.service" \
+  "./usr/share/polkit-1/actions/org.linuxdoctor.agent.policy" \
+  "./usr/share/linux-doctor/qml/Main.qml" \
+  "./usr/share/linux-doctor/trusted-keys.json" \
+  "./usr/share/applications/org.linuxdoctor.Desktop.desktop" \
+  "./usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg"; do
+  if ! grep -Fxq "${required_path}" "${PKG_PATHS}"; then
+    echo "ERROR: Missing required path ${required_path} in ${PKG_DEB}" >&2
+    exit 1
+  fi
+done
+if grep -q "ld-playbook-signer" "${PKG_PATHS}"; then
+  echo "ERROR: Maintainer-only tool ld-playbook-signer must not be packaged in ${PKG_DEB}" >&2
   exit 1
 fi
 
-echo "Built split Debian packages (zero overlapping file paths verified):"
-echo "  ${AGENT_DEB}"
-echo "  ${DESKTOP_DEB}"
+echo "Built single Debian package (ADR-002 separate binaries verified):"
+echo "  ${PKG_DEB}"

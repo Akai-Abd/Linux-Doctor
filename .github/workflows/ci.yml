@@ -104,33 +104,39 @@ jobs:
         run: cargo run --locked -p ld-playbook-signer -- verify --catalog playbooks/catalog --trusted-keys playbooks/trusted-keys.json
       - name: Build release binaries with Qt 6
         run: cargo build --release --locked --package privileged-agent --package ld-desktop --features ld-desktop/qt
-      - name: Build split .deb packages
+      - name: Build single .deb package
         env:
           VERSION: "0.1.0"
           OUT_DIR: ${{ runner.temp }}/deb-check
         run: ./scripts/build-deb-packages.sh
-      - name: Inspect built .deb packages
+      - name: Inspect built .deb package
         run: |
           set -euo pipefail
           DEB_DIR="${RUNNER_TEMP}/deb-check"
-          for deb in "${DEB_DIR}"/*.deb; do
-            echo "=== dpkg-deb -I ${deb} ==="
-            dpkg-deb -I "${deb}"
-            echo "=== dpkg-deb -c ${deb} ==="
-            dpkg-deb -c "${deb}"
-          done
-          DESKTOP_DEB="${DEB_DIR}/linux-doctor-desktop_0.1.0_amd64.deb"
-          DESKTOP_PATHS="$(dpkg-deb -c "${DESKTOP_DEB}" | awk '{ print $6 }')"
+          PKG_DEB="${DEB_DIR}/linux-doctor_0.1.0_amd64.deb"
+          echo "=== dpkg-deb -I ${PKG_DEB} ==="
+          dpkg-deb -I "${PKG_DEB}"
+          echo "=== dpkg-deb -c ${PKG_DEB} ==="
+          dpkg-deb -c "${PKG_DEB}"
+          PKG_PATHS="$(dpkg-deb -c "${PKG_DEB}" | awk '{ print $6 }')"
           for required_path in \
+            "/usr/libexec/linux-doctor/privileged-agent" \
+            "/usr/bin/linux-doctor-desktop" \
+            "/usr/lib/systemd/system/linux-doctor-agent.service" \
+            "/usr/share/polkit-1/actions/org.linuxdoctor.agent.policy" \
             "/usr/share/applications/org.linuxdoctor.Desktop.desktop" \
             "/usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg" \
             "/usr/share/linux-doctor/playbooks/catalog/audio.restart_pipewire_user_service.yaml" \
             "/usr/share/linux-doctor/trusted-keys.json"; do
-            if ! grep -Fxq ".${required_path}" <<< "${DESKTOP_PATHS}"; then
-              echo "ERROR: Missing ${required_path} in ${DESKTOP_DEB}" >&2
+            if ! grep -Fxq ".${required_path}" <<< "${PKG_PATHS}"; then
+              echo "ERROR: Missing ${required_path} in ${PKG_DEB}" >&2
               exit 1
             fi
           done
+          if grep -q "ld-playbook-signer" <<< "${PKG_PATHS}"; then
+            echo "ERROR: Maintainer-only tool ld-playbook-signer must not be packaged in ${PKG_DEB}" >&2
+            exit 1
+          fi
       - name: Upload .deb check artifacts
         uses: actions/upload-artifact@v4
         with:

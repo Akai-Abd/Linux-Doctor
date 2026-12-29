@@ -17,6 +17,6 @@
 
 ## Addendum (2026-12-29): v1.0 Packaged Trust Store & Offline Signing Tool
 
-- **v1.0 trust-store delivery:** Ship the public key list as a flat JSON array in `playbooks/trusted-keys.json`, staged into `linux-doctor-desktop` at `/usr/share/linux-doctor/trusted-keys.json` (`0644`, `root:root`). `EMBEDDED_TRUSTED_KEYS` in `crates/ld-app-service/src/trust.rs` stays empty (`&[]`) in v1.0.
+- **v1.0 trust-store delivery:** Ship the public key list as a flat JSON array in `playbooks/trusted-keys.json`, staged into the `linux-doctor` `.deb` package at `/usr/share/linux-doctor/trusted-keys.json` (`0644`, `root:root`). `EMBEDDED_TRUSTED_KEYS` in `crates/ld-app-service/src/trust.rs` stays empty (`&[]`) in v1.0.
 - **Offline signing tool:** Sign and verify catalogs with the maintainer-only workspace crate `tools/ld-playbook-signer`, reusing `ld-playbooks` canonicalization/verification. `ld-playbook-signer` is never packaged into `.deb`s or release tarballs.
 - **Revocation delivery:** Publish upstream revocations stickily by setting `"revoked": true` in `playbooks/trusted-keys.json` (do not package `/usr/share/linux-doctor/revoked-keys.json`), while preserving local administrator revocations in root-owned `0644` `/etc/linux-doctor/revoked-keys.json`.

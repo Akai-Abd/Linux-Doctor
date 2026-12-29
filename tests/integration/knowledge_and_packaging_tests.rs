@@ -1069,9 +1069,15 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         std::fs::read_to_string(root.join("packaging/distro/deb/rules")).expect("read deb rules");
     let deb_changelog = std::fs::read_to_string(root.join("packaging/distro/deb/changelog"))
         .expect("read deb changelog");
-    assert!(deb_control.contains("Package: linux-doctor-agent"));
-    assert!(deb_control.contains("Package: linux-doctor-desktop"));
-    assert!(deb_control.contains("Recommends: linux-doctor-agent"));
+    assert!(deb_control.contains("Package: linux-doctor"));
+    assert!(!deb_control.contains("Package: linux-doctor-agent"));
+    assert!(!deb_control.contains("Package: linux-doctor-desktop"));
+    assert!(!deb_control.contains("Recommends: linux-doctor-agent"));
+    assert!(deb_control.contains("Conflicts: linux-doctor-agent, linux-doctor-desktop"));
+    assert!(deb_control.contains("Replaces: linux-doctor-agent, linux-doctor-desktop"));
+    assert!(deb_control.contains("Provides: linux-doctor-agent, linux-doctor-desktop"));
+    assert!(deb_control.contains("dbus"));
+    assert!(deb_control.contains("polkitd | policykit-1"));
     assert!(deb_control.contains("qt6-base-dev"));
     assert!(deb_control.contains("qt6-declarative-dev"));
     assert!(deb_control.contains("qml6-module-qtquick"));
@@ -1082,12 +1088,14 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
     assert!(deb_rules.contains("--features ld-desktop/qt"));
     assert!(deb_rules.contains("org.linuxdoctor.Desktop.desktop"));
     assert!(deb_rules.contains("org.linuxdoctor.Desktop.svg"));
-    assert!(deb_rules.contains("debian/linux-doctor-desktop/usr/bin/linux-doctor-desktop"));
-    assert!(deb_rules.contains("debian/linux-doctor-desktop/usr/share/linux-doctor/qml"));
+    assert!(deb_rules.contains("debian/linux-doctor/usr/libexec/linux-doctor/privileged-agent"));
+    assert!(deb_rules.contains("debian/linux-doctor/usr/bin/linux-doctor-desktop"));
+    assert!(deb_rules.contains("debian/linux-doctor/usr/share/linux-doctor/qml"));
+    assert!(deb_rules.contains("debian/linux-doctor/usr/share/linux-doctor/rules"));
     assert!(deb_rules.contains("install -Dm0644 playbooks/trusted-keys.json"));
-    assert!(
-        deb_rules.contains("debian/linux-doctor-desktop/usr/share/linux-doctor/trusted-keys.json")
-    );
+    assert!(deb_rules.contains("debian/linux-doctor/usr/share/linux-doctor/trusted-keys.json"));
+    assert!(!deb_rules.contains("debian/linux-doctor-agent"));
+    assert!(!deb_rules.contains("debian/linux-doctor-desktop"));
     assert!(!deb_rules.contains("ld-playbook-signer"));
 
     let rpm_spec = std::fs::read_to_string(root.join("packaging/distro/rpm/linux-doctor.spec"))
@@ -1183,11 +1191,16 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "--features qt",
         "--features ld-desktop/qt",
         "./scripts/build-deb-packages.sh",
+        "linux-doctor_0.1.0_amd64.deb",
         "dpkg-deb -I",
         "dpkg-deb -c",
+        "/usr/libexec/linux-doctor/privileged-agent",
+        "/usr/bin/linux-doctor-desktop",
+        "/usr/share/polkit-1/actions/org.linuxdoctor.agent.policy",
         "/usr/share/applications/org.linuxdoctor.Desktop.desktop",
         "/usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg",
         "/usr/share/linux-doctor/trusted-keys.json",
+        "ld-playbook-signer",
         "cargo run --locked -p ld-playbook-signer -- verify --catalog playbooks/catalog --trusted-keys playbooks/trusted-keys.json",
         "deb-ubuntu-24.04-amd64",
     ] {
@@ -1263,7 +1276,10 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "ld-playbook-signer -- verify --catalog playbooks/catalog --trusted-keys playbooks/trusted-keys.json",
         "--require-signed",
         "ALLOW_UNSIGNED",
+        "linux-doctor_${DEB_VERSION}_amd64.deb",
         "/usr/share/linux-doctor/trusted-keys.json",
+        "/usr/bin/linux-doctor-desktop",
+        "/usr/libexec/linux-doctor/privileged-agent",
     ] {
         assert!(
             build_qt_deb_job.contains(needle),
@@ -1332,21 +1348,22 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
     for needle in [
         "set -euo pipefail",
         "SOURCE_DATE_EPOCH",
-        "linux-doctor-agent_${VERSION}_${DEB_ARCH}.deb",
-        "linux-doctor-desktop_${VERSION}_${DEB_ARCH}.deb",
+        "linux-doctor_${VERSION}_${DEB_ARCH}.deb",
         "dpkg-deb",
         "--root-owner-group --build",
-        "comm -12",
         "install -m0755 packaging/distro/deb/postinst",
         "install -m0755 packaging/distro/deb/prerm",
         "install -m0755 packaging/distro/deb/postrm",
         "if \"${\" in rendered:",
         "\"${misc:Depends}\"",
         "\"${shlibs:Depends}\"",
+        "\"Conflicts\"",
+        "\"Replaces\"",
+        "\"Provides\"",
         "resolve_shlibs_depends",
         "readelf -d",
         "(NEEDED)",
-        "dpkg-shlibdeps",
+        "dpkg-shlibdeps -O",
         "Unexpected NEEDED shared library",
         "libQt6Core.so.6",
         "libQt6Gui.so.6",
@@ -1357,33 +1374,39 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "playbooks/trusted-keys.json",
         "install -m0644 playbooks/trusted-keys.json",
         "/usr/share/linux-doctor/trusted-keys.json",
+        "ld-playbook-signer",
     ] {
         assert!(
             deb_script.contains(needle),
             "scripts/build-deb-packages.sh missing required token: {needle}"
         );
     }
-    assert!(!deb_script.contains("ld-playbook-signer"));
     assert!(
-        !deb_script.contains("write_deb_control \"linux-doctor-agent\" \"${AGENT_STAGE}\" \"libc6"),
-        "scripts/build-deb-packages.sh must resolve agent shlibs from ELF instead of hardcoding deps"
+        !deb_script.contains("linux-doctor-agent_${VERSION}_${DEB_ARCH}.deb"),
+        "scripts/build-deb-packages.sh must not emit split agent .deb"
     );
     assert!(
-        !deb_script
-            .contains("write_deb_control \"linux-doctor-desktop\" \"${DESKTOP_STAGE}\" \"libc6"),
-        "scripts/build-deb-packages.sh must resolve desktop shlibs from ELF instead of hardcoding deps"
+        !deb_script.contains("linux-doctor-desktop_${VERSION}_${DEB_ARCH}.deb"),
+        "scripts/build-deb-packages.sh must not emit split desktop .deb"
     );
-    let desktop_deb_code: String = deb_script
-        .split("# Stage linux-doctor-desktop")
-        .nth(1)
-        .expect("linux-doctor-desktop staging section")
+    assert!(
+        !deb_script.contains("comm -12"),
+        "scripts/build-deb-packages.sh must not keep two-package comm -12 overlap check"
+    );
+    assert!(
+        !deb_script.contains("write_deb_control \"linux-doctor\" \"${PKG_STAGE}\" \"libc6"),
+        "scripts/build-deb-packages.sh must resolve shlibs from ELF instead of hardcoding deps"
+    );
+    let deb_script_exec_lines: Vec<&str> = deb_script
         .lines()
-        .filter(|line| !line.trim_start().starts_with('#'))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(str::trim_start)
+        .filter(|line| !line.starts_with('#') && !line.starts_with("echo "))
+        .collect();
     assert!(
-        !desktop_deb_code.contains("/usr/share/linux-doctor/rules"),
-        "linux-doctor-desktop .deb must not stage /usr/share/linux-doctor/rules"
+        !deb_script_exec_lines
+            .iter()
+            .any(|line| line.contains("cargo run") || line.contains("cargo build")),
+        "scripts/build-deb-packages.sh must not invoke cargo"
     );
 
     let deb_postinst =

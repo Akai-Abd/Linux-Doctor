@@ -155,7 +155,7 @@ User intent → evidence collection → deterministic diagnosis → compatible r
 
 | Tier | Target Distributions | Notes |
 | :--- | :--- | :--- |
-| **Current Targets (v1.0)** | Ubuntu, Debian | `x86_64`, `systemd`, APT/dpkg, split `.deb` packaging (decided 2026-12-28 per `ADR-012` / PRD §23 #2) |
+| **Current Targets (v1.0)** | Ubuntu, Debian | `x86_64`, `systemd`, APT/dpkg, single `.deb` packaging (decided 2026-12-28 per `ADR-012` / PRD §23 #2; consolidated into `linux-doctor` on 2026-12-29) |
 | **Future Plans (Deferred)** | Fedora, Rocky Linux, AlmaLinux, openSUSE, Arch Linux &amp; derivatives, Linux Mint, Pop!\_OS, NixOS, Gentoo, Alpine, Kali, Raspberry Pi OS | Deferred until multi-distro adapters (`dracut`, `mkinitcpio`, DNF/Zypper/Pacman) and native packaging suites (`.rpm`, `PKGBUILD`) are prioritized |
 | **Unsupported Hosts** | Unknown / malformed `/etc/os-release` | Placed in restricted compatibility mode; unsafe repairs explicitly blocked |
 
@@ -167,24 +167,20 @@ User intent → evidence collection → deterministic diagnosis → compatible r
 
 ## Installation
 
-GitHub Releases provide **two split `.deb` packages** for Ubuntu/Debian (`amd64`) to keep root privileges isolated from the desktop UI:
+GitHub Releases provide a single **`linux-doctor_<version>_amd64.deb`** package for Ubuntu/Debian (`amd64`):
 
-| Package | Runs as | Purpose |
+```bash
+sudo apt install ./linux-doctor_<version>_amd64.deb
+```
+
+Runtime privilege separation (`ADR-002`) is preserved inside the single package:
+
+| Binary | Runs as | Purpose |
 | :--- | :--- | :--- |
-| `linux-doctor-desktop_<version>_amd64.deb` | Regular user (unprivileged) | Qt 6/QML desktop GUI, CLI, signed playbooks, and public `trusted-keys.json` |
-| `linux-doctor-agent_<version>_amd64.deb` | `root` (on-demand via D-Bus/systemd) | Privileged helper (`org.linuxdoctor.Agent1`), systemd unit, Polkit policies, and diagnostic rules |
+| `/usr/bin/linux-doctor-desktop` | Regular user (unprivileged) | Qt 6/QML desktop GUI, CLI, signed playbooks, and public `trusted-keys.json` |
+| `/usr/libexec/linux-doctor/privileged-agent` | `root` (on-demand via D-Bus/systemd) | Privileged helper (`org.linuxdoctor.Agent1`), systemd unit, Polkit policies, and diagnostic rules |
 
-- **Recommended — install both** (full diagnostics + approved repairs):
-
-  ```bash
-  sudo apt install ./linux-doctor-agent_<version>_amd64.deb ./linux-doctor-desktop_<version>_amd64.deb
-  ```
-
-- **Read-only mode only** (no root agent, repairs disabled):
-
-  ```bash
-  sudo apt install ./linux-doctor-desktop_<version>_amd64.deb
-  ```
+Upgrading from previous `v0.1.0` split packages (`linux-doctor-agent` / `linux-doctor-desktop`) replaces them automatically via `Conflicts`/`Replaces`/`Provides`.
 
 Verify release downloads against `SHA256SUMS` before installing (`sha256sum -c --ignore-missing SHA256SUMS`). Portable headless split tarballs (`x86_64` and `aarch64`) are also attached to each release.
 

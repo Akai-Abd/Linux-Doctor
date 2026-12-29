@@ -7,23 +7,18 @@ Standards-Version: 4.7.0
 Homepage: https://github.com/Akai-Abd/Linux-Doctor
 Rules-Requires-Root: no
 
-Package: linux-doctor-agent
+Package: linux-doctor
 Architecture: amd64 arm64
-Depends: ${shlibs:Depends}, ${misc:Depends}, dbus, polkitd | policykit-1
-Description: Linux Doctor privileged agent and system policies
- On-demand D-Bus privileged agent (org.linuxdoctor.Agent1) with hardened
- systemd unit, Polkit policies, and declarative diagnostic rules.
- Packaged separately from the unprivileged desktop client to preserve
- least privilege.
-
-Package: linux-doctor-desktop
-Architecture: amd64 arm64
-Depends: ${shlibs:Depends}, ${misc:Depends}, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-layouts
-Recommends: linux-doctor-agent, qt6-qpa-plugins, qt6-wayland
-Description: Linux Doctor unprivileged desktop client and QML UI tree
- Unprivileged native Qt 6/QML desktop client (linux-doctor-desktop) with
- freedesktop desktop entry and scalable icon. Launches the GUI by default
- (--gui when built with --features qt), talks optionally to
- linux-doctor-agent over D-Bus (org.linuxdoctor.Agent1) for privileged
- inspections and approved repairs, and supports headless CLI modes
- (--scan-once, --dump-snapshot, --correlate, --recommend, --search).
+Depends: ${shlibs:Depends}, ${misc:Depends}, dbus, polkitd | policykit-1, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-layouts
+Recommends: qt6-qpa-plugins, qt6-wayland
+Conflicts: linux-doctor-agent, linux-doctor-desktop
+Replaces: linux-doctor-agent, linux-doctor-desktop
+Provides: linux-doctor-agent, linux-doctor-desktop
+Description: Linux Doctor diagnostics client and privileged D-Bus agent
+ Evidence-led Linux diagnostics and guided repair for Ubuntu and Debian.
+ Packages the unprivileged Qt 6/QML desktop client and CLI
+ (linux-doctor-desktop, freedesktop desktop entry, icon, playbooks, and
+ public trust store) alongside the separate on-demand root D-Bus agent
+ (privileged-agent / org.linuxdoctor.Agent1, systemd unit, Polkit
+ policies, and diagnostic rules) in a single .deb while preserving the
+ ADR-002 privilege boundary.

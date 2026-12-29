@@ -10,10 +10,10 @@ BASE_IMAGE="$CACHE_DIR/$IMAGE_NAME"
 VERSION_V1="${VERSION_V1:-0.1.0}"
 VERSION_V2="${VERSION_V2:-0.1.1}"
 BUILD_IN_VM="${BUILD_IN_VM:-0}"
-AGENT_DEB_V1="${AGENT_DEB_V1:-}"
-DESKTOP_DEB_V1="${DESKTOP_DEB_V1:-}"
-AGENT_DEB_V2="${AGENT_DEB_V2:-}"
-DESKTOP_DEB_V2="${DESKTOP_DEB_V2:-}"
+DEB_V1="${DEB_V1:-}"
+DEB_V2="${DEB_V2:-}"
+LEGACY_SPLIT_AGENT_DEB="${LEGACY_SPLIT_AGENT_DEB:-}"
+LEGACY_SPLIT_DESKTOP_DEB="${LEGACY_SPLIT_DESKTOP_DEB:-}"
 
 QEMU_BIN="$(command -v qemu-system-x86_64 || true)"
 QEMU_IMG="${QEMU_IMG:-$(command -v qemu-img || true)}"
@@ -45,16 +45,12 @@ if [[ "$BUILD_IN_VM" -eq 1 ]] && ! command -v tar >/dev/null 2>&1; then
   exit 1
 fi
 
-if [[ ( -n "$AGENT_DEB_V1" && -z "$DESKTOP_DEB_V1" ) || ( -z "$AGENT_DEB_V1" && -n "$DESKTOP_DEB_V1" ) ]]; then
-  echo "ERROR: Set both AGENT_DEB_V1 and DESKTOP_DEB_V1 together, or neither." >&2
+if [[ ( -n "$LEGACY_SPLIT_AGENT_DEB" && -z "$LEGACY_SPLIT_DESKTOP_DEB" ) || ( -z "$LEGACY_SPLIT_AGENT_DEB" && -n "$LEGACY_SPLIT_DESKTOP_DEB" ) ]]; then
+  echo "ERROR: Set both LEGACY_SPLIT_AGENT_DEB and LEGACY_SPLIT_DESKTOP_DEB together, or neither." >&2
   exit 1
 fi
-if [[ ( -n "$AGENT_DEB_V2" && -z "$DESKTOP_DEB_V2" ) || ( -z "$AGENT_DEB_V2" && -n "$DESKTOP_DEB_V2" ) ]]; then
-  echo "ERROR: Set both AGENT_DEB_V2 and DESKTOP_DEB_V2 together, or neither." >&2
-  exit 1
-fi
-if [[ "$BUILD_IN_VM" -eq 1 && ( -n "$AGENT_DEB_V1" || -n "$AGENT_DEB_V2" ) ]]; then
-  echo "ERROR: Cannot combine BUILD_IN_VM=1 with pre-built AGENT_DEB_*/DESKTOP_DEB_* overrides." >&2
+if [[ "$BUILD_IN_VM" -eq 1 && ( -n "$DEB_V1" || -n "$DEB_V2" ) ]]; then
+  echo "ERROR: Cannot combine BUILD_IN_VM=1 with pre-built DEB_V1/DEB_V2 overrides." >&2
   exit 1
 fi
 if [[ "$BUILD_IN_VM" -eq 1 && "$VERSION_V1" == "$VERSION_V2" ]]; then
@@ -88,8 +84,8 @@ fi
 NEED_BUILD_V1=0
 NEED_BUILD_V2=0
 if [[ "$BUILD_IN_VM" -eq 0 ]]; then
-  [[ -z "$AGENT_DEB_V1" ]] && NEED_BUILD_V1=1
-  [[ -z "$AGENT_DEB_V2" ]] && NEED_BUILD_V2=1
+  [[ -z "$DEB_V1" ]] && NEED_BUILD_V1=1
+  [[ -z "$DEB_V2" ]] && NEED_BUILD_V2=1
 fi
 
 if [[ "$NEED_BUILD_V1" -eq 1 || "$NEED_BUILD_V2" -eq 1 ]]; then
@@ -157,22 +153,20 @@ trap cleanup EXIT INT TERM
 
 BUILD_ARCH="${DEB_ARCH:-amd64}"
 if [[ "$NEED_BUILD_V1" -eq 1 ]]; then
-  echo "==> Building V1 ($VERSION_V1) split .deb packages from $BIN_DIR ..."
+  echo "==> Building V1 ($VERSION_V1) single .deb package from $BIN_DIR ..."
   VERSION="$VERSION_V1" DEB_ARCH="$BUILD_ARCH" BIN_DIR="$BIN_DIR" OUT_DIR="$WORK_DIR/debs-v1" \
     "$REPO_ROOT/scripts/build-deb-packages.sh"
-  AGENT_DEB_V1="$WORK_DIR/debs-v1/linux-doctor-agent_${VERSION_V1}_${BUILD_ARCH}.deb"
-  DESKTOP_DEB_V1="$WORK_DIR/debs-v1/linux-doctor-desktop_${VERSION_V1}_${BUILD_ARCH}.deb"
+  DEB_V1="$WORK_DIR/debs-v1/linux-doctor_${VERSION_V1}_${BUILD_ARCH}.deb"
 fi
 if [[ "$NEED_BUILD_V2" -eq 1 ]]; then
-  echo "==> Building V2 ($VERSION_V2) split .deb packages from $BIN_DIR ..."
+  echo "==> Building V2 ($VERSION_V2) single .deb package from $BIN_DIR ..."
   VERSION="$VERSION_V2" DEB_ARCH="$BUILD_ARCH" BIN_DIR="$BIN_DIR" OUT_DIR="$WORK_DIR/debs-v2" \
     "$REPO_ROOT/scripts/build-deb-packages.sh"
-  AGENT_DEB_V2="$WORK_DIR/debs-v2/linux-doctor-agent_${VERSION_V2}_${BUILD_ARCH}.deb"
-  DESKTOP_DEB_V2="$WORK_DIR/debs-v2/linux-doctor-desktop_${VERSION_V2}_${BUILD_ARCH}.deb"
+  DEB_V2="$WORK_DIR/debs-v2/linux-doctor_${VERSION_V2}_${BUILD_ARCH}.deb"
 fi
 
 if [[ "$BUILD_IN_VM" -eq 0 ]]; then
-  for deb in "$AGENT_DEB_V1" "$DESKTOP_DEB_V1" "$AGENT_DEB_V2" "$DESKTOP_DEB_V2"; do
+  for deb in "$DEB_V1" "$DEB_V2"; do
     if [[ ! -f "$deb" ]]; then
       echo "ERROR: .deb file not found: $deb" >&2
       exit 1
@@ -190,37 +184,32 @@ if [[ "$BUILD_IN_VM" -eq 0 ]]; then
     fi
   }
 
-  check_deb_pkg "$AGENT_DEB_V1" "linux-doctor-agent"
-  check_deb_pkg "$DESKTOP_DEB_V1" "linux-doctor-desktop"
-  check_deb_pkg "$AGENT_DEB_V2" "linux-doctor-agent"
-  check_deb_pkg "$DESKTOP_DEB_V2" "linux-doctor-desktop"
+  check_deb_pkg "$DEB_V1" "linux-doctor"
+  check_deb_pkg "$DEB_V2" "linux-doctor"
 
-  VER_AGENT_V1="$(dpkg-deb -f "$AGENT_DEB_V1" Version)"
-  VER_DESKTOP_V1="$(dpkg-deb -f "$DESKTOP_DEB_V1" Version)"
-  VER_AGENT_V2="$(dpkg-deb -f "$AGENT_DEB_V2" Version)"
-  VER_DESKTOP_V2="$(dpkg-deb -f "$DESKTOP_DEB_V2" Version)"
-  if [[ "$VER_AGENT_V1" != "$VER_DESKTOP_V1" ]]; then
-    echo "ERROR: V1 package versions differ (agent=$VER_AGENT_V1, desktop=$VER_DESKTOP_V1)." >&2
-    exit 1
-  fi
-  if [[ "$VER_AGENT_V2" != "$VER_DESKTOP_V2" ]]; then
-    echo "ERROR: V2 package versions differ (agent=$VER_AGENT_V2, desktop=$VER_DESKTOP_V2)." >&2
-    exit 1
-  fi
-  if [[ "$VER_AGENT_V1" == "$VER_AGENT_V2" ]]; then
-    echo "ERROR: V1 and V2 versions must differ to test upgrade/downgrade (both $VER_AGENT_V1)." >&2
+  VER_V1="$(dpkg-deb -f "$DEB_V1" Version)"
+  VER_V2="$(dpkg-deb -f "$DEB_V2" Version)"
+  if [[ "$VER_V1" == "$VER_V2" ]]; then
+    echo "ERROR: V1 and V2 versions must differ to test upgrade/downgrade (both $VER_V1)." >&2
     exit 1
   fi
 else
-  VER_AGENT_V1="$VERSION_V1"
-  VER_DESKTOP_V1="$VERSION_V1"
-  VER_AGENT_V2="$VERSION_V2"
-  VER_DESKTOP_V2="$VERSION_V2"
+  VER_V1="$VERSION_V1"
+  VER_V2="$VERSION_V2"
   SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git -C "$REPO_ROOT" log -1 --format=%ct)}"
   if [[ ! "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]; then
     echo "ERROR: Invalid SOURCE_DATE_EPOCH: '$SOURCE_DATE_EPOCH'" >&2
     exit 1
   fi
+fi
+
+if [[ -n "$LEGACY_SPLIT_AGENT_DEB" ]]; then
+  for deb in "$LEGACY_SPLIT_AGENT_DEB" "$LEGACY_SPLIT_DESKTOP_DEB"; do
+    if [[ ! -f "$deb" ]]; then
+      echo "ERROR: Legacy split .deb file not found: $deb" >&2
+      exit 1
+    fi
+  done
 fi
 
 OVERLAY="$WORK_DIR/overlay.qcow2"
@@ -326,7 +315,7 @@ if [[ "$BUILD_IN_VM" -eq 1 ]]; then
     --exclude='./.superpowers' \
     .
   scp_vm "$SRC_TAR" ldadmin@127.0.0.1:/tmp/ld-src.tar.gz
-  echo "==> Building release binaries (with --features ld-desktop/qt) and split .deb packages inside VM ..."
+  echo "==> Building release binaries (with --features ld-desktop/qt) and single .deb packages inside VM ..."
   ssh_vm bash -s -- "$VERSION_V1" "$VERSION_V2" "$BUILD_ARCH" "$SOURCE_DATE_EPOCH" <<'VM_BUILD'
 set -euo pipefail
 VER_V1="$1"
@@ -369,38 +358,38 @@ SOURCE_DATE_EPOCH="$SRC_EPOCH" VERSION="$VER_V2" DEB_ARCH="$DEB_ARCH" \
   ./scripts/build-deb-packages.sh
 
 for pair in \
-  "/tmp/ld-debs/v1/linux-doctor-agent_${VER_V1}_${DEB_ARCH}.deb:linux-doctor-agent:${VER_V1}" \
-  "/tmp/ld-debs/v1/linux-doctor-desktop_${VER_V1}_${DEB_ARCH}.deb:linux-doctor-desktop:${VER_V1}" \
-  "/tmp/ld-debs/v2/linux-doctor-agent_${VER_V2}_${DEB_ARCH}.deb:linux-doctor-agent:${VER_V2}" \
-  "/tmp/ld-debs/v2/linux-doctor-desktop_${VER_V2}_${DEB_ARCH}.deb:linux-doctor-desktop:${VER_V2}"; do
+  "/tmp/ld-debs/v1/linux-doctor_${VER_V1}_${DEB_ARCH}.deb:linux-doctor:${VER_V1}" \
+  "/tmp/ld-debs/v2/linux-doctor_${VER_V2}_${DEB_ARCH}.deb:linux-doctor:${VER_V2}"; do
   IFS=: read -r deb expected_pkg expected_ver <<< "$pair"
   test -f "$deb"
   test "$(dpkg-deb -f "$deb" Package)" = "$expected_pkg"
   test "$(dpkg-deb -f "$deb" Version)" = "$expected_ver"
 done
 
-echo "==> Generated V1 desktop .deb control metadata:"
-dpkg-deb -f "/tmp/ld-debs/v1/linux-doctor-desktop_${VER_V1}_${DEB_ARCH}.deb"
-echo "==> Generated V1 agent .deb control metadata:"
-dpkg-deb -f "/tmp/ld-debs/v1/linux-doctor-agent_${VER_V1}_${DEB_ARCH}.deb"
+echo "==> Generated V1 linux-doctor .deb control metadata:"
+dpkg-deb -f "/tmp/ld-debs/v1/linux-doctor_${VER_V1}_${DEB_ARCH}.deb"
 
 cd /
 rm -rf /tmp/ld-src
 VM_BUILD
-  AGENT_V1_REMOTE="/tmp/ld-debs/v1/linux-doctor-agent_${VERSION_V1}_${BUILD_ARCH}.deb"
-  DESKTOP_V1_REMOTE="/tmp/ld-debs/v1/linux-doctor-desktop_${VERSION_V1}_${BUILD_ARCH}.deb"
-  AGENT_V2_REMOTE="/tmp/ld-debs/v2/linux-doctor-agent_${VERSION_V2}_${BUILD_ARCH}.deb"
-  DESKTOP_V2_REMOTE="/tmp/ld-debs/v2/linux-doctor-desktop_${VERSION_V2}_${BUILD_ARCH}.deb"
+  DEB_V1_REMOTE="/tmp/ld-debs/v1/linux-doctor_${VERSION_V1}_${BUILD_ARCH}.deb"
+  DEB_V2_REMOTE="/tmp/ld-debs/v2/linux-doctor_${VERSION_V2}_${BUILD_ARCH}.deb"
 else
-  echo "==> Uploading V1 ($VER_AGENT_V1) and V2 ($VER_AGENT_V2) split .deb packages ..."
+  echo "==> Uploading V1 ($VER_V1) and V2 ($VER_V2) single .deb packages ..."
   ssh_vm "mkdir -p /tmp/ld-debs/v1 /tmp/ld-debs/v2"
-  scp_vm "$AGENT_DEB_V1" "$DESKTOP_DEB_V1" ldadmin@127.0.0.1:/tmp/ld-debs/v1/
-  scp_vm "$AGENT_DEB_V2" "$DESKTOP_DEB_V2" ldadmin@127.0.0.1:/tmp/ld-debs/v2/
+  scp_vm "$DEB_V1" ldadmin@127.0.0.1:/tmp/ld-debs/v1/
+  scp_vm "$DEB_V2" ldadmin@127.0.0.1:/tmp/ld-debs/v2/
 
-  AGENT_V1_REMOTE="/tmp/ld-debs/v1/$(basename "$AGENT_DEB_V1")"
-  DESKTOP_V1_REMOTE="/tmp/ld-debs/v1/$(basename "$DESKTOP_DEB_V1")"
-  AGENT_V2_REMOTE="/tmp/ld-debs/v2/$(basename "$AGENT_DEB_V2")"
-  DESKTOP_V2_REMOTE="/tmp/ld-debs/v2/$(basename "$DESKTOP_DEB_V2")"
+  DEB_V1_REMOTE="/tmp/ld-debs/v1/$(basename "$DEB_V1")"
+  DEB_V2_REMOTE="/tmp/ld-debs/v2/$(basename "$DEB_V2")"
+fi
+
+if [[ -n "$LEGACY_SPLIT_AGENT_DEB" ]]; then
+  echo "==> Uploading legacy split .deb packages for upgrade-replacement check ..."
+  ssh_vm "mkdir -p /tmp/ld-debs/legacy"
+  scp_vm "$LEGACY_SPLIT_AGENT_DEB" "$LEGACY_SPLIT_DESKTOP_DEB" ldadmin@127.0.0.1:/tmp/ld-debs/legacy/
+  LEGACY_AGENT_REMOTE="/tmp/ld-debs/legacy/$(basename "$LEGACY_SPLIT_AGENT_DEB")"
+  LEGACY_DESKTOP_REMOTE="/tmp/ld-debs/legacy/$(basename "$LEGACY_SPLIT_DESKTOP_DEB")"
 fi
 
 echo "==> Ensuring base runtime dependencies (dbus, polkitd) are present ..."
@@ -424,23 +413,60 @@ sudo systemctl is-active dbus.service
 sudo systemctl is-active polkit.service || sudo systemctl start polkit.service
 VM_SETUP
 
-echo "==> Running R1: Clean install of V1 ($VER_AGENT_V1) split .deb packages ..."
-ssh_vm bash -s -- "$AGENT_V1_REMOTE" "$DESKTOP_V1_REMOTE" "$VER_AGENT_V1" <<'R1_CHECK'
+if [[ -n "$LEGACY_SPLIT_AGENT_DEB" ]]; then
+  echo "==> Running R1b: Replace legacy split packages with single linux-doctor ($VER_V1) ..."
+  ssh_vm bash -s -- "$LEGACY_AGENT_REMOTE" "$LEGACY_DESKTOP_REMOTE" "$DEB_V1_REMOTE" "$VER_V1" <<'R1B_CHECK'
 set -euo pipefail
-AGENT_DEB="$1"
-DESKTOP_DEB="$2"
-EXPECTED_VER="$3"
+sudo apt-get update -qq
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$1" "$2"
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$3"
+test "$(dpkg-query -W -f='${Status}' linux-doctor)" = "install ok installed"
+test "$(dpkg-query -W -f='${Version}' linux-doctor)" = "$4"
+for old_pkg in linux-doctor-agent linux-doctor-desktop; do
+  OLD_STATUS="$(dpkg-query -W -f='${Status}' "$old_pkg" 2>/dev/null || echo "unknown ok not-installed")"
+  # apt-get removes (does not purge) replaced packages, so linux-doctor-agent
+  # stays in 'deinstall ok config-files' (rc) because it ships a postrm script.
+  case "$OLD_STATUS" in
+    "unknown ok not-installed"|"deinstall ok not-installed"|"deinstall ok config-files"|"purge ok not-installed") ;;
+    *)
+      echo "ERROR: Legacy split package $old_pkg left in unexpected state '$OLD_STATUS' after replacing with linux-doctor" >&2
+      exit 1
+      ;;
+  esac
+done
+test "$(systemctl show -p LoadState --value linux-doctor-agent.service)" = "loaded"
+test "$(systemctl show -p ActiveState --value linux-doctor-agent.service)" = "inactive"
+test "$(systemctl show -p UnitFileState --value linux-doctor-agent.service)" = "disabled"
+test "$(stat -c '%a' /usr/libexec/linux-doctor/privileged-agent)" = "755"
+test "$(stat -c '%a' /usr/bin/linux-doctor-desktop)" = "755"
+test -f /usr/lib/systemd/system/linux-doctor-agent.service
+test -f /usr/share/dbus-1/system.d/org.linuxdoctor.Agent1.conf
+test -f /usr/share/dbus-1/system-services/org.linuxdoctor.Agent1.service
+test -f /usr/share/polkit-1/actions/org.linuxdoctor.agent.policy
+test -f /usr/share/linux-doctor/qml/Main.qml
+test "$(stat -c '%a' /usr/share/linux-doctor/trusted-keys.json)" = "644"
+test "$(stat -c '%u:%g' /usr/share/linux-doctor/trusted-keys.json)" = "0:0"
+test "$(stat -c '%a' /usr/share/applications/org.linuxdoctor.Desktop.desktop)" = "644"
+test "$(stat -c '%a' /usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg)" = "644"
+sudo dpkg -P linux-doctor
+echo "R1B PASS legacy_split_replaced=true"
+R1B_CHECK
+fi
+
+echo "==> Running R1: Clean install of V1 ($VER_V1) single .deb package ..."
+ssh_vm bash -s -- "$DEB_V1_REMOTE" "$VER_V1" <<'R1_CHECK'
+set -euo pipefail
+PKG_DEB="$1"
+EXPECTED_VER="$2"
 
 sudo apt-get update -qq
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$AGENT_DEB" "$DESKTOP_DEB"
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$PKG_DEB"
 
-for pkg in linux-doctor-agent linux-doctor-desktop; do
-  STATUS="$(dpkg-query -W -f='${Status}' "$pkg")"
-  VER="$(dpkg-query -W -f='${Version}' "$pkg")"
-  test "$STATUS" = "install ok installed"
-  test "$VER" = "$EXPECTED_VER"
-  echo "R1_PKG ok: $pkg status='$STATUS' version=$VER"
-done
+STATUS="$(dpkg-query -W -f='${Status}' linux-doctor)"
+VER="$(dpkg-query -W -f='${Version}' linux-doctor)"
+test "$STATUS" = "install ok installed"
+test "$VER" = "$EXPECTED_VER"
+echo "R1_PKG ok: linux-doctor status='$STATUS' version=$VER"
 
 LOAD_STATE="$(systemctl show -p LoadState --value linux-doctor-agent.service)"
 ACTIVE_STATE="$(systemctl show -p ActiveState --value linux-doctor-agent.service)"
@@ -666,12 +692,10 @@ REQ_ID="$3"
 DB_DIR="/home/ldtest/.local/state/linux-doctor"
 DB_PATH="$DB_DIR/linux-doctor.db"
 
-for pkg in linux-doctor-agent linux-doctor-desktop; do
-  STATUS="$(dpkg-query -W -f='${Status}' "$pkg")"
-  VER="$(dpkg-query -W -f='${Version}' "$pkg")"
-  test "$STATUS" = "install ok installed"
-  test "$VER" = "$EXPECTED_VER"
-done
+STATUS="$(dpkg-query -W -f='${Status}' linux-doctor)"
+VER="$(dpkg-query -W -f='${Version}' linux-doctor)"
+test "$STATUS" = "install ok installed"
+test "$VER" = "$EXPECTED_VER"
 
 test "$(sudo stat -c '%a' "$DB_DIR")" = "700"
 test "$(sudo stat -c '%a' "$DB_PATH")" = "600"
@@ -727,22 +751,22 @@ echo "$LABEL PASS version=$EXPECTED_VER before_state=$BEFORE_STATE after_state=$
 CHECK_STATE
 }
 
-echo "==> Running R4: Upgrade V1 ($VER_AGENT_V1) -> V2 ($VER_AGENT_V2) ..."
-ssh_vm bash -s -- "$AGENT_V2_REMOTE" "$DESKTOP_V2_REMOTE" <<'R4_INSTALL'
+echo "==> Running R4: Upgrade V1 ($VER_V1) -> V2 ($VER_V2) ..."
+ssh_vm bash -s -- "$DEB_V2_REMOTE" <<'R4_INSTALL'
 set -euo pipefail
-sudo dpkg -i "$1" "$2"
+sudo dpkg -i "$1"
 # Stop any previously activated instance so GetAgentInfo verifies fresh activation.
 sudo systemctl stop linux-doctor-agent.service
 R4_INSTALL
-verify_db_and_agent "R4" "$VER_AGENT_V2" "vm-release-r4"
+verify_db_and_agent "R4" "$VER_V2" "vm-release-r4"
 
-echo "==> Running R5: Rollback / downgrade V2 ($VER_AGENT_V2) -> V1 ($VER_AGENT_V1) ..."
-ssh_vm bash -s -- "$AGENT_V1_REMOTE" "$DESKTOP_V1_REMOTE" <<'R5_INSTALL'
+echo "==> Running R5: Rollback / downgrade V2 ($VER_V2) -> V1 ($VER_V1) ..."
+ssh_vm bash -s -- "$DEB_V1_REMOTE" <<'R5_INSTALL'
 set -euo pipefail
-sudo dpkg -i --force-downgrade "$1" "$2"
+sudo dpkg -i --force-downgrade "$1"
 sudo systemctl stop linux-doctor-agent.service
 R5_INSTALL
-verify_db_and_agent "R5" "$VER_AGENT_V1" "vm-release-r5"
+verify_db_and_agent "R5" "$VER_V1" "vm-release-r5"
 
 echo "==> Running R6: Uninstall (dpkg -r) and purge (dpkg -P) preserving user DB ..."
 ssh_vm bash -s <<'R6_CHECK'
@@ -753,7 +777,7 @@ DB_PATH="$DB_DIR/linux-doctor.db"
 PRE_SHA="$(sudo sha256sum "$DB_PATH" | awk '{print $1}')"
 echo "R6_BEFORE db_sha256=$PRE_SHA"
 
-sudo dpkg -r linux-doctor-desktop linux-doctor-agent
+sudo dpkg -r linux-doctor
 
 test ! -e /usr/lib/systemd/system/linux-doctor-agent.service
 test ! -e /usr/libexec/linux-doctor/privileged-agent
@@ -782,12 +806,10 @@ test "$(sudo stat -c '%a' "$DB_DIR")" = "700"
 test "$(sudo stat -c '%a' "$DB_PATH")" = "600"
 echo "R6_REMOVE ok: unit_load_state=$LOAD_AFTER_REMOVE active_state=$ACTIVE_AFTER_REMOVE db_sha256=$POST_REMOVE_SHA"
 
-sudo dpkg -P linux-doctor-desktop linux-doctor-agent
+sudo dpkg -P linux-doctor
 
-for pkg in linux-doctor-agent linux-doctor-desktop; do
-  STATUS="$(dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null || echo "unknown ok not-installed")"
-  test "$STATUS" = "unknown ok not-installed" || test "$STATUS" = "purge ok not-installed"
-done
+STATUS="$(dpkg-query -W -f='${Status}' linux-doctor 2>/dev/null || echo "unknown ok not-installed")"
+test "$STATUS" = "unknown ok not-installed" || test "$STATUS" = "purge ok not-installed"
 
 POST_PURGE_SHA="$(sudo sha256sum "$DB_PATH" | awk '{print $1}')"
 test "$PRE_SHA" = "$POST_PURGE_SHA"

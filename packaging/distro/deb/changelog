@@ -1,3 +1,14 @@
+linux-doctor (0.1.0-3) unstable; urgency=medium
+
+  * Consolidate linux-doctor-agent and linux-doctor-desktop into a single
+    linux-doctor Debian package with Conflicts/Replaces/Provides for clean
+    replacement of v0.1.0 split installs.
+  * Keep the unprivileged desktop binary (linux-doctor-desktop) and the
+    on-demand root D-Bus agent (privileged-agent / org.linuxdoctor.Agent1)
+    separate at runtime per ADR-002.
+
+ -- Abdurrahman <maintainers@linuxdoctor.invalid>  Tue, 29 Dec 2026 16:40:00 +0530
+
 linux-doctor (0.1.0-2) unstable; urgency=medium
 
   * Wire native Qt 6/QML desktop build (--features ld-desktop/qt) into
