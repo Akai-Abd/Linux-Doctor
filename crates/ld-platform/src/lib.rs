@@ -7,10 +7,11 @@ use async_trait::async_trait;
 use ld_domain::{
     AppError, Device, DeviceClass, DeviceId, ErrorCode, InitSystem, OsInfo, PackageManagerKind,
 };
+use rustix::fs::{CWD, FileType, Mode, OFlags, fstat, openat};
 use serde_json::json;
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// Default upper bound (256 KiB) for single `procfs`, `sysfs`, or `os-release` reads.
 pub const DEFAULT_MAX_FILE_BYTES: usize = 256 * 1024;
@@ -60,9 +61,26 @@ pub trait PlatformProvider: Send + Sync {
 /// # Errors
 ///
 /// Returns `AppError` with `NotFound`, `PermissionDenied`, or `InvalidArgument`
-/// (when the file exceeds `max_bytes` or contains invalid UTF-8).
+/// (when the path is not a regular file, exceeds `max_bytes`, or contains invalid UTF-8).
 pub fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<String, AppError> {
-    let file = File::open(path).map_err(|err| map_io_error(&err))?;
+    let fd = openat(
+        CWD,
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| map_io_error(&io::Error::from(err)))?;
+    let stat = fstat(&fd).map_err(|err| map_io_error(&io::Error::from(err)))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(platform_error(
+            ErrorCode::InvalidArgument,
+            "System metadata path is not a regular file.",
+            false,
+            "Verify the target path is a regular file.",
+        ));
+    }
+
+    let file = File::from(fd);
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
@@ -88,6 +106,49 @@ pub fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<String, AppErr
             "Verify the file encoding before retrying discovery.",
         )
     })
+}
+
+/// Reads a bounded UTF-8 regular file beneath `root`, rejecting traversal and symlink escapes.
+///
+/// # Errors
+///
+/// Returns `AppError` with `PermissionDenied` if `rel_path` is absolute, contains `..`,
+/// or resolves via symlinks outside `canonicalize(root)`, or propagates errors from
+/// [`read_bounded_file`].
+pub fn read_bounded_file_under_root(
+    root: &Path,
+    rel_path: &Path,
+    max_bytes: usize,
+) -> Result<String, AppError> {
+    if rel_path.as_os_str().is_empty()
+        || rel_path.components().any(|component| {
+            matches!(
+                component,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        })
+    {
+        return Err(platform_error(
+            ErrorCode::PermissionDenied,
+            "Path escapes configured filesystem root.",
+            false,
+            "Provide a relative path contained within the configured root.",
+        ));
+    }
+
+    let canonical_root = std::fs::canonicalize(root).map_err(|err| map_io_error(&err))?;
+    let candidate = canonical_root.join(rel_path);
+    let canonical_target = std::fs::canonicalize(&candidate).map_err(|err| map_io_error(&err))?;
+    if !canonical_target.starts_with(&canonical_root) {
+        return Err(platform_error(
+            ErrorCode::PermissionDenied,
+            "Resolved path escapes configured filesystem root.",
+            false,
+            "Verify symlinks inside the configured root do not point outside it.",
+        ));
+    }
+
+    read_bounded_file(&canonical_target, max_bytes)
 }
 
 /// Parses freedesktop `os-release` key-value content without executing shell code.
@@ -146,7 +207,7 @@ pub fn detect_init_system(root: &Path) -> InitSystem {
         return InitSystem::Systemd;
     }
 
-    let Ok(comm) = read_bounded_file(&root.join("proc/1/comm"), 128) else {
+    let Ok(comm) = read_bounded_file_under_root(root, Path::new("proc/1/comm"), 128) else {
         return InitSystem::Unknown;
     };
 
@@ -227,19 +288,25 @@ impl LinuxPlatformProvider {
     }
 
     fn read_os_release(&self) -> Result<OsReleaseFields, AppError> {
-        let primary = self.root.join("etc/os-release");
-        let content = match read_bounded_file(&primary, self.max_file_bytes) {
+        let content = match read_bounded_file_under_root(
+            &self.root,
+            Path::new("etc/os-release"),
+            self.max_file_bytes,
+        ) {
             Ok(data) => data,
-            Err(err) if err.code == ErrorCode::NotFound => {
-                read_bounded_file(&self.root.join("usr/lib/os-release"), self.max_file_bytes)?
-            }
+            Err(err) if err.code == ErrorCode::NotFound => read_bounded_file_under_root(
+                &self.root,
+                Path::new("usr/lib/os-release"),
+                self.max_file_bytes,
+            )?,
             Err(err) => return Err(err),
         };
         parse_os_release(&content)
     }
 
     fn read_kernel_release(&self) -> Result<String, AppError> {
-        let raw = read_bounded_file(&self.root.join("proc/sys/kernel/osrelease"), 256)?;
+        let raw =
+            read_bounded_file_under_root(&self.root, Path::new("proc/sys/kernel/osrelease"), 256)?;
         let release = raw.trim().to_owned();
         if release.is_empty() {
             return Err(platform_error(
@@ -281,7 +348,9 @@ impl PlatformProvider for LinuxPlatformProvider {
 
     async fn enumerate_devices(&self) -> Result<Vec<Device>, AppError> {
         let mut devices = Vec::new();
-        if read_bounded_file(&self.root.join("proc/cpuinfo"), self.max_file_bytes).is_ok() {
+        if read_bounded_file_under_root(&self.root, Path::new("proc/cpuinfo"), self.max_file_bytes)
+            .is_ok()
+        {
             devices.push(Device {
                 id: DeviceId::new(),
                 class: DeviceClass::Cpu,
@@ -294,7 +363,9 @@ impl PlatformProvider for LinuxPlatformProvider {
                 attributes: json!({ "source": "procfs" }),
             });
         }
-        if read_bounded_file(&self.root.join("proc/meminfo"), self.max_file_bytes).is_ok() {
+        if read_bounded_file_under_root(&self.root, Path::new("proc/meminfo"), self.max_file_bytes)
+            .is_ok()
+        {
             devices.push(Device {
                 id: DeviceId::new(),
                 class: DeviceClass::Memory,

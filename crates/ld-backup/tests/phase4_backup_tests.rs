@@ -358,3 +358,69 @@ fn sha256_file_nofollow_and_verify_backup_streaming_cover_happy_tamper_symlink_a
         .expect_err("symlinked bak must fail streaming verification");
     assert_eq!(err.code, ErrorCode::BackupFailed);
 }
+
+#[test]
+fn read_safe_file_and_restore_reject_fifo_without_blocking() {
+    let temp = TempDir::new("fifo");
+    let store = open_store(temp.path());
+    let src_dir = temp.path().join("src");
+    let restore_dir = temp.path().join("restore");
+    fs::create_dir_all(&src_dir).expect("create src_dir");
+    fs::create_dir_all(&restore_dir).expect("create restore_dir");
+
+    let real_file = src_dir.join("real.conf");
+    write_mode_file(&real_file, b"hello", 0o600);
+    let artifact = store
+        .create_backup(
+            &src_dir,
+            "real.conf",
+            "etc:real.conf",
+            RepairTransactionId::new(),
+            UnixMillis(7_000),
+        )
+        .expect("create backup");
+
+    let src_fifo = src_dir.join("pipe.conf");
+    let dst_fifo = restore_dir.join("pipe.conf");
+    for fifo in [&src_fifo, &dst_fifo] {
+        let status = match std::process::Command::new("mkfifo").arg(fifo).status() {
+            Ok(s) => s,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => panic!("mkfifo failed to spawn: {err}"),
+        };
+        assert!(status.success(), "mkfifo failed for {}", fifo.display());
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let src_dir_clone = src_dir.clone();
+    std::thread::spawn(move || {
+        let res = BackupStore::read_safe_file(&src_dir_clone, "pipe.conf");
+        let _ = tx.send(res);
+    });
+    let read_err = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("read_safe_file blocked on FIFO instead of returning immediately")
+        .expect_err("read_safe_file must reject FIFO");
+    assert_eq!(read_err.code, ErrorCode::BackupFailed);
+    assert!(
+        read_err.message.contains("not a regular file"),
+        "unexpected message: {}",
+        read_err.message
+    );
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = store.restore_backup(&artifact, &restore_dir, "pipe.conf");
+        let _ = tx.send(res);
+    });
+    let restore_err = rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("restore_backup blocked on FIFO instead of returning immediately")
+        .expect_err("restore_backup must reject FIFO");
+    assert_eq!(restore_err.code, ErrorCode::BackupFailed);
+    assert!(
+        restore_err.message.contains("not a regular file"),
+        "unexpected message: {}",
+        restore_err.message
+    );
+}
