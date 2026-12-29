@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Maximum accepted size of a trust-store JSON file (64 KiB).
@@ -218,10 +218,31 @@ pub fn is_inside_git_worktree(path: &Path) -> bool {
     } else {
         std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
     };
+    let normalized = normalize_lexical(&resolved);
 
-    resolved
+    normalized
         .ancestors()
         .any(|ancestor| ancestor.join(".git").symlink_metadata().is_ok())
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => match normalized.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    normalized.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    normalized.push(component);
+                }
+            },
+            other => normalized.push(other),
+        }
+    }
+    normalized
 }
 
 /// Encodes `bytes` as lowercase hexadecimal characters.
@@ -437,6 +458,16 @@ mod tests {
         let nested = dir.join("a/b/c");
         fs::create_dir_all(&nested).expect("create nested");
         assert!(is_inside_git_worktree(&nested.join("release.key")));
+        assert!(is_inside_git_worktree(&dir.join("./release.key")));
+
+        // Paths containing `..` that escape the `.git`-bearing directory must return false.
+        assert!(!is_inside_git_worktree(&dir.join("../outside/release.key")));
+        assert!(!is_inside_git_worktree(
+            &nested.join("../../../../outside/release.key")
+        ));
+        assert!(!is_inside_git_worktree(
+            &nested.join("../.././../../outside/release.key")
+        ));
 
         // `.git` as a file (git worktree) must also be detected.
         let wt = unique_temp_dir("gitwt");
