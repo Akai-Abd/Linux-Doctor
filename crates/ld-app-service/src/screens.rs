@@ -421,8 +421,8 @@ pub(crate) fn build_snapshot(input: &SnapshotInput) -> AppSnapshotDto {
         &input.latest_findings,
         input.os_info.as_ref(),
     );
-    let devices = build_device_summaries(&input.devices);
-    let overview = build_overview(input, finding_items, devices.len());
+    let hardware = build_hardware(&input.devices, &ev_by_key);
+    let overview = build_overview(input, finding_items, hardware.devices.len());
     let diagnostics = build_diagnostics(input, overview.scan_running);
     let (repair_progress, repair_history) = build_repair_screens(&input.transactions);
     let reports = build_reports(input.report_preview.as_ref());
@@ -434,17 +434,13 @@ pub(crate) fn build_snapshot(input: &SnapshotInput) -> AppSnapshotDto {
         finding_details,
         correlations,
         recommendations,
-        hardware: HardwareScreenDto {
-            devices,
-            freshness_note: "Hardware metadata comes from bounded read-only procfs/sysfs reads."
-                .to_owned(),
-        },
+        hardware,
         cpu_memory: build_cpu_memory(&ev_by_key),
         gpu_display: build_gpu_display(&ev_by_key),
         audio: build_audio(&ev_by_key),
         storage: build_storage(&ev_by_key),
         network: build_network(&ev_by_key),
-        packages: build_packages(input.os_info.as_ref()),
+        packages: build_packages(input.os_info.as_ref(), &ev_by_key),
         boot_kernel: build_boot_kernel(input.os_info.as_ref(), &ev_by_key),
         repair_review: None,
         repair_progress,
@@ -452,6 +448,155 @@ pub(crate) fn build_snapshot(input: &SnapshotInput) -> AppSnapshotDto {
         reports,
         settings: build_settings(&input.config, input.running_as_root),
     }
+}
+
+fn build_hardware(devices: &[Device], ev_by_key: &HashMap<&str, &Evidence>) -> HardwareScreenDto {
+    let mut projected = Vec::new();
+    let freshness = "Collected read-only from sysfs (system.hardware)";
+
+    if ev_public_str(ev_by_key, "hardware.dmi.status").as_deref() == Some("available") {
+        let vendor = ev_public_str(ev_by_key, "hardware.dmi.sys_vendor")
+            .or_else(|| ev_public_str(ev_by_key, "hardware.dmi.board_vendor"));
+        let model = ev_public_str(ev_by_key, "hardware.dmi.product_name")
+            .or_else(|| ev_public_str(ev_by_key, "hardware.dmi.board_name"));
+        projected.push(DeviceSummaryDto {
+            id: "dmi".to_owned(),
+            class_label: "System (DMI)".to_owned(),
+            vendor: opt_metric(vendor.as_deref(), "Vendor metadata not exposed."),
+            model: opt_metric(model.as_deref(), "Model metadata not exposed."),
+            driver: MetricDisplay::unavailable("Not applicable for DMI metadata."),
+            source_freshness: "Collected read-only from sysfs (DMI)".to_owned(),
+        });
+    }
+
+    append_pci_devices(&mut projected, ev_by_key, freshness);
+    append_usb_devices(&mut projected, ev_by_key, freshness);
+    append_power_supplies(&mut projected, ev_by_key, freshness);
+
+    if projected.is_empty() {
+        return HardwareScreenDto {
+            devices: build_device_summaries(devices),
+            freshness_note: "Hardware metadata comes from bounded read-only procfs/sysfs reads."
+                .to_owned(),
+        };
+    }
+
+    HardwareScreenDto {
+        devices: projected,
+        freshness_note: "Hardware inventory collected read-only from sysfs (DMI, PCI, USB, and power supplies; serials and UUIDs excluded).".to_owned(),
+    }
+}
+
+fn append_pci_devices(
+    out: &mut Vec<DeviceSummaryDto>,
+    ev_by_key: &HashMap<&str, &Evidence>,
+    freshness: &str,
+) {
+    let Some(items) = ev_public_value(ev_by_key, "hardware.pci.devices").and_then(|v| v.as_array())
+    else {
+        return;
+    };
+    for item in items {
+        let Some(slot) = item.get("slot").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let slot_redacted = redact_text(slot).0;
+        let vendor = json_redacted_str(item, "vendor");
+        let model = json_redacted_str(item, "device");
+        let driver = match item.get("driver") {
+            Some(serde_json::Value::String(name)) if name == "permission_denied" => {
+                MetricDisplay::unavailable("Permission denied reading driver binding.")
+            }
+            Some(serde_json::Value::String(name)) if name == "failed" => {
+                MetricDisplay::unavailable("Failed to read driver binding.")
+            }
+            Some(serde_json::Value::String(name)) if !name.trim().is_empty() => {
+                MetricDisplay::available(
+                    redact_text(name).0,
+                    None::<&str>,
+                    SamplingMode::Instantaneous,
+                )
+            }
+            _ => MetricDisplay::unavailable("No kernel driver bound."),
+        };
+        out.push(DeviceSummaryDto {
+            id: format!("pci:{slot_redacted}"),
+            class_label: format!("PCI ({slot_redacted})"),
+            vendor: opt_metric(vendor.as_deref(), "Vendor metadata not exposed."),
+            model: opt_metric(model.as_deref(), "Model metadata not exposed."),
+            driver,
+            source_freshness: freshness.to_owned(),
+        });
+    }
+}
+
+fn append_usb_devices(
+    out: &mut Vec<DeviceSummaryDto>,
+    ev_by_key: &HashMap<&str, &Evidence>,
+    freshness: &str,
+) {
+    let Some(items) = ev_public_value(ev_by_key, "hardware.usb.devices").and_then(|v| v.as_array())
+    else {
+        return;
+    };
+    for item in items {
+        let Some(bus_id) = item.get("bus_id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let bus_redacted = redact_text(bus_id).0;
+        let vendor = json_redacted_str(item, "vendor_id");
+        let model =
+            json_redacted_str(item, "product").or_else(|| json_redacted_str(item, "product_id"));
+        out.push(DeviceSummaryDto {
+            id: format!("usb:{bus_redacted}"),
+            class_label: format!("USB ({bus_redacted})"),
+            vendor: opt_metric(vendor.as_deref(), "Vendor metadata not exposed."),
+            model: opt_metric(model.as_deref(), "Model metadata not exposed."),
+            driver: MetricDisplay::unavailable("Driver binding not exposed."),
+            source_freshness: freshness.to_owned(),
+        });
+    }
+}
+
+fn append_power_supplies(
+    out: &mut Vec<DeviceSummaryDto>,
+    ev_by_key: &HashMap<&str, &Evidence>,
+    freshness: &str,
+) {
+    let Some(items) =
+        ev_public_value(ev_by_key, "hardware.power_supply.devices").and_then(|v| v.as_array())
+    else {
+        return;
+    };
+    for item in items {
+        let Some(name) = item.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let name_redacted = redact_text(name).0;
+        let supply_type = json_redacted_str(item, "type");
+        let capacity = item.get("capacity").and_then(serde_json::Value::as_u64);
+        let model = match (supply_type, capacity) {
+            (Some(kind), Some(pct)) => Some(format!("{kind} ({pct}%)")),
+            (Some(kind), None) => Some(kind),
+            (None, Some(pct)) => Some(format!("{pct}%")),
+            (None, None) => None,
+        };
+        out.push(DeviceSummaryDto {
+            id: format!("power:{name_redacted}"),
+            class_label: format!("Power ({name_redacted})"),
+            vendor: MetricDisplay::unavailable("Vendor metadata not exposed."),
+            model: opt_metric(model.as_deref(), "Power supply type not exposed."),
+            driver: MetricDisplay::unavailable("Not applicable for power supply metadata."),
+            source_freshness: freshness.to_owned(),
+        });
+    }
+}
+
+fn json_redacted_str(item: &serde_json::Value, key: &str) -> Option<String> {
+    item.get(key)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| redact_text(s).0)
 }
 
 fn build_device_summaries(devices: &[Device]) -> Vec<DeviceSummaryDto> {
@@ -545,6 +690,8 @@ fn build_diagnostics(input: &SnapshotInput, scan_running: bool) -> DiagnosticsSc
             DiagnosticCategory::Storage,
             DiagnosticCategory::Network,
             DiagnosticCategory::Services,
+            DiagnosticCategory::Packages,
+            DiagnosticCategory::BootKernel,
         ],
         progress: ProgressState::Indeterminate {
             label: if scan_running {
@@ -572,12 +719,33 @@ fn build_cpu_memory(ev_by_key: &HashMap<&str, &Evidence>) -> CpuMemoryScreenDto 
         memory_available: ev_bytes(ev_by_key, "memory.available_bytes"),
         swap_total: ev_bytes(ev_by_key, "memory.swap_total_bytes"),
         swap_free: ev_bytes(ev_by_key, "memory.swap_free_bytes"),
-        pressure_indicator: MetricDisplay::unavailable(
-            "PSI pressure metrics are not collected by the current read-only collector.",
-        ),
+        pressure_indicator: map_pressure_indicator(ev_by_key),
         usage_history_status: MetricDisplay::unavailable(
             "Time-series usage history has not been sampled yet.",
         ),
+    }
+}
+
+fn map_pressure_indicator(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
+    let cpu = ev_public_f64(ev_by_key, "cpu.pressure_some_avg10");
+    let mem = ev_public_f64(ev_by_key, "memory.pressure_some_avg10");
+    match (cpu, mem) {
+        (Some(c), Some(m)) => MetricDisplay::available(
+            format!("CPU {c:.2}% / Mem {m:.2}% (some avg10)"),
+            None::<&str>,
+            SamplingMode::Instantaneous,
+        ),
+        (Some(c), None) => MetricDisplay::available(
+            format!("CPU {c:.2}% (some avg10)"),
+            None::<&str>,
+            SamplingMode::Instantaneous,
+        ),
+        (None, Some(m)) => MetricDisplay::available(
+            format!("Mem {m:.2}% (some avg10)"),
+            None::<&str>,
+            SamplingMode::Instantaneous,
+        ),
+        (None, None) => MetricDisplay::unavailable(NOT_COLLECTED_REASON),
     }
 }
 
@@ -596,23 +764,35 @@ fn build_gpu_display(ev_by_key: &HashMap<&str, &Evidence>) -> GpuDisplayScreenDt
             SamplingMode::Instantaneous,
         ),
         bound_drivers: ev_string_vec(ev_by_key, "gpu.drivers_bound"),
-        display_topology: MetricDisplay::unavailable(
-            "Display connector topology requires compositor/DRM query integration.",
-        ),
+        display_topology: map_display_topology(ev_by_key),
         proprietary_telemetry: MetricDisplay::unavailable(
             "Proprietary GPU telemetry is not exposed without vendor-specific read-only tooling.",
         ),
     }
 }
 
+fn map_display_topology(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
+    let Some(connectors) =
+        ev_public_value(ev_by_key, "display.connectors").and_then(|v| v.as_array())
+    else {
+        return MetricDisplay::unavailable(NOT_COLLECTED_REASON);
+    };
+    let total = connectors.len();
+    let connected = connectors
+        .iter()
+        .filter(|c| c.get("status").and_then(serde_json::Value::as_str) == Some("connected"))
+        .count();
+    let edid = ev_public_u64(ev_by_key, "display.edid_present_count");
+    let text = match edid {
+        Some(count) => format!("{connected} connected / {total} connectors ({count} EDID)"),
+        None => format!("{connected} connected / {total} connectors"),
+    };
+    MetricDisplay::available(text, None::<&str>, SamplingMode::Instantaneous)
+}
+
 fn build_audio(ev_by_key: &HashMap<&str, &Evidence>) -> AudioScreenDto {
     AudioScreenDto {
-        audio_server_status: ev_text(
-            ev_by_key,
-            "service.user.pipewire.active",
-            None,
-            SamplingMode::Instantaneous,
-        ),
+        audio_server_status: map_audio_server_status(ev_by_key),
         alsa_cards_count: ev_text(
             ev_by_key,
             "audio.alsa_cards_count",
@@ -620,6 +800,53 @@ fn build_audio(ev_by_key: &HashMap<&str, &Evidence>) -> AudioScreenDto {
             SamplingMode::Instantaneous,
         ),
         test_guidance: "Linux Doctor does not change default audio devices automatically or claim audible output without user confirmation.".to_owned(),
+    }
+}
+
+fn map_audio_server_status(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
+    if let Some(ev) = ev_by_key.get("service.user.pipewire.active") {
+        if ev.redaction != RedactionLevel::Public {
+            return MetricDisplay::unavailable("Excluded by redaction policy.");
+        }
+        return ev_text(
+            ev_by_key,
+            "service.user.pipewire.active",
+            None,
+            SamplingMode::Instantaneous,
+        );
+    }
+
+    let Some(states) = ev_public_value(ev_by_key, "audio.user_service_states") else {
+        return MetricDisplay::unavailable(NOT_COLLECTED_REASON);
+    };
+    if let Some(pipewire) = states
+        .as_object()
+        .and_then(|map| map.get("pipewire"))
+        .and_then(serde_json::Value::as_str)
+    {
+        return match pipewire {
+            "active" => {
+                MetricDisplay::available("Active", None::<&str>, SamplingMode::Instantaneous)
+            }
+            "inactive" | "failed" | "dead" | "deactivating" | "not-found" => {
+                MetricDisplay::available("Inactive", None::<&str>, SamplingMode::Instantaneous)
+            }
+            _ => MetricDisplay::unavailable("PipeWire user service state could not be determined."),
+        };
+    }
+
+    match states.as_str() {
+        Some("permission_denied") => {
+            MetricDisplay::unavailable("Permission denied checking PipeWire user service.")
+        }
+        Some("tool_missing") => {
+            MetricDisplay::unavailable("systemctl is not installed to check PipeWire user service.")
+        }
+        Some("timed_out") => MetricDisplay::unavailable("User service check timed out."),
+        Some("unavailable") => {
+            MetricDisplay::unavailable("PipeWire user service state was unavailable.")
+        }
+        _ => MetricDisplay::unavailable(NOT_COLLECTED_REASON),
     }
 }
 
@@ -635,10 +862,32 @@ fn build_storage(ev_by_key: &HashMap<&str, &Evidence>) -> StorageScreenDto {
         capacity_status: MetricDisplay::unavailable(
             "Filesystem capacity charting requires a dedicated statvfs collector.",
         ),
-        smart_status: MetricDisplay::unavailable(
-            "SMART health requires optional read-only smartctl integration.",
-        ),
+        smart_status: map_smart_status(ev_by_key),
         safety_notice: "Storage checks are read-only by default; destructive operations remain isolated behind explicit recovery workflows.".to_owned(),
+    }
+}
+
+fn map_smart_status(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
+    match ev_public_str(ev_by_key, "storage.smart_status").as_deref() {
+        Some("available") => {
+            MetricDisplay::available("Passed", None::<&str>, SamplingMode::Instantaneous)
+        }
+        Some("hardware_failure") => MetricDisplay::available(
+            "Failure reported",
+            None::<&str>,
+            SamplingMode::Instantaneous,
+        ),
+        Some("permission_denied") => {
+            MetricDisplay::unavailable("Permission denied reading SMART data.")
+        }
+        Some("tool_missing") => {
+            MetricDisplay::unavailable("SMART tooling (smartctl/nvme) is not installed.")
+        }
+        Some("timed_out") => MetricDisplay::unavailable("SMART probe timed out."),
+        Some("not_detected") => MetricDisplay::unavailable("No SMART-capable disks detected."),
+        Some("failed") => MetricDisplay::unavailable("SMART probe failed."),
+        None => MetricDisplay::unavailable(NOT_COLLECTED_REASON),
+        Some(_) => MetricDisplay::unavailable("SMART status could not be verified."),
     }
 }
 
@@ -651,14 +900,81 @@ fn build_network(ev_by_key: &HashMap<&str, &Evidence>) -> NetworkScreenDto {
             SamplingMode::Instantaneous,
         ),
         interfaces: ev_string_vec(ev_by_key, "network.interfaces"),
-        route_table: MetricDisplay::unavailable("Route table inspection is not yet collected."),
-        dns_status: MetricDisplay::unavailable("DNS resolver probe is not yet collected."),
+        route_table: map_route_table(ev_by_key),
+        dns_status: map_dns_status(ev_by_key),
         redaction_notice: "IP and MAC addresses are automatically masked in shareable reports."
             .to_owned(),
     }
 }
 
-fn build_packages(os_info: Option<&OsInfo>) -> PackagesScreenDto {
+fn map_route_table(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
+    let Some(ipv4) = ev_public_u64(ev_by_key, "network.ipv4_route_count") else {
+        return MetricDisplay::unavailable(NOT_COLLECTED_REASON);
+    };
+    let ipv6 = ev_public_u64(ev_by_key, "network.ipv6_route_count");
+    let has_gw = ev_public_bool(ev_by_key, "network.default_gateway_present");
+    let gw_label = match has_gw {
+        Some(true) => " (default gateway present)",
+        Some(false) => " (no default gateway)",
+        None => "",
+    };
+    let text = match ipv6 {
+        Some(v6) => format!("{ipv4} IPv4, {v6} IPv6{gw_label}"),
+        None => format!("{ipv4} IPv4{gw_label}"),
+    };
+    MetricDisplay::available(text, None::<&str>, SamplingMode::Instantaneous)
+}
+
+fn map_dns_status(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
+    let status = ev_public_str(ev_by_key, "network.dns.status")
+        .or_else(|| ev_public_str(ev_by_key, "network.layer.dns.status"));
+    let ns_count = ev_public_u64(ev_by_key, "network.dns_nameserver_count");
+
+    match status.as_deref() {
+        Some("reachable") => {
+            let text = ns_count.map_or_else(
+                || "Reachable".to_owned(),
+                |n| format!("Reachable ({n} nameserver(s))"),
+            );
+            MetricDisplay::available(text, None::<&str>, SamplingMode::Instantaneous)
+        }
+        Some("unreachable") => {
+            MetricDisplay::available("Unreachable", None::<&str>, SamplingMode::Instantaneous)
+        }
+        Some("skipped_offline_default") => match ns_count {
+            Some(n) if n > 0 => MetricDisplay::available(
+                format!("{n} nameserver(s) configured (active probe skipped)"),
+                None::<&str>,
+                SamplingMode::Instantaneous,
+            ),
+            _ => MetricDisplay::unavailable(
+                "Active DNS probe skipped (offline default) and no nameservers found.",
+            ),
+        },
+        Some("not_detected") => match ns_count {
+            Some(n) if n > 0 => MetricDisplay::available(
+                format!("{n} nameserver(s) configured"),
+                None::<&str>,
+                SamplingMode::Instantaneous,
+            ),
+            _ => MetricDisplay::unavailable("No DNS resolver or nameservers detected."),
+        },
+        None => match ns_count {
+            Some(n) => MetricDisplay::available(
+                format!("{n} nameserver(s) configured"),
+                None::<&str>,
+                SamplingMode::Instantaneous,
+            ),
+            None => MetricDisplay::unavailable(NOT_COLLECTED_REASON),
+        },
+        Some(_) => MetricDisplay::unavailable("DNS status could not be verified."),
+    }
+}
+
+fn build_packages(
+    os_info: Option<&OsInfo>,
+    ev_by_key: &HashMap<&str, &Evidence>,
+) -> PackagesScreenDto {
     let detected_managers = os_info.map_or_else(Vec::new, |os| {
         os.package_managers
             .iter()
@@ -667,11 +983,54 @@ fn build_packages(os_info: Option<&OsInfo>) -> PackagesScreenDto {
     });
     PackagesScreenDto {
         detected_managers,
-        broken_dependency_status: MetricDisplay::unavailable(
-            "Package database consistency checks are not yet enabled in this read-only build.",
-        ),
+        broken_dependency_status: map_broken_dependency_status(ev_by_key),
         preview_notice: "Package transactions must always be previewed before applying; locks are never forcibly cleared.".to_owned(),
     }
+}
+
+fn map_broken_dependency_status(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
+    let supported = ev_public_bool(ev_by_key, "package.adapter_supported");
+    let status = ev_public_str(ev_by_key, "package.status");
+    let limitations = ev_string_vec(ev_by_key, "package.limitations");
+
+    if supported == Some(false) || matches!(status.as_deref(), Some("unsupported" | "unavailable"))
+    {
+        let reason = limitations.into_iter().next().unwrap_or_else(|| {
+            if status.as_deref() == Some("unsupported") {
+                "Package database checks are unsupported for this distribution.".to_owned()
+            } else {
+                "Package database consistency checks could not run.".to_owned()
+            }
+        });
+        return MetricDisplay::unavailable(reason);
+    }
+
+    let has_broken = ev_public_value(ev_by_key, "package.broken_packages")
+        .and_then(|v| v.as_array())
+        .map(Vec::len);
+    let has_unmet = ev_public_value(ev_by_key, "package.unmet_dependencies")
+        .and_then(|v| v.as_array())
+        .map(Vec::len);
+    if has_broken.is_none() && has_unmet.is_none() {
+        return MetricDisplay::unavailable(NOT_COLLECTED_REASON);
+    }
+
+    let broken = has_broken.unwrap_or(0);
+    let unmet = has_unmet.unwrap_or(0);
+    let interrupted =
+        ev_public_bool(ev_by_key, "package.interrupted_transactions").unwrap_or(false);
+    let text = if broken == 0 && unmet == 0 && !interrupted {
+        if limitations.is_empty() {
+            "None detected".to_owned()
+        } else {
+            "None detected (partial)".to_owned()
+        }
+    } else if interrupted {
+        format!("{broken} broken, {unmet} unmet (interrupted dpkg)")
+    } else {
+        format!("{broken} broken, {unmet} unmet")
+    };
+    MetricDisplay::available(text, None::<&str>, SamplingMode::Instantaneous)
 }
 
 fn build_boot_kernel(
@@ -1223,6 +1582,30 @@ fn ev_public_u64(ev_by_key: &HashMap<&str, &Evidence>, key: &str) -> Option<u64>
         return None;
     }
     ev.value.as_u64()
+}
+
+fn ev_public_bool(ev_by_key: &HashMap<&str, &Evidence>, key: &str) -> Option<bool> {
+    let ev = ev_by_key.get(key)?;
+    if ev.redaction != RedactionLevel::Public {
+        return None;
+    }
+    ev.value.as_bool()
+}
+
+fn ev_public_f64(ev_by_key: &HashMap<&str, &Evidence>, key: &str) -> Option<f64> {
+    let ev = ev_by_key.get(key)?;
+    if ev.redaction != RedactionLevel::Public {
+        return None;
+    }
+    ev.value.as_f64().filter(|val| val.is_finite())
+}
+
+fn ev_public_value<'a>(
+    ev_by_key: &'a HashMap<&str, &'a Evidence>,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    let ev = ev_by_key.get(key)?;
+    (ev.redaction == RedactionLevel::Public).then_some(&ev.value)
 }
 
 fn ev_string_vec(ev_by_key: &HashMap<&str, &Evidence>, key: &str) -> Vec<String> {
@@ -2035,5 +2418,566 @@ mod tests {
             serde_json::from_value(legacy).expect("legacy JSON should deserialize");
         assert!(!dto.can_execute);
         assert!(dto.execution_mode_label.is_empty());
+    }
+
+    #[test]
+    fn build_diagnostics_includes_packages_and_boot_kernel_categories() {
+        let input = SnapshotInput {
+            os_info: None,
+            devices: Vec::new(),
+            scans: Vec::new(),
+            latest_evidence: Vec::new(),
+            latest_findings: Vec::new(),
+            transactions: Vec::new(),
+            notifications: Vec::new(),
+            config: AppConfig::default(),
+            report_preview: None,
+            running_as_root: false,
+        };
+        let snap = build_snapshot(&input);
+        assert_eq!(
+            snap.diagnostics.available_categories,
+            vec![
+                DiagnosticCategory::System,
+                DiagnosticCategory::CpuMemory,
+                DiagnosticCategory::GpuDisplay,
+                DiagnosticCategory::Audio,
+                DiagnosticCategory::Storage,
+                DiagnosticCategory::Network,
+                DiagnosticCategory::Services,
+                DiagnosticCategory::Packages,
+                DiagnosticCategory::BootKernel,
+            ]
+        );
+    }
+
+    fn mk_test_ev(key: &str, value: serde_json::Value, redaction: RedactionLevel) -> Evidence {
+        Evidence {
+            id: ld_domain::EvidenceId::new(),
+            scan_id: ld_domain::ScanId::new(),
+            collector_id: "test".to_owned(),
+            key: key.to_owned(),
+            value,
+            unit: None,
+            observed_at: UnixMillis(1_760_000_000_000),
+            source: EvidenceSource::Sysfs,
+            redaction,
+        }
+    }
+
+    fn ev_map_from(items: &[Evidence]) -> HashMap<&str, &Evidence> {
+        items.iter().map(|ev| (ev.key.as_str(), ev)).collect()
+    }
+
+    fn stub_devices() -> Vec<Device> {
+        use ld_domain::{DeviceClass, DeviceId};
+        use serde_json::json;
+
+        vec![
+            Device {
+                id: DeviceId::new(),
+                class: DeviceClass::Cpu,
+                vendor: None,
+                model: None,
+                driver: None,
+                pci_id: None,
+                usb_id: None,
+                kernel_path: Some("/proc/cpuinfo".to_owned()),
+                attributes: json!({ "source": "procfs" }),
+            },
+            Device {
+                id: DeviceId::new(),
+                class: DeviceClass::Memory,
+                vendor: None,
+                model: None,
+                driver: None,
+                pci_id: None,
+                usb_id: None,
+                kernel_path: Some("/proc/meminfo".to_owned()),
+                attributes: json!({ "source": "procfs" }),
+            },
+        ]
+    }
+
+    #[test]
+    fn build_hardware_falls_back_to_stubs_when_absent_or_non_public() {
+        use serde_json::json;
+
+        let empty_snap = build_snapshot(&SnapshotInput {
+            os_info: None,
+            devices: stub_devices(),
+            scans: Vec::new(),
+            latest_evidence: Vec::new(),
+            latest_findings: Vec::new(),
+            transactions: Vec::new(),
+            notifications: Vec::new(),
+            config: AppConfig::default(),
+            report_preview: None,
+            running_as_root: false,
+        });
+        assert_eq!(empty_snap.hardware.devices.len(), 2);
+        assert_eq!(empty_snap.overview.devices_total, 2);
+
+        let hidden_snap = build_snapshot(&SnapshotInput {
+            os_info: None,
+            devices: stub_devices(),
+            scans: Vec::new(),
+            latest_evidence: vec![mk_test_ev(
+                "hardware.pci.devices",
+                json!([{"slot": "0000:00:02.0", "vendor": "0x8086", "device": "0x9a49", "driver": "secret-drv"}]),
+                RedactionLevel::LocalOnly,
+            )],
+            latest_findings: Vec::new(),
+            transactions: Vec::new(),
+            notifications: Vec::new(),
+            config: AppConfig::default(),
+            report_preview: None,
+            running_as_root: false,
+        });
+        assert_eq!(hidden_snap.hardware.devices.len(), 2);
+        assert!(
+            !serde_json::to_string(&hidden_snap.hardware)
+                .unwrap()
+                .contains("secret-drv")
+        );
+    }
+
+    #[test]
+    fn build_hardware_projects_system_hardware_evidence() {
+        use serde_json::json;
+
+        let evidence = vec![
+            mk_test_ev(
+                "hardware.dmi.status",
+                json!("available"),
+                RedactionLevel::Public,
+            ),
+            mk_test_ev(
+                "hardware.dmi.sys_vendor",
+                json!("Synthetic Corp"),
+                RedactionLevel::Public,
+            ),
+            mk_test_ev(
+                "hardware.dmi.product_name",
+                json!("ThinkBox 14"),
+                RedactionLevel::Public,
+            ),
+            mk_test_ev(
+                "hardware.pci.devices",
+                json!([
+                    {"slot": "0000:00:02.0", "vendor": "0x8086", "device": "0x9a49", "class": "0x030000", "driver": "i915"},
+                    {"slot": "0000:01:00.0", "vendor": "0x10de", "device": "0x25a0", "class": "0x030200", "driver": null},
+                    {"slot": "0000:02:00.0", "vendor": "0x14e4", "device": "0x43a0", "class": "0x028000", "driver": "permission_denied"},
+                    {"slot": "0000:03:00.0", "vendor": "0x10ec", "device": "0x8168", "class": "0x020000", "driver": "failed"}
+                ]),
+                RedactionLevel::Public,
+            ),
+            mk_test_ev(
+                "hardware.usb.devices",
+                json!([{"bus_id": "1-2", "vendor_id": "046d", "product_id": "c52b", "product": "USB Receiver"}]),
+                RedactionLevel::Public,
+            ),
+            mk_test_ev(
+                "hardware.power_supply.devices",
+                json!([{"name": "BAT0", "type": "Battery", "status": "Discharging", "capacity": 74, "cycle_count": 123}]),
+                RedactionLevel::Public,
+            ),
+        ];
+        let snap = build_snapshot(&SnapshotInput {
+            os_info: None,
+            devices: stub_devices(),
+            scans: Vec::new(),
+            latest_evidence: evidence,
+            latest_findings: Vec::new(),
+            transactions: Vec::new(),
+            notifications: Vec::new(),
+            config: AppConfig::default(),
+            report_preview: None,
+            running_as_root: false,
+        });
+        assert_eq!(snap.hardware.devices.len(), 7);
+        assert_eq!(snap.overview.devices_total, 7);
+
+        let by_id = |id: &str| {
+            snap.hardware
+                .devices
+                .iter()
+                .find(|d| d.id == id)
+                .unwrap_or_else(|| panic!("missing device {id}"))
+        };
+        assert_eq!(by_id("dmi").vendor.display_text(), "Synthetic Corp");
+        assert_eq!(by_id("dmi").model.display_text(), "ThinkBox 14");
+        assert_eq!(by_id("dmi").driver.display_text(), "Unavailable");
+        assert_eq!(by_id("pci:0000:00:02.0").driver.display_text(), "i915");
+        assert_eq!(
+            by_id("pci:0000:01:00.0").driver.display_text(),
+            "Unavailable"
+        );
+        assert!(
+            by_id("pci:0000:02:00.0")
+                .driver
+                .unavailable_reason()
+                .is_some_and(|r| r.contains("Permission denied"))
+        );
+        assert!(
+            by_id("pci:0000:03:00.0")
+                .driver
+                .unavailable_reason()
+                .is_some_and(|r| r.contains("Failed"))
+        );
+        assert_eq!(by_id("usb:1-2").model.display_text(), "USB Receiver");
+        assert_eq!(by_id("power:BAT0").model.display_text(), "Battery (74%)");
+        assert_eq!(by_id("power:BAT0").driver.display_text(), "Unavailable");
+    }
+
+    #[test]
+    fn build_cpu_gpu_and_audio_metrics_map_evidence_and_hide_non_public() {
+        use serde_json::json;
+
+        let cpu_dto = build_cpu_memory(&ev_map_from(&[
+            mk_test_ev(
+                "cpu.pressure_some_avg10",
+                json!(1.25),
+                RedactionLevel::Public,
+            ),
+            mk_test_ev(
+                "memory.pressure_some_avg10",
+                json!(0.50),
+                RedactionLevel::Public,
+            ),
+        ]));
+        assert_eq!(
+            cpu_dto.pressure_indicator.display_text(),
+            "CPU 1.25% / Mem 0.50% (some avg10)"
+        );
+        assert_eq!(cpu_dto.usage_history_status.display_text(), "Unavailable");
+        assert_eq!(
+            build_cpu_memory(&ev_map_from(&[mk_test_ev(
+                "cpu.pressure_some_avg10",
+                json!(99.0),
+                RedactionLevel::Sensitive
+            )]))
+            .pressure_indicator
+            .display_text(),
+            "Unavailable"
+        );
+
+        let gpu_dto = build_gpu_display(&ev_map_from(&[
+            mk_test_ev(
+                "display.connectors",
+                json!([
+                    {"name": "card0-eDP-1", "status": "connected", "modes": ["1920x1080"]},
+                    {"name": "card0-HDMI-A-1", "status": "disconnected", "modes": []}
+                ]),
+                RedactionLevel::Public,
+            ),
+            mk_test_ev(
+                "display.edid_present_count",
+                json!(1),
+                RedactionLevel::Public,
+            ),
+        ]));
+        assert_eq!(
+            gpu_dto.display_topology.display_text(),
+            "1 connected / 2 connectors (1 EDID)"
+        );
+        assert_eq!(gpu_dto.proprietary_telemetry.display_text(), "Unavailable");
+        assert_eq!(
+            build_gpu_display(&ev_map_from(&[mk_test_ev(
+                "display.connectors",
+                json!([{"name": "card0-DP-1", "status": "connected"}]),
+                RedactionLevel::LocalOnly,
+            )]))
+            .display_topology
+            .display_text(),
+            "Unavailable"
+        );
+
+        assert_eq!(
+            build_audio(&ev_map_from(&[mk_test_ev(
+                "service.user.pipewire.active",
+                json!(true),
+                RedactionLevel::Public
+            )]))
+            .audio_server_status
+            .display_text(),
+            "Active"
+        );
+        assert_eq!(
+            build_audio(&ev_map_from(&[mk_test_ev(
+                "audio.user_service_states",
+                json!({"pipewire": "inactive", "wireplumber": "active"}),
+                RedactionLevel::Public,
+            )]))
+            .audio_server_status
+            .display_text(),
+            "Inactive"
+        );
+        for (raw, needle) in [
+            ("permission_denied", "Permission denied"),
+            ("tool_missing", "not installed"),
+            ("timed_out", "timed out"),
+        ] {
+            let metric = build_audio(&ev_map_from(&[mk_test_ev(
+                "audio.user_service_states",
+                json!(raw),
+                RedactionLevel::Public,
+            )]))
+            .audio_server_status;
+            assert_eq!(metric.display_text(), "Unavailable");
+            assert!(
+                metric
+                    .unavailable_reason()
+                    .is_some_and(|r| r.contains(needle))
+            );
+        }
+    }
+
+    #[test]
+    fn build_storage_metrics_map_smart_and_blind_spots() {
+        use serde_json::json;
+
+        let st_ok = build_storage(&ev_map_from(&[mk_test_ev(
+            "storage.smart_status",
+            json!("available"),
+            RedactionLevel::Public,
+        )]));
+        assert_eq!(st_ok.smart_status.display_text(), "Passed");
+        assert_eq!(st_ok.capacity_status.display_text(), "Unavailable");
+        assert_eq!(
+            build_storage(&ev_map_from(&[mk_test_ev(
+                "storage.smart_status",
+                json!("hardware_failure"),
+                RedactionLevel::Public
+            )]))
+            .smart_status
+            .display_text(),
+            "Failure reported"
+        );
+        for (raw, needle) in [
+            ("permission_denied", "Permission denied"),
+            ("tool_missing", "not installed"),
+            ("timed_out", "timed out"),
+            ("not_detected", "No SMART-capable"),
+            ("failed", "failed"),
+        ] {
+            let metric = build_storage(&ev_map_from(&[mk_test_ev(
+                "storage.smart_status",
+                json!(raw),
+                RedactionLevel::Public,
+            )]))
+            .smart_status;
+            assert_eq!(metric.display_text(), "Unavailable");
+            assert!(
+                metric
+                    .unavailable_reason()
+                    .is_some_and(|r| r.contains(needle))
+            );
+        }
+    }
+
+    #[test]
+    fn build_network_metrics_map_routes_dns_and_hide_non_public() {
+        use serde_json::json;
+
+        let net_dto = build_network(&ev_map_from(&[
+            mk_test_ev("network.ipv4_route_count", json!(5), RedactionLevel::Public),
+            mk_test_ev("network.ipv6_route_count", json!(3), RedactionLevel::Public),
+            mk_test_ev(
+                "network.default_gateway_present",
+                json!(true),
+                RedactionLevel::Public,
+            ),
+            mk_test_ev(
+                "network.dns.status",
+                json!("reachable"),
+                RedactionLevel::Public,
+            ),
+            mk_test_ev(
+                "network.dns_nameserver_count",
+                json!(2),
+                RedactionLevel::Public,
+            ),
+        ]));
+        assert_eq!(
+            net_dto.route_table.display_text(),
+            "5 IPv4, 3 IPv6 (default gateway present)"
+        );
+        assert_eq!(
+            net_dto.dns_status.display_text(),
+            "Reachable (2 nameserver(s))"
+        );
+        assert_eq!(
+            build_network(&ev_map_from(&[
+                mk_test_ev(
+                    "network.layer.dns.status",
+                    json!("skipped_offline_default"),
+                    RedactionLevel::Public
+                ),
+                mk_test_ev(
+                    "network.dns_nameserver_count",
+                    json!(2),
+                    RedactionLevel::Public
+                ),
+            ]))
+            .dns_status
+            .display_text(),
+            "2 nameserver(s) configured (active probe skipped)"
+        );
+        assert_eq!(
+            build_network(&ev_map_from(&[mk_test_ev(
+                "network.dns.status",
+                json!("skipped_offline_default"),
+                RedactionLevel::Public
+            )]))
+            .dns_status
+            .display_text(),
+            "Unavailable"
+        );
+        assert_eq!(
+            build_network(&ev_map_from(&[mk_test_ev(
+                "network.dns.status",
+                json!("unreachable"),
+                RedactionLevel::Public
+            )]))
+            .dns_status
+            .display_text(),
+            "Unreachable"
+        );
+        assert_eq!(
+            build_network(&ev_map_from(&[mk_test_ev(
+                "network.ipv4_route_count",
+                json!(9),
+                RedactionLevel::LocalOnly
+            )]))
+            .route_table
+            .display_text(),
+            "Unavailable"
+        );
+    }
+
+    #[test]
+    fn build_packages_maps_clean_partial_and_broken_counts() {
+        use serde_json::json;
+
+        let check = |evs: &[Evidence]| {
+            build_packages(None, &ev_map_from(evs))
+                .broken_dependency_status
+                .display_text()
+                .to_owned()
+        };
+        assert_eq!(
+            check(&[
+                mk_test_ev(
+                    "package.adapter_supported",
+                    json!(true),
+                    RedactionLevel::Public
+                ),
+                mk_test_ev("package.broken_packages", json!([]), RedactionLevel::Public),
+                mk_test_ev(
+                    "package.unmet_dependencies",
+                    json!([]),
+                    RedactionLevel::Public
+                ),
+                mk_test_ev(
+                    "package.interrupted_transactions",
+                    json!(false),
+                    RedactionLevel::Public
+                ),
+            ]),
+            "None detected"
+        );
+        assert_eq!(
+            check(&[
+                mk_test_ev(
+                    "package.adapter_supported",
+                    json!(true),
+                    RedactionLevel::Public
+                ),
+                mk_test_ev("package.broken_packages", json!([]), RedactionLevel::Public),
+                mk_test_ev(
+                    "package.unmet_dependencies",
+                    json!([]),
+                    RedactionLevel::Public
+                ),
+                mk_test_ev(
+                    "package.limitations",
+                    json!(["dpkg-query skipped"]),
+                    RedactionLevel::Public
+                ),
+            ]),
+            "None detected (partial)"
+        );
+        assert_eq!(
+            check(&[
+                mk_test_ev(
+                    "package.adapter_supported",
+                    json!(true),
+                    RedactionLevel::Public
+                ),
+                mk_test_ev(
+                    "package.broken_packages",
+                    json!(["foo", "bar"]),
+                    RedactionLevel::Public
+                ),
+                mk_test_ev(
+                    "package.unmet_dependencies",
+                    json!(["baz depends on qux"]),
+                    RedactionLevel::Public
+                ),
+                mk_test_ev(
+                    "package.interrupted_transactions",
+                    json!(true),
+                    RedactionLevel::Public
+                ),
+            ]),
+            "2 broken, 1 unmet (interrupted dpkg)"
+        );
+    }
+
+    #[test]
+    fn build_packages_handles_unsupported_and_non_public_evidence() {
+        use serde_json::json;
+
+        let unsup = build_packages(
+            None,
+            &ev_map_from(&[
+                mk_test_ev(
+                    "package.adapter_supported",
+                    json!(false),
+                    RedactionLevel::Public,
+                ),
+                mk_test_ev(
+                    "package.status",
+                    json!("unsupported"),
+                    RedactionLevel::Public,
+                ),
+                mk_test_ev(
+                    "package.limitations",
+                    json!(["Distribution not supported"]),
+                    RedactionLevel::Public,
+                ),
+            ]),
+        )
+        .broken_dependency_status;
+        assert_eq!(unsup.display_text(), "Unavailable");
+        assert!(
+            unsup
+                .unavailable_reason()
+                .is_some_and(|r| r.contains("Distribution not supported"))
+        );
+        assert_eq!(
+            build_packages(
+                None,
+                &ev_map_from(&[mk_test_ev(
+                    "package.broken_packages",
+                    json!(["secret-pkg"]),
+                    RedactionLevel::Sensitive
+                )])
+            )
+            .broken_dependency_status
+            .display_text(),
+            "Unavailable"
+        );
     }
 }
