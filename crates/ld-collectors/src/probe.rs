@@ -4,9 +4,11 @@ use crate::make_evidence_with_source;
 use async_trait::async_trait;
 use ld_config::redact_text;
 use ld_domain::{Evidence, EvidenceSource, ScanId, UnixMillis};
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{self, ErrorKind, Read};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -18,6 +20,7 @@ const VERSION_CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const VERSION_CAPTURE_MAX_BYTES: usize = 1024;
 const DISCARD_CHUNK_BYTES: usize = 8 * 1024;
 const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const READER_JOIN_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// Exact absolute binary paths permitted for unprivileged read-only probes.
 pub const READ_ONLY_ALLOWED_BINARIES: &[&str] = &[
@@ -512,20 +515,49 @@ fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+type ProbeReaderHandle = (
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Receiver<io::Result<(String, bool)>>,
+);
+
+fn spawn_reader(
+    stream: Option<impl Read + Send + 'static>,
+    max_output_bytes: usize,
+) -> Option<ProbeReaderHandle> {
+    let stream = stream?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let handle = std::thread::spawn(move || {
+        let _ = tx.send(read_stream_bounded(stream, max_output_bytes));
+    });
+    Some((handle, rx))
+}
+
 fn join_reader(
     stream_name: &str,
-    handle: Option<std::thread::JoinHandle<io::Result<(String, bool)>>>,
+    reader: Option<ProbeReaderHandle>,
+    timeout: Option<Duration>,
 ) -> Result<(String, bool), String> {
-    let Some(thread) = handle else {
+    let Some((thread, rx)) = reader else {
         return Ok((String::new(), false));
     };
-    match thread.join() {
-        Ok(Ok(data)) => Ok(data),
-        Ok(Err(err)) => Err(format!(
+    let received = match timeout {
+        Some(limit) => match rx.recv_timeout(limit) {
+            Ok(result) => Some(result),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Ok((String::new(), false));
+            }
+        },
+        None => rx.recv().ok(),
+    };
+    let _ = thread.join();
+    match received {
+        Some(Ok(data)) => Ok(data),
+        Some(Err(err)) => Err(format!(
             "Failed to read probe {stream_name}: {}",
             redact_text(&err.to_string()).0
         )),
-        Err(_) => Err(format!("Probe {stream_name} reader panicked.")),
+        None => Err(format!("Probe {stream_name} reader panicked.")),
     }
 }
 
@@ -575,6 +607,11 @@ pub(crate) fn run_with_optional_version(
 }
 
 fn reap_child(child: &mut Child) {
+    if let Ok(raw_pid) = i32::try_from(child.id())
+        && let Some(pgid) = Pid::from_raw(raw_pid)
+    {
+        let _ = kill_process_group(pgid, Signal::KILL);
+    }
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -637,30 +674,31 @@ pub(crate) fn run_command_bounded(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
     {
         Ok(child) => child,
         Err(err) => return spawn_error_output(&err, started),
     };
 
-    let stdout_handle = child
-        .stdout
-        .take()
-        .map(|stream| std::thread::spawn(move || read_stream_bounded(stream, max_output_bytes)));
-    let stderr_handle = child
-        .stderr
-        .take()
-        .map(|stream| std::thread::spawn(move || read_stream_bounded(stream, max_output_bytes)));
+    let stdout_handle = spawn_reader(child.stdout.take(), max_output_bytes);
+    let stderr_handle = spawn_reader(child.stderr.take(), max_output_bytes);
 
     let wait_result = wait_with_timeout(&mut child, started, timeout);
-    let (stdout, stdout_truncated, stdout_error) = match join_reader("stdout", stdout_handle) {
-        Ok((text, trunc)) => (text, trunc, None),
-        Err(msg) => (String::new(), false, Some(msg)),
+    let reader_timeout = match wait_result {
+        WaitOutcome::Exited(_) => None,
+        WaitOutcome::TimedOut | WaitOutcome::Failed(_) => Some(READER_JOIN_TIMEOUT),
     };
-    let (stderr, stderr_truncated, stderr_error) = match join_reader("stderr", stderr_handle) {
-        Ok((text, trunc)) => (text, trunc, None),
-        Err(msg) => (String::new(), false, Some(msg)),
-    };
+    let (stdout, stdout_truncated, stdout_error) =
+        match join_reader("stdout", stdout_handle, reader_timeout) {
+            Ok((text, trunc)) => (text, trunc, None),
+            Err(msg) => (String::new(), false, Some(msg)),
+        };
+    let (stderr, stderr_truncated, stderr_error) =
+        match join_reader("stderr", stderr_handle, reader_timeout) {
+            Ok((text, trunc)) => (text, trunc, None),
+            Err(msg) => (String::new(), false, Some(msg)),
+        };
     let truncated = stdout_truncated || stderr_truncated;
     let reader_error = combine_reader_errors(stdout_error, stderr_error);
     let duration_ms = elapsed_millis(started);
@@ -859,6 +897,65 @@ mod tests {
     }
 
     #[test]
+    fn timed_out_probe_kills_grandchild_holding_stdout() {
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = TempDirGuard(
+            std::env::temp_dir().join(format!("ld-probe-pgid-{}-{seq}", std::process::id())),
+        );
+        fs::create_dir_all(&dir.0).unwrap();
+        let pid_file = dir.0.join("grandchild.pid");
+        let sh_bin = first_existing(&["/bin/sh", "/usr/bin/sh"]);
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+
+        let started = Instant::now();
+        let out = run_command_bounded(
+            sh_bin,
+            &["-c".to_owned(), script],
+            Duration::from_millis(200),
+            DEFAULT_MAX_PROBE_OUTPUT_BYTES,
+        );
+        let elapsed = started.elapsed();
+
+        let pid_text = fs::read_to_string(&pid_file).unwrap_or_default();
+        let pid = pid_text.trim();
+        let is_alive = |pid: &str| -> bool {
+            let stat_path = format!("/proc/{pid}/stat");
+            let Ok(stat) = fs::read_to_string(stat_path) else {
+                return false;
+            };
+            // Treat zombie ('Z') as terminated while waiting for reaper.
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+        };
+
+        let mut alive_after_timeout = !pid.is_empty() && is_alive(pid);
+        if alive_after_timeout {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline && is_alive(pid) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            alive_after_timeout = is_alive(pid);
+        }
+
+        // Always clean up leaked grandchild on failure (RED run).
+        if alive_after_timeout {
+            let kill_bin = first_existing(&["/bin/kill", "/usr/bin/kill"]);
+            let _ = Command::new(kill_bin).args(["-9", pid]).status();
+        }
+
+        assert_eq!(out.status, ProbeStatus::TimedOut);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timed out probe blocked on grandchild stdout: {elapsed:?}"
+        );
+        assert!(!pid.is_empty(), "expected grandchild PID in pid_file");
+        assert!(
+            !alive_after_timeout,
+            "grandchild PID {pid} stayed alive after probe timeout"
+        );
+    }
+
+    #[test]
     fn run_command_bounded_reports_non_zero_exit() {
         let false_bin = first_existing(&["/bin/false", "/usr/bin/false"]);
         let out = run_command_bounded(false_bin, &[], Duration::from_secs(2), 1024);
@@ -1030,20 +1127,25 @@ mod tests {
 
     #[test]
     fn join_reader_and_finalize_surface_io_errors_and_panics() {
-        let io_thread = std::thread::spawn(|| {
-            Err::<(String, bool), io::Error>(io::Error::other("read failed /home/alice token=abc"))
+        let (io_tx, io_rx) = std::sync::mpsc::sync_channel(1);
+        let io_thread = std::thread::spawn(move || {
+            let _ = io_tx.send(Err::<(String, bool), io::Error>(io::Error::other(
+                "read failed /home/alice token=abc",
+            )));
         });
-        let io_err = join_reader("stdout", Some(io_thread)).unwrap_err();
+        let io_err = join_reader("stdout", Some((io_thread, io_rx)), None).unwrap_err();
         assert!(io_err.contains("Failed to read probe stdout"));
         assert!(!io_err.contains("/home/alice"));
         assert!(!io_err.contains("token=abc"));
         assert!(io_err.contains("[HOME_PATH]"));
         assert!(io_err.contains("[REDACTED]"));
 
-        let panic_thread = std::thread::spawn(|| -> io::Result<(String, bool)> {
+        let (panic_tx, panic_rx) = std::sync::mpsc::sync_channel(1);
+        let panic_thread = std::thread::spawn(move || {
+            let _tx = panic_tx;
             panic!("reader boom");
         });
-        let panic_err = join_reader("stderr", Some(panic_thread)).unwrap_err();
+        let panic_err = join_reader("stderr", Some((panic_thread, panic_rx)), None).unwrap_err();
         assert_eq!(panic_err, "Probe stderr reader panicked.");
 
         let true_bin = first_existing(&["/bin/true", "/usr/bin/true"]);

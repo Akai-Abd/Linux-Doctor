@@ -7,12 +7,14 @@ use ld_config::redact_text;
 use ld_domain::{
     AppError, BackupId, ErrorCode, RepairRisk, RepairStepId, RepairTransactionId, UnixMillis,
 };
+use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -226,6 +228,16 @@ impl HostExecutor for DirectHostExecutor {
     }
 }
 
+fn kill_child_process_group(child: &mut Child) {
+    if let Ok(raw_pid) = i32::try_from(child.id())
+        && let Some(pgid) = Pid::from_raw(raw_pid)
+    {
+        let _ = kill_process_group(pgid, Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_direct_blocking(
     program: &'static str,
     args: &[String],
@@ -238,6 +250,7 @@ fn run_direct_blocking(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|_| {
             op_error(
@@ -257,8 +270,7 @@ fn run_direct_blocking(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_process_group(&mut child);
                 let _ = stdout_reader.1.recv_timeout(Duration::from_millis(200));
                 let _ = stderr_reader.1.recv_timeout(Duration::from_millis(200));
                 return Err(op_error(
@@ -267,8 +279,7 @@ fn run_direct_blocking(
                 ));
             }
             Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_child_process_group(&mut child);
                 let _ = stdout_reader.1.recv_timeout(Duration::from_millis(200));
                 let _ = stderr_reader.1.recv_timeout(Duration::from_millis(200));
                 return Err(op_error(
@@ -1982,5 +1993,62 @@ mod tests {
         let user_meta = user_session.list_metadata();
         let user_meta_ids: Vec<&str> = user_meta.iter().map(|m| m.id).collect();
         assert_eq!(user_meta_ids, user_session.ids());
+    }
+
+    #[test]
+    fn run_direct_blocking_timeout_kills_grandchild_process_group() {
+        let dir = std::env::temp_dir().join(format!("ld-opreg-pgid-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("mkdir temp dir");
+        let pid_file = dir.join("grandchild.pid");
+        let script = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let args = vec!["-c".to_owned(), script];
+
+        let started = Instant::now();
+        let result = run_direct_blocking(
+            "/bin/sh",
+            &args,
+            Duration::from_millis(200),
+            MAX_COMMAND_OUTPUT_BYTES,
+            false,
+        );
+        let elapsed = started.elapsed();
+
+        let pid_text = fs::read_to_string(&pid_file).unwrap_or_default();
+        let pid = pid_text.trim();
+        let is_alive = |pid: &str| -> bool {
+            let stat_path = format!("/proc/{pid}/stat");
+            let Ok(stat) = fs::read_to_string(stat_path) else {
+                return false;
+            };
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+        };
+
+        let mut alive_after_timeout = !pid.is_empty() && is_alive(pid);
+        if alive_after_timeout {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < deadline && is_alive(pid) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            alive_after_timeout = is_alive(pid);
+        }
+
+        // Always clean up leaked grandchild on failure (RED run).
+        if alive_after_timeout {
+            let _ = Command::new("/bin/kill").args(["-9", pid]).status();
+        }
+        let _ = fs::remove_dir_all(&dir);
+
+        let err = result.expect_err("expected OperationTimeout");
+        assert_eq!(err.code, ErrorCode::OperationTimeout);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "timed out command blocked on grandchild stdout: {elapsed:?}"
+        );
+        assert!(!pid.is_empty(), "expected grandchild PID in pid_file");
+        assert!(
+            !alive_after_timeout,
+            "grandchild PID {pid} stayed alive after command timeout"
+        );
     }
 }
