@@ -104,7 +104,7 @@ sudo apt install ./linux-doctor_<version>_amd64.deb
 
 Each release also attaches split tarballs for headless/CLI use:
 
-- `linux-doctor-desktop-<version>-<target>.tar.gz` (`bin/linux-doctor-desktop`, `share/linux-doctor/qml`, `share/linux-doctor/rules`)
+- `linux-doctor-desktop-<version>-<target>.tar.gz` (`bin/linux-doctor-desktop`, `share/linux-doctor/qml`, `share/linux-doctor/rules`, `share/linux-doctor/playbooks`, `share/linux-doctor/trusted-keys.json`)
 - `linux-doctor-agent-<version>-<target>.tar.gz` (`libexec/linux-doctor/privileged-agent`, systemd/D-Bus/Polkit files, `share/linux-doctor/rules`)
 
 Note: Release tarballs are built without `--features qt`; native Qt 6/QML GUI rendering requires the `.deb` or a local build with `--features qt`.

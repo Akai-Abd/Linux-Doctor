@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- `scripts/build-release-bundles.sh`: Staged `playbooks/catalog`, `playbooks/schemas`, and `playbooks/trusted-keys.json` into `share/linux-doctor/` in the portable `linux-doctor-desktop` tarball (matching `scripts/build-deb-packages.sh`), and added `/dist/` to `.gitignore` while untracking committed `dist/deb/*.deb` artifacts.
 - Security, trust-store, rollback, audit-chain, redaction, FIFO, and probe-env hardening (TDD):
   - **Trust-store aliasing & article signatures (`ADR-007` addendum, breaking):** `ld_playbooks::TrustStore::new` and `ld_knowledge::trust::ContentTrustStore::add_key` now return `Result` and reject duplicate `key_id` entries or duplicate public key material across distinct IDs (`PlaybookInvalid`); `ld-app-service` `execute_playbook_repair` validates caller keys via `validate_caller_keys`; `verify_article_trust` now requires `signature: Some(...)` on `Verified` articles and verifies `canonical_article_digest` (metadata + `content_hash` + signature metadata).
   - **Repair rollback history (`crates/ld-repair/src/lib.rs`):** Rollback now updates only `state` and `completed_at` on `step_records[idx]` instead of overwriting with the stale pre-verification clone, preserving `error_code`, `verification_passed`, and `verification_details_json`.
