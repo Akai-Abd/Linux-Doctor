@@ -619,6 +619,29 @@ fn verify_rejects_duplicate_symlink_and_oversized_yaml() {
     .expect("write big");
     assert!(verify_catalog(&big_dir, &trust_path, false, UnixMillis(SIGNED_AT_MS)).is_err());
 
+    // Playbook id containing ".." must be rejected by both sign_playbooks and verify_catalog.
+    let key_path = dir.join("release-dotdot.key");
+    let dotdot_trust = dir.join("dotdot-trusted-keys.json");
+    keygen(
+        "release-dotdot",
+        &key_path,
+        &dotdot_trust,
+        UnixMillis(EXPIRES_AT_MS),
+    )
+    .expect("keygen dotdot");
+    let dotdot_dir = dir.join("dotdot-catalog");
+    let dotdot_pb = write_sample_playbook(&dotdot_dir, "dotdot.yaml", "foo..bar");
+    let dotdot_yaml = fs::read_to_string(&dotdot_pb).expect("read dotdot yaml");
+    assert_sign_fails_unchanged(
+        "release-dotdot",
+        &key_path,
+        &dotdot_trust,
+        &[dotdot_pb],
+        SIGNED_AT_MS,
+        &[(dotdot_dir.join("dotdot.yaml"), dotdot_yaml)],
+    );
+    assert!(verify_catalog(&dotdot_dir, &dotdot_trust, false, UnixMillis(SIGNED_AT_MS)).is_err());
+
     let _ = fs::remove_dir_all(&dir);
 }
 

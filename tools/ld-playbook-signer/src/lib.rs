@@ -370,11 +370,14 @@ fn check_playbook_signable(playbook: &Playbook) -> Result<(), String> {
 
 fn validate_playbook_id(playbook_id: &str) -> Result<(), String> {
     if playbook_id.is_empty()
+        || playbook_id.contains("..")
         || !playbook_id.bytes().all(|byte| {
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
         })
     {
-        return Err("Playbook id must be non-empty and use only [a-z0-9._-].".to_owned());
+        return Err(
+            "Playbook id must be non-empty, without '..', using only [a-z0-9._-].".to_owned(),
+        );
     }
     Ok(())
 }

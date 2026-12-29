@@ -1270,6 +1270,33 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
             "build-qt-deb job in release.yml missing required token: {needle}"
         );
     }
+    let verify_step = build_qt_deb_job
+        .split("- name: Verify playbook trust store and signatures")
+        .nth(1)
+        .and_then(|rest| rest.split("- name:").next())
+        .expect("build-qt-deb must define Verify playbook trust store and signatures step");
+    let after_if = verify_step
+        .split(
+            "if [ \"${GITHUB_EVENT_NAME}\" = \"workflow_dispatch\" ] && [ \"${ALLOW_UNSIGNED}\" = \"true\" ]; then",
+        )
+        .nth(1)
+        .expect("verify step must gate non-strict verify on workflow_dispatch + ALLOW_UNSIGNED=true");
+    let (then_branch, after_else) = after_if
+        .split_once("\n          else\n")
+        .expect("verify step must include else branch");
+    let else_branch = after_else
+        .split("\n          fi")
+        .next()
+        .expect("verify step must terminate if/else with fi");
+    let base_verify_cmd = "cargo run --locked -p ld-playbook-signer -- verify --catalog playbooks/catalog --trusted-keys playbooks/trusted-keys.json";
+    assert!(
+        then_branch.contains(base_verify_cmd) && !then_branch.contains("--require-signed"),
+        "workflow_dispatch allow_unsigned=true branch must run verify without --require-signed"
+    );
+    assert!(
+        else_branch.contains(&format!("{base_verify_cmd} --require-signed")),
+        "else branch must run verify with --require-signed"
+    );
 
     assert!(!bundle_script.contains("curl | sh"));
     assert!(!bundle_script.contains("chmod 777"));

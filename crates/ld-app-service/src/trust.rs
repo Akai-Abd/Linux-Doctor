@@ -324,6 +324,14 @@ fn insert_validated_key(
         // Revocation is sticky and cannot be cleared by a later override file.
         dto.revoked |= existing.revoked;
     }
+    if keys
+        .values()
+        .any(|entry| entry.key_id != dto.key_id && entry.public_key_hex == dto.public_key_hex)
+    {
+        return Err(playbook_invalid(
+            "Duplicate public_key_hex found across distinct key_id entries.",
+        ));
+    }
     keys.insert(dto.key_id.clone(), dto);
     Ok(())
 }
@@ -759,6 +767,51 @@ operations:
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].key_id, "k1");
         assert!(keys[0].revoked, "revocation must win over revoked:false");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_trusted_keys_rejects_duplicate_public_key_hex_across_distinct_key_ids() {
+        let dir = unique_temp_dir("alias-reject");
+        let aliased_path = dir.join("aliased.json");
+        fs::write(
+            &aliased_path,
+            format!(
+                r#"[
+                    {{"key_id":"k1","algorithm":"ed25519","public_key_hex":"{VALID_KEY_HEX}","revoked":true,"expires_at":4102444800000}},
+                    {{"key_id":"k2","algorithm":"ed25519","public_key_hex":"{VALID_KEY_HEX}","revoked":false,"expires_at":4102444800000}}
+                ]"#
+            ),
+        )
+        .expect("write aliased keys");
+
+        let err = load_trusted_keys(&TrustStoreConfig::from_cli_overrides(
+            Some(aliased_path),
+            None,
+        ))
+        .expect_err("duplicate public_key_hex across distinct key_ids must fail");
+        assert_eq!(err.code, ErrorCode::PlaybookInvalid);
+        assert!(!err.message.contains(VALID_KEY_HEX));
+
+        // Same key_id with matching algorithm and public_key_hex still merges with sticky revocation.
+        let earlier = dir.join("earlier.json");
+        let later = dir.join("later.json");
+        fs::write(&earlier, valid_key_json("k1", "ed25519", true)).expect("write earlier keys");
+        fs::write(&later, valid_key_json("k1", "ed25519", false)).expect("write later keys");
+        let merged = load_trusted_keys_with_paths(
+            EMBEDDED_TRUSTED_KEYS,
+            &[earlier.as_path(), later.as_path()],
+            &[],
+            false,
+        )
+        .expect("same key_id merge must succeed");
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].key_id, "k1");
+        assert!(
+            merged[0].revoked,
+            "revoked:true must remain sticky on merge"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

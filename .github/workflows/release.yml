@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       allow_unsigned:
-        description: "Allow skipping GPG detached signing on manual workflow_dispatch runs"
+        description: "Allow skipping GPG detached signing and --require-signed playbook verification on manual workflow_dispatch runs"
         type: boolean
         required: false
         default: false

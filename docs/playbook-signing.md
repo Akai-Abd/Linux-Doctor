@@ -88,7 +88,7 @@ If a signing key is lost or suspected compromised:
      --trusted-keys playbooks/trusted-keys.json
    ```
 
-2. Generate a replacement key (`keygen`) with a new `key_id`. `ld-playbook-signer` rejects duplicate `public_key_hex` values across distinct `key_id` entries, preventing compromised key material from being re-added under an alias when using the signer.
+2. Generate a replacement key (`keygen`) with a new `key_id`. Both `ld-playbook-signer` and `ld-app-service` reject duplicate `public_key_hex` values across distinct `key_id` entries, preventing compromised key material from being re-added under an alias.
 3. Re-sign every catalog playbook with the replacement key (`sign`).
 4. Run `verify --catalog playbooks/catalog --trusted-keys playbooks/trusted-keys.json --require-signed`.
 5. Commit and publish a patch `.deb` release.
