@@ -743,6 +743,15 @@ impl NetworkCollector {
             records.push(make_evidence_with_source(
                 scan_id,
                 self.id(),
+                "network.dns.status",
+                json!("skipped_offline_default"),
+                None,
+                observed_at,
+                EvidenceSource::Command,
+            ));
+            records.push(make_evidence_with_source(
+                scan_id,
+                self.id(),
                 "network.fault_domain",
                 json!(NetworkFaultDomain::Unknown.as_str()),
                 None,
@@ -780,14 +789,24 @@ impl NetworkCollector {
             gw_res.as_ref(),
             observed_at,
         );
-        emit_layer_evidence(
+        let dns_status = emit_layer_evidence(
             records,
             scan_id,
             self.id(),
             "dns",
             dns_res.as_ref(),
             observed_at,
-        );
+        )
+        .to_owned();
+        records.push(make_evidence_with_source(
+            scan_id,
+            self.id(),
+            "network.dns.status",
+            json!(dns_status),
+            None,
+            observed_at,
+            EvidenceSource::Command,
+        ));
         emit_layer_evidence(
             records,
             scan_id,
@@ -832,14 +851,14 @@ impl NetworkCollector {
     }
 }
 
-fn emit_layer_evidence(
+fn emit_layer_evidence<'a>(
     records: &mut Vec<Evidence>,
     scan_id: ScanId,
     collector_id: &str,
     layer: &str,
-    result: Option<&LayerProbeResult>,
+    result: Option<&'a LayerProbeResult>,
     observed_at: UnixMillis,
-) {
+) -> &'a str {
     let prefix = format!("network.layer.{layer}");
     let Some(res) = result else {
         records.push(make_evidence_with_source(
@@ -851,7 +870,7 @@ fn emit_layer_evidence(
             observed_at,
             EvidenceSource::Command,
         ));
-        return;
+        return "not_detected";
     };
 
     let status = if is_skipped_layer(res) {
@@ -913,6 +932,7 @@ fn emit_layer_evidence(
             EvidenceSource::Command,
         ));
     }
+    status
 }
 
 fn classify_ufw_status(output: &ProbeOutput) -> &'static str {

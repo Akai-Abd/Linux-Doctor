@@ -633,6 +633,10 @@ async fn audio_collector_combines_alsa_and_optional_probes_non_fatally() {
         })
     );
     assert_eq!(
+        find_ev(&evidence, "service.user.pipewire.active").value,
+        true
+    );
+    assert_eq!(
         find_ev(&evidence, "audio.audible_output_verified").value,
         false
     );
@@ -684,8 +688,44 @@ async fn audio_collector_handles_partial_probe_failures_non_fatally() {
         find_ev(&ev_partial, "audio.user_service_states").value,
         "permission_denied"
     );
+    assert!(
+        !ev_partial
+            .iter()
+            .any(|ev| ev.key == "service.user.pipewire.active"),
+        "must not emit service.user.pipewire.active on permission_denied"
+    );
     assert_eq!(
         find_ev(&ev_partial, "audio.audible_output_verified").value,
+        false
+    );
+}
+
+#[tokio::test]
+async fn audio_collector_emits_pipewire_inactive_when_unit_explicitly_inactive() {
+    let root = TempRoot::new("audio-inactive");
+    seed_audio_fixture(&root);
+
+    let runner = Arc::new(MockProbeRunner::new(vec![(
+        "/usr/bin/systemctl --user is-active pipewire pipewire-pulse wireplumber".to_owned(),
+        ProbeOutput {
+            status: ProbeStatus::NonZeroExit,
+            exit_code: Some(3),
+            stdout: "inactive\nactive\nactive\n".to_owned(),
+            stderr: String::new(),
+            truncated: false,
+            duration_ms: 2,
+            tool_version: None,
+            reason: None,
+        },
+    )]));
+
+    let evidence = AudioCollector::with_probe_runner(&root.0, 64 * 1024, runner)
+        .collect(&req(DiagnosticCategory::Audio), &ctx())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        find_ev(&evidence, "service.user.pipewire.active").value,
         false
     );
 }

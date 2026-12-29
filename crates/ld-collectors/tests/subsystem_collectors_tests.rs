@@ -282,6 +282,10 @@ async fn network_offline_default_skips_active_probes_and_redacts_local_state() {
         "skipped_offline_default"
     );
     assert_eq!(
+        find_evidence(&evidence, "network.dns.status").value,
+        "skipped_offline_default"
+    );
+    assert_eq!(
         find_evidence(&evidence, "network.layer.external.status").value,
         "skipped_offline_default"
     );
@@ -387,6 +391,10 @@ async fn network_opt_in_probes_layers_and_classifies_fault_domains() {
         find_evidence(&evidence, "network.layer.dns.packet_loss_pct").value,
         json!(100.0)
     );
+    assert_eq!(
+        find_evidence(&evidence, "network.dns.status").value,
+        find_evidence(&evidence, "network.layer.dns.status").value
+    );
     assert!(
         find_evidence(&evidence, "network.layer.external.measurement_context")
             .value
@@ -464,6 +472,10 @@ async fn network_zero_remaining_budget_skips_dns_and_external_probes() {
         "not_detected"
     );
     assert_eq!(
+        find_evidence(&evidence, "network.dns.status").value,
+        "not_detected"
+    );
+    assert_eq!(
         find_evidence(&evidence, "network.layer.external.status").value,
         "not_detected"
     );
@@ -492,6 +504,10 @@ async fn network_disabled_probe_reports_skipped_disabled_and_unknown_without_net
     );
     assert_eq!(
         find_evidence(&evidence, "network.layer.dns.status").value,
+        "skipped_disabled"
+    );
+    assert_eq!(
+        find_evidence(&evidence, "network.dns.status").value,
         "skipped_disabled"
     );
     assert_eq!(
