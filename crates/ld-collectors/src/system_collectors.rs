@@ -16,9 +16,10 @@ pub use crate::network::NetworkCollector;
 pub use crate::services_logs::ServicesCollector;
 pub use crate::storage::StorageCollector;
 
-pub(crate) async fn run_bounded<F>(timeout_ms: u64, task: F) -> Result<Vec<Evidence>, AppError>
+pub(crate) async fn run_bounded<T, F>(timeout_ms: u64, task: F) -> Result<T, AppError>
 where
-    F: FnOnce() -> Result<Vec<Evidence>, AppError> + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, AppError> + Send + 'static,
 {
     if timeout_ms == 0 {
         return Err(collector_error(

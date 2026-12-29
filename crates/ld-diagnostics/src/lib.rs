@@ -161,12 +161,16 @@ pub async fn run_scan_cancellable(
         return Err(cancelled_error("Scan cancelled before rule evaluation."));
     }
 
-    let rule_ctx = RuleContext {
+    let eval_now = now_unix_millis();
+    let (raw_findings, rule_errors) = evaluate_rules(
+        rules,
         scan_id,
-        now: now_unix_millis(),
-        platform_id: platform_id.to_owned(),
-    };
-    let (raw_findings, rule_errors) = evaluate_rules(rules, &all_evidence, &rule_ctx).await;
+        platform_id,
+        &all_evidence,
+        started_at,
+        eval_now,
+    )
+    .await;
     failed = failed.saturating_add(rule_errors);
     if cancel.is_some_and(ScanCancellation::is_cancelled) {
         mark_scan_cancelled(repo, initial, completed, failed).await;
@@ -347,13 +351,24 @@ async fn run_collectors_bounded(
 
 async fn evaluate_rules(
     rules: &[Arc<dyn DiagnosticRule>],
+    scan_id: ScanId,
+    platform_id: &str,
     evidence: &[Evidence],
-    ctx: &RuleContext,
+    started_at: UnixMillis,
+    eval_now: UnixMillis,
 ) -> (Vec<Finding>, u32) {
     let mut raw_findings = Vec::new();
     let mut errors: u32 = 0;
     for rule in rules {
-        match rule.evaluate(evidence, ctx).await {
+        // Measure freshness against the latest in-scan observation for this rule's keys so slow
+        // sibling collectors do not age out fresh evidence, while pre-scan stale data still fails.
+        let now = rule_evaluation_now(rule.as_ref(), evidence, started_at, eval_now);
+        let ctx = RuleContext {
+            scan_id,
+            now,
+            platform_id: platform_id.to_owned(),
+        };
+        match rule.evaluate(evidence, &ctx).await {
             Ok(found) => raw_findings.extend(found),
             Err(_) => {
                 errors = errors.saturating_add(1);
@@ -361,6 +376,26 @@ async fn evaluate_rules(
         }
     }
     (raw_findings, errors)
+}
+
+fn rule_evaluation_now(
+    rule: &dyn DiagnosticRule,
+    evidence: &[Evidence],
+    started_at: UnixMillis,
+    eval_now: UnixMillis,
+) -> UnixMillis {
+    rule.required_evidence_keys()
+        .into_iter()
+        .filter_map(|key| {
+            evidence
+                .iter()
+                .filter(|ev| ev.key == key)
+                .max_by_key(|ev| ev.observed_at.0)
+        })
+        .map(|ev| ev.observed_at)
+        .filter(|ts| ts.0 >= started_at.0 && ts.0 <= eval_now.0)
+        .max()
+        .unwrap_or(eval_now)
 }
 
 fn select_collectors(
@@ -398,4 +433,82 @@ fn now_unix_millis() -> UnixMillis {
         .and_then(|dur| i64::try_from(dur.as_millis()).ok())
         .unwrap_or(0);
     UnixMillis(millis)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use ld_domain::{EvidenceId, EvidenceSource, RedactionLevel};
+    use serde_json::json;
+
+    struct DummyRule(&'static [&'static str]);
+
+    #[async_trait]
+    impl DiagnosticRule for DummyRule {
+        fn id(&self) -> &'static str {
+            "test.dummy"
+        }
+        fn version(&self) -> &'static str {
+            "1.0.0"
+        }
+        fn required_evidence_keys(&self) -> Vec<&str> {
+            self.0.to_vec()
+        }
+        async fn evaluate(
+            &self,
+            _evidence: &[Evidence],
+            _ctx: &RuleContext,
+        ) -> Result<Vec<Finding>, AppError> {
+            Ok(Vec::new())
+        }
+    }
+
+    fn make_ev(key: &str, observed_at: i64) -> Evidence {
+        Evidence {
+            id: EvidenceId::new(),
+            scan_id: ScanId::new(),
+            collector_id: "system.cpu_memory".to_owned(),
+            key: key.to_owned(),
+            value: json!(1),
+            unit: None,
+            observed_at: UnixMillis(observed_at),
+            source: EvidenceSource::Procfs,
+            redaction: RedactionLevel::Public,
+        }
+    }
+
+    #[test]
+    fn rule_evaluation_now_uses_in_scan_timestamp_and_rejects_prescan_stale() {
+        let rule = DummyRule(&["memory.total_bytes", "memory.available_bytes"]);
+        let started = UnixMillis(10_000);
+        let eval_now = UnixMillis(25_000);
+
+        let fresh = vec![
+            make_ev("memory.total_bytes", 10_050),
+            make_ev("memory.available_bytes", 10_050),
+        ];
+        assert_eq!(
+            rule_evaluation_now(&rule, &fresh, started, eval_now),
+            UnixMillis(10_050)
+        );
+
+        let stale = vec![
+            make_ev("memory.total_bytes", 2_000),
+            make_ev("memory.available_bytes", 2_000),
+        ];
+        assert_eq!(
+            rule_evaluation_now(&rule, &stale, started, eval_now),
+            eval_now
+        );
+
+        let skewed = vec![
+            make_ev("memory.total_bytes", 10_050),
+            make_ev("memory.available_bytes", 20_000),
+        ];
+        assert_eq!(
+            rule_evaluation_now(&rule, &skewed, started, eval_now),
+            UnixMillis(20_000)
+        );
+    }
 }

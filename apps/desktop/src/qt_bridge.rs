@@ -75,26 +75,53 @@ pub(crate) fn write_report_file_atomic(
     payload: &str,
 ) -> Result<PathBuf, String> {
     use std::io::Write as _;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !dir.exists() {
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .map_err(|_| "Failed to create local reports directory.".to_owned())?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(
+                |_| "Failed to restrict local reports directory permissions.".to_owned(),
+            )?;
+        }
+    }
+    #[cfg(not(unix))]
     std::fs::create_dir_all(dir)
         .map_err(|_| "Failed to create local reports directory.".to_owned())?;
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let target = dir.join(filename);
-    let tmp = dir.join(format!(".{filename}.tmp.{}", std::process::id()));
+    let tmp = dir.join(format!(
+        ".{filename}.tmp.{}.{nanos}.{seq}",
+        std::process::id()
+    ));
 
     #[cfg(unix)]
     let file_result = {
         use std::os::unix::fs::OpenOptionsExt;
         std::fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
+            .custom_flags(libc::O_NOFOLLOW)
             .mode(0o600)
             .open(&tmp)
     };
     #[cfg(not(unix))]
     let file_result = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .open(&tmp);
 
     let mut file =
@@ -296,10 +323,15 @@ struct BridgeRuntimeConfig {
 type BridgeFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 static RUNTIME_CONFIG: OnceLock<Mutex<BridgeRuntimeConfig>> = OnceLock::new();
+static BRIDGE_SERVICE: OnceLock<Mutex<Option<Arc<AppService>>>> = OnceLock::new();
 static WORKER_TX: OnceLock<Option<mpsc::UnboundedSender<BridgeFuture>>> = OnceLock::new();
 
 fn runtime_config() -> &'static Mutex<BridgeRuntimeConfig> {
     RUNTIME_CONFIG.get_or_init(|| Mutex::new(BridgeRuntimeConfig::default()))
+}
+
+fn bridge_service_cache() -> &'static Mutex<Option<Arc<AppService>>> {
+    BRIDGE_SERVICE.get_or_init(|| Mutex::new(None))
 }
 
 fn set_runtime_config(
@@ -312,9 +344,18 @@ fn set_runtime_config(
         cfg.root = root;
         cfg.repair_paths = repair_paths;
     }
+    if let Ok(mut cached) = bridge_service_cache().lock() {
+        *cached = None;
+    }
 }
 
-fn open_bridge_service() -> Result<AppService, String> {
+fn open_bridge_service() -> Result<Arc<AppService>, String> {
+    let mut cache = bridge_service_cache()
+        .lock()
+        .map_err(|_| "Desktop bridge service cache lock poisoned.".to_owned())?;
+    if let Some(existing) = cache.as_ref() {
+        return Ok(Arc::clone(existing));
+    }
     let cfg = runtime_config()
         .lock()
         .map_err(|_| "Desktop bridge configuration lock poisoned.".to_owned())?
@@ -323,12 +364,14 @@ fn open_bridge_service() -> Result<AppService, String> {
         Some(path) => path,
         None => default_db_path().map_err(|err| err.message)?,
     };
-    match cfg.root {
+    let service = match cfg.root {
         Some(custom_root) => AppService::open(&resolved_db, custom_root, std::env::consts::ARCH),
         None => AppService::open_host(&resolved_db),
     }
-    .map(|svc| svc.with_repair_paths(cfg.repair_paths))
-    .map_err(|err| err.message)
+    .map(|svc| Arc::new(svc.with_repair_paths(cfg.repair_paths)))
+    .map_err(|err| err.message)?;
+    *cache = Some(Arc::clone(&service));
+    Ok(service)
 }
 
 fn spawn_background(future: impl Future<Output = ()> + Send + 'static) -> bool {
@@ -1212,6 +1255,12 @@ impl ffi::LinuxDoctorBridge {
 
     /// Loads a playbook repair review from `ld-app-service` and navigates to `repair_review`.
     pub fn select_repair_playbook(mut self: Pin<&mut Self>, playbook_id: &QString) {
+        if self.rust().is_scanning {
+            self.as_mut().set_status_message(QString::from(
+                "Cannot open a repair plan while a diagnostic scan is running.",
+            ));
+            return;
+        }
         if self.rust().is_repairing {
             self.as_mut().set_status_message(QString::from(
                 "Cannot open a different repair plan while a repair is running.",
@@ -1249,6 +1298,7 @@ impl ffi::LinuxDoctorBridge {
                     let _ = qt_thread.queue(move |mut qobject| {
                         if !qobject.rust().requests.is_latest_repair_review(req_id)
                             || qobject.rust().is_repairing
+                            || qobject.rust().is_scanning
                         {
                             return;
                         }
@@ -1312,6 +1362,13 @@ impl ffi::LinuxDoctorBridge {
         acknowledged: bool,
         typed_phrase: &QString,
     ) {
+        if self.rust().is_scanning {
+            let qmsg = QString::from("Cannot start a repair while a diagnostic scan is running.");
+            self.as_mut().set_approval_message(qmsg.clone());
+            self.as_mut().set_status_message(qmsg.clone());
+            self.as_mut().error_occurred(qmsg);
+            return;
+        }
         let phrase = typed_phrase.to_string();
         let (playbook_id, approval_result) = {
             let review = self
@@ -2367,8 +2424,29 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&reports_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
             let mode = fs::metadata(&saved).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+
+            // Pre-existing directory permissions must not be overwritten.
+            let shared_dir = dir.0.join("shared");
+            fs::create_dir_all(&shared_dir).unwrap();
+            fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            let shared_saved = write_report_file_atomic(
+                &shared_dir,
+                "linux-doctor-report-test-2.json",
+                "{\"ok\":true}",
+            )
+            .expect("atomic write into pre-existing dir should succeed");
+            assert_eq!(
+                fs::metadata(&shared_dir).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+            assert_eq!(
+                fs::metadata(&shared_saved).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
     }
 }

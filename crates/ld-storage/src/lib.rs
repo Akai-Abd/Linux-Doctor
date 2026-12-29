@@ -136,6 +136,8 @@ impl SqliteStorage {
             )
         })?;
 
+        conn.pragma_update(None, "busy_timeout", 5000)
+            .map_err(map_db_error)?;
         if !check_integrity_on_conn(&conn)? {
             return Err(storage_error(
                 ErrorCode::DatabaseUnavailable,
@@ -562,108 +564,115 @@ impl ScanRepository for SqliteStorage {
 
     async fn list_findings(&self, scan_id: ScanId) -> Result<Vec<Finding>, AppError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, scan_id, rule_id, rule_version, title, summary, explanation,
-                        severity, confidence, status, result, remediation_ids_json,
-                        detected_at, updated_at, deduplication_key, limitations_json
-                 FROM diagnostic_findings
-                 WHERE scan_id = ?1
-                 ORDER BY detected_at ASC, id ASC",
-            )
-            .map_err(map_db_error)?;
-
-        let rows = stmt
-            .query_map(params![scan_id.to_string()], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, String>(11)?,
-                    row.get::<_, i64>(12)?,
-                    row.get::<_, i64>(13)?,
-                    row.get::<_, String>(14)?,
-                    row.get::<_, String>(15)?,
-                ))
-            })
-            .map_err(map_db_error)?;
-
-        let mut ev_stmt = conn
-            .prepare("SELECT evidence_id FROM finding_evidence WHERE finding_id = ?1 ORDER BY evidence_id ASC")
-            .map_err(map_db_error)?;
-
-        let mut findings = Vec::new();
-        for row in rows {
-            let (
-                raw_id,
-                raw_scan_id,
-                rule_id,
-                rule_version,
-                title,
-                summary,
-                explanation,
-                raw_severity,
-                raw_confidence,
-                raw_status,
-                raw_result,
-                raw_remediations,
-                detected_at,
-                updated_at,
-                deduplication_key,
-                raw_limitations,
-            ) = row.map_err(map_db_error)?;
-
-            let ev_rows = ev_stmt
-                .query_map(params![raw_id], |r| r.get::<_, String>(0))
-                .map_err(map_db_error)?;
-            let mut evidence_ids = Vec::new();
-            for ev_row in ev_rows {
-                let raw_ev_id = ev_row.map_err(map_db_error)?;
-                evidence_ids.push(EvidenceId(parse_uuid(&raw_ev_id)?));
-            }
-
-            findings.push(Finding {
-                id: FindingId(parse_uuid(&raw_id)?),
-                scan_id: ScanId(parse_uuid(&raw_scan_id)?),
-                rule_id,
-                rule_version,
-                title,
-                summary,
-                explanation,
-                severity: deserialize_enum::<Severity>(&raw_severity)?,
-                confidence: deserialize_enum::<Confidence>(&raw_confidence)?,
-                status: deserialize_enum::<FindingStatus>(&raw_status)?,
-                result: deserialize_enum::<ResultStatus>(&raw_result)?,
-                evidence_ids,
-                remediation_ids: serde_json::from_str(&raw_remediations).map_err(|_| {
-                    storage_error(
-                        ErrorCode::DatabaseUnavailable,
-                        "Stored remediation_ids JSON is corrupted.",
-                        false,
-                    )
-                })?,
-                detected_at: UnixMillis(detected_at),
-                updated_at: UnixMillis(updated_at),
-                deduplication_key,
-                limitations: serde_json::from_str(&raw_limitations).map_err(|_| {
-                    storage_error(
-                        ErrorCode::DatabaseUnavailable,
-                        "Stored limitations JSON is corrupted.",
-                        false,
-                    )
-                })?,
-            });
-        }
-        Ok(findings)
+        load_findings_with_evidence(
+            &conn,
+            "SELECT id, scan_id, rule_id, rule_version, title, summary, explanation,
+                    severity, confidence, status, result, remediation_ids_json,
+                    detected_at, updated_at, deduplication_key, limitations_json
+             FROM diagnostic_findings
+             WHERE scan_id = ?1
+             ORDER BY detected_at ASC, id ASC",
+            &[&scan_id.to_string()],
+        )
     }
+}
+
+pub(crate) fn load_findings_with_evidence(
+    conn: &Connection,
+    sql: &str,
+    bind_params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<Finding>, AppError> {
+    let mut stmt = conn.prepare(sql).map_err(map_db_error)?;
+    let rows = stmt
+        .query_map(bind_params, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, i64>(12)?,
+                row.get::<_, i64>(13)?,
+                row.get::<_, String>(14)?,
+                row.get::<_, String>(15)?,
+            ))
+        })
+        .map_err(map_db_error)?;
+
+    let mut ev_stmt = conn
+        .prepare("SELECT evidence_id FROM finding_evidence WHERE finding_id = ?1 ORDER BY evidence_id ASC")
+        .map_err(map_db_error)?;
+
+    let mut findings = Vec::new();
+    for row in rows {
+        let (
+            raw_id,
+            raw_scan_id,
+            rule_id,
+            rule_version,
+            title,
+            summary,
+            explanation,
+            raw_severity,
+            raw_confidence,
+            raw_status,
+            raw_result,
+            raw_remediations,
+            detected_at,
+            updated_at,
+            deduplication_key,
+            raw_limitations,
+        ) = row.map_err(map_db_error)?;
+
+        let ev_rows = ev_stmt
+            .query_map(params![raw_id], |r| r.get::<_, String>(0))
+            .map_err(map_db_error)?;
+        let mut evidence_ids = Vec::new();
+        for ev_row in ev_rows {
+            let raw_ev_id = ev_row.map_err(map_db_error)?;
+            evidence_ids.push(EvidenceId(parse_uuid(&raw_ev_id)?));
+        }
+
+        findings.push(Finding {
+            id: FindingId(parse_uuid(&raw_id)?),
+            scan_id: ScanId(parse_uuid(&raw_scan_id)?),
+            rule_id,
+            rule_version,
+            title,
+            summary,
+            explanation,
+            severity: deserialize_enum::<Severity>(&raw_severity)?,
+            confidence: deserialize_enum::<Confidence>(&raw_confidence)?,
+            status: deserialize_enum::<FindingStatus>(&raw_status)?,
+            result: deserialize_enum::<ResultStatus>(&raw_result)?,
+            evidence_ids,
+            remediation_ids: serde_json::from_str(&raw_remediations).map_err(|_| {
+                storage_error(
+                    ErrorCode::DatabaseUnavailable,
+                    "Stored remediation_ids JSON is corrupted.",
+                    false,
+                )
+            })?,
+            detected_at: UnixMillis(detected_at),
+            updated_at: UnixMillis(updated_at),
+            deduplication_key,
+            limitations: serde_json::from_str(&raw_limitations).map_err(|_| {
+                storage_error(
+                    ErrorCode::DatabaseUnavailable,
+                    "Stored limitations JSON is corrupted.",
+                    false,
+                )
+            })?,
+        });
+    }
+    Ok(findings)
 }
 
 fn check_integrity_on_conn(conn: &Connection) -> Result<bool, AppError> {

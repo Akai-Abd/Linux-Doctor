@@ -1471,3 +1471,77 @@ async fn agent_core_enforces_exact_polkit_action_ids_for_phase4_ops() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn verify_operation_allows_unexecuted_informational_and_blocks_mutating() {
+    let tmp = TempDir::new("verify-unexec-info");
+    let (core, _calls) = setup_phase4_live_core(&tmp);
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let original_sha = ld_backup::sha256_hex(SAMPLE_HOSTS.as_bytes());
+    let tx_id = Uuid::new_v4().to_string();
+
+    let edit_token = authorize_one(&core, ":1.40", &digest, "file.apply_config_edit").await;
+    core.execute_operation(
+        ":1.40",
+        &ExecuteOperationRequest {
+            authorization_token: edit_token,
+            plan_digest: digest,
+            operation_id: "file.apply_config_edit".to_owned(),
+            arguments: json!({
+                "config_id": "hosts",
+                "proposed_content": "127.0.0.1 localhost\n127.0.1.1 devbox\n",
+                "expected_current_sha256": original_sha,
+                "source_distro_id": "ubuntu",
+                "source_version_id": "24.04",
+            }),
+            transaction_id: tx_id.clone(),
+            step_id: Uuid::new_v4().to_string(),
+        },
+    )
+    .await
+    .expect("execute file.apply_config_edit");
+
+    // Unexecuted Informational + supports_verification op passes the ownership/unexecuted guard.
+    let info_res = core
+        .verify_operation(
+            ":1.40",
+            &VerifyOperationRequest {
+                transaction_id: tx_id.clone(),
+                operation_id: "file.backup_config".to_owned(),
+                arguments: json!({ "config_id": "hosts" }),
+            },
+        )
+        .await;
+    assert!(
+        !matches!(&info_res, Err(err) if err.code == ErrorCode::NotFound),
+        "expected unexecuted Informational verify to bypass NotFound guard, got {info_res:?}"
+    );
+
+    // Another sender is still denied.
+    let bob_err = core
+        .verify_operation(
+            ":1.41",
+            &VerifyOperationRequest {
+                transaction_id: tx_id.clone(),
+                operation_id: "file.backup_config".to_owned(),
+                arguments: json!({ "config_id": "hosts" }),
+            },
+        )
+        .await
+        .expect_err("non-owner must not verify unexecuted Informational op");
+    assert_eq!(bob_err.code, ErrorCode::PermissionDenied);
+
+    // Unexecuted mutating op remains blocked with NotFound even for the transaction owner.
+    let mut_err = core
+        .verify_operation(
+            ":1.40",
+            &VerifyOperationRequest {
+                transaction_id: tx_id,
+                operation_id: "file.restore_config_backup".to_owned(),
+                arguments: json!({ "backup_id": Uuid::new_v4() }),
+            },
+        )
+        .await
+        .expect_err("unexecuted mutating op verify must remain blocked");
+    assert_eq!(mut_err.code, ErrorCode::NotFound);
+}

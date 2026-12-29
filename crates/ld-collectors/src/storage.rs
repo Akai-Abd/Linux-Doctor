@@ -650,6 +650,8 @@ impl StorageCollector {
 
         let mut statuses = Vec::new();
         let mut device_results = Vec::new();
+        let mut smartctl_version_captured = false;
+        let mut nvme_version_captured = false;
         for dev in device_names.iter().take(MAX_SMART_DEVICES) {
             if !is_safe_device_name(dev) {
                 continue;
@@ -683,8 +685,16 @@ impl StorageCollector {
             };
 
             let version_args: Option<&'static [&'static str]> = if is_nvme {
-                Some(&["version"])
+                if nvme_version_captured {
+                    None
+                } else {
+                    nvme_version_captured = true;
+                    Some(&["version"])
+                }
+            } else if smartctl_version_captured {
+                None
             } else {
+                smartctl_version_captured = true;
                 Some(&["--version"])
             };
             let output = run_probe_bounded(

@@ -61,8 +61,6 @@ pub struct LayerProbeResult {
 pub enum NetworkFaultDomain {
     /// All three independent layers were reachable.
     None,
-    /// Fault appears isolated to local host interface or configuration.
-    LocalHost,
     /// Default gateway could not be reached.
     Router,
     /// Gateway and external reachability succeeded, while DNS resolution failed.
@@ -78,7 +76,6 @@ impl NetworkFaultDomain {
     pub const fn as_str(&self) -> &'static str {
         match self {
             Self::None => "none",
-            Self::LocalHost => "local_host",
             Self::Router => "router",
             Self::DnsProvider => "dns_provider",
             Self::IspOrRemote => "isp_or_remote",

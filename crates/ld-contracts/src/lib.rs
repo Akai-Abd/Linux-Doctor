@@ -1,9 +1,6 @@
 //! Shared internal service traits, IPC/REST envelopes, and event contracts (`ADR-011`).
 
-use async_trait::async_trait;
-use ld_domain::{
-    AppError, RepairPlan, RepairTransaction, ScanId, ScanRequest, ScanSummary, UnixMillis,
-};
+use ld_domain::{AppError, UnixMillis};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -61,29 +58,6 @@ pub struct EventEnvelope {
     pub correlation_id: String,
     /// Safe, redacted event payload.
     pub payload: Value,
-}
-
-/// Internal diagnostic service facade (SAD §8.1).
-#[async_trait]
-pub trait DiagnosticService: Send + Sync {
-    /// Starts a read-only diagnostic scan.
-    async fn start_scan(&self, request: ScanRequest) -> Result<ScanId, AppError>;
-    /// Reads summary state for a scan.
-    async fn get_scan(&self, scan_id: ScanId) -> Result<Option<ScanSummary>, AppError>;
-    /// Requests cancellation of a running scan.
-    async fn cancel_scan(&self, scan_id: ScanId) -> Result<(), AppError>;
-}
-
-/// Internal repair service facade (SAD §8.1).
-#[async_trait]
-pub trait RepairService: Send + Sync {
-    /// Builds a reviewed repair plan without mutating the host.
-    async fn build_plan(&self, finding_id: String) -> Result<RepairPlan, AppError>;
-    /// Reads the durable state of a repair transaction.
-    async fn get_transaction(
-        &self,
-        transaction_id: String,
-    ) -> Result<Option<RepairTransaction>, AppError>;
 }
 
 /// Validates protocol version compatibility and enforces `MAX_MESSAGE_BYTES`.

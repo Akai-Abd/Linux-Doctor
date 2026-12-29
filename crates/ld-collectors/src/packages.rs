@@ -1,8 +1,8 @@
 //! Ubuntu/Debian-only APT/dpkg read-only package adapter and unsupported-manager declarations.
 
 use crate::probe::{
-    DEFAULT_MAX_PROBE_OUTPUT_BYTES, NoopProbeRunner, ProbeOutput, ProbeRequest, ProbeRunner,
-    ProbeStatus, SystemProbeRunner, resolve_allowlisted_binary,
+    DEFAULT_MAX_PROBE_OUTPUT_BYTES, LARGE_PROBE_OUTPUT_BYTES, NoopProbeRunner, ProbeOutput,
+    ProbeRequest, ProbeRunner, ProbeStatus, SystemProbeRunner, resolve_allowlisted_binary,
 };
 use crate::{
     Collector, CollectorContext, DirEntries, make_evidence_with_redaction,
@@ -265,12 +265,14 @@ impl AptDpkgAdapter {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_apt_probe(
         &self,
         probe_id: &str,
         program: &'static str,
         args: Vec<String>,
         capture_version_args: Option<&'static [&'static str]>,
+        max_output_bytes: usize,
         started: Instant,
         timeout_ms: u64,
     ) -> (ProbeOutput, ProbeSummary) {
@@ -280,7 +282,7 @@ impl AptDpkgAdapter {
                 program,
                 args,
                 timeout: DEFAULT_PROBE_TIMEOUT,
-                max_output_bytes: DEFAULT_MAX_PROBE_OUTPUT_BYTES,
+                max_output_bytes,
                 capture_version_args,
             },
             started,
@@ -546,6 +548,7 @@ impl AptDpkgAdapter {
                     dpkg,
                     vec!["--audit".to_owned()],
                     Some(&["--version"]),
+                    DEFAULT_MAX_PROBE_OUTPUT_BYTES,
                     started,
                     timeout_ms,
                 )
@@ -564,6 +567,7 @@ impl AptDpkgAdapter {
                         "-f=${Package}\\t${db:Status-Want}\\t${db:Status-Status}\\n".to_owned(),
                     ],
                     None,
+                    DEFAULT_MAX_PROBE_OUTPUT_BYTES,
                     started,
                     timeout_ms,
                 )
@@ -579,6 +583,7 @@ impl AptDpkgAdapter {
                     apt_cache,
                     vec!["policy".to_owned()],
                     None,
+                    DEFAULT_MAX_PROBE_OUTPUT_BYTES,
                     started,
                     timeout_ms,
                 )
@@ -598,6 +603,7 @@ impl AptDpkgAdapter {
                         "check".to_owned(),
                     ],
                     Some(&["--version"]),
+                    LARGE_PROBE_OUTPUT_BYTES,
                     started,
                     timeout_ms,
                 )
@@ -647,6 +653,7 @@ impl AptDpkgAdapter {
                 apt_get,
                 args,
                 Some(&["--version"]),
+                LARGE_PROBE_OUTPUT_BYTES,
                 started,
                 timeout_ms,
             )
@@ -691,6 +698,12 @@ impl AptDpkgAdapter {
             requested_removal,
             &combined,
         );
+        if out.truncated {
+            limitations.push(
+                "apt-get simulation output was truncated; preview lists and essential-package warnings may be incomplete."
+                    .to_owned(),
+            );
+        }
         if out.status != ProbeStatus::Ok {
             limitations.push(format!(
                 "apt-get simulation ended with status {}.",
@@ -1409,6 +1422,30 @@ fn redact_repo_line(input: &str) -> String {
     redact_text(&out).0
 }
 
+fn is_valid_dpkg_package_token(token: &str) -> bool {
+    let mut parts = token.split(':');
+    let Some(name) = parts.next() else {
+        return false;
+    };
+    let arch_opt = parts.next();
+    if parts.next().is_some() {
+        return false;
+    }
+    let valid_part = |part: &str, allow_plus_dot: bool| {
+        let mut chars = part.bytes();
+        let Some(first) = chars.next() else {
+            return false;
+        };
+        if !first.is_ascii_alphanumeric() {
+            return false;
+        }
+        chars.all(|b| {
+            b.is_ascii_alphanumeric() || b == b'-' || (allow_plus_dot && (b == b'+' || b == b'.'))
+        })
+    };
+    valid_part(name, true) && arch_opt.is_none_or(|arch| valid_part(arch, false))
+}
+
 fn parse_dpkg_audit(
     output: &ProbeOutput,
     broken: &mut BTreeSet<String>,
@@ -1419,10 +1456,26 @@ fn parse_dpkg_audit(
             limitations.push("Permission denied while running dpkg --audit.".to_owned());
         }
         ProbeStatus::Ok | ProbeStatus::NonZeroExit => {
+            if output.truncated {
+                limitations.push(
+                    "dpkg --audit output was truncated; broken package list may be incomplete."
+                        .to_owned(),
+                );
+            }
             for line in output.stdout.lines() {
+                let is_indented = line.starts_with([' ', '\t']);
                 let trimmed = line.trim();
-                if !trimmed.is_empty() && !trimmed.ends_with(':') {
-                    broken.insert(redact_text(trimmed).0);
+                if trimmed.is_empty() || trimmed.ends_with(':') {
+                    continue;
+                }
+                let mut tokens = trimmed.split_whitespace();
+                let Some(first) = tokens.next() else {
+                    continue;
+                };
+                // Real dpkg --audit prints prose paragraphs at column 0 and indented package rows.
+                let is_single_token = tokens.next().is_none();
+                if (is_indented || is_single_token) && is_valid_dpkg_package_token(first) {
+                    broken.insert(redact_text(first).0);
                 }
             }
         }
@@ -1606,5 +1659,40 @@ fn package_error(code: ErrorCode, message: &str) -> AppError {
         ),
         correlation_id: "system.packages".to_owned(),
         details: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_dpkg_audit_extracts_only_package_tokens_and_flags_truncation() {
+        let output = ProbeOutput {
+            status: ProbeStatus::NonZeroExit,
+            exit_code: Some(1),
+            stdout: "\
+The following packages have been unpacked but not yet configured.
+They must be configured using dpkg --configure or the configure
+menu option in dselect for them to work:
+ libssl3:amd64        Secure Sockets Layer toolkit
+ broken-pkg+1.0       Short description
+"
+            .to_owned(),
+            stderr: String::new(),
+            truncated: true,
+            duration_ms: 5,
+            tool_version: None,
+            reason: None,
+        };
+        let mut broken = BTreeSet::new();
+        let mut limitations = Vec::new();
+        parse_dpkg_audit(&output, &mut broken, &mut limitations);
+        assert_eq!(
+            broken,
+            BTreeSet::from(["broken-pkg+1.0".to_owned(), "libssl3:amd64".to_owned()])
+        );
+        assert_eq!(limitations.len(), 1);
+        assert!(limitations[0].contains("truncated"));
     }
 }

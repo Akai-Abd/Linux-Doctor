@@ -14,6 +14,10 @@ use std::time::{Duration, Instant};
 /// Default per-stream capture ceiling for read-only diagnostic probes (64 KiB).
 pub const DEFAULT_MAX_PROBE_OUTPUT_BYTES: usize = 64 * 1024;
 
+/// Expanded per-stream capture ceiling for high-volume read-only probes such as `ldconfig -p`
+/// and `apt-get -s` (1 MiB).
+pub const LARGE_PROBE_OUTPUT_BYTES: usize = 1024 * 1024;
+
 const VERSION_CAPTURE_TIMEOUT: Duration = Duration::from_secs(2);
 const VERSION_CAPTURE_MAX_BYTES: usize = 1024;
 const DISCARD_CHUNK_BYTES: usize = 8 * 1024;

@@ -323,3 +323,100 @@ async fn security_blocks_unregistered_ops_symlinks_cross_user_and_audit_oom() {
     }
     assert!(core_i1.get_audit_events(":1.999", 0, 200).items.len() <= 200);
 }
+
+#[test]
+fn cancel_transaction_cancels_active_step_after_prior_step_succeeded() {
+    let tmp = TempDir::new("cancel_multistep");
+    let journal = tmp.0.join("journal.jsonl");
+    let lines = [
+        serde_json::json!({
+            "transaction_id": "tx-multi",
+            "step_id": "step-1",
+            "operation_id": "op.first",
+            "state": "succeeded",
+            "updated_at_ms": 1_000,
+            "owner_sender": ":1.100"
+        }),
+        serde_json::json!({
+            "transaction_id": "tx-multi",
+            "step_id": "step-2",
+            "operation_id": "op.second",
+            "state": "executing",
+            "updated_at_ms": 1_001,
+            "owner_sender": ":1.100"
+        }),
+    ];
+    let content = lines.iter().fold(String::new(), |mut acc, v| {
+        use std::fmt::Write as _;
+        let _ = writeln!(acc, "{v}");
+        acc
+    });
+    fs::write(&journal, content).unwrap();
+
+    let core = AgentCore::new(journal.clone(), Arc::new(DenyAll)).unwrap();
+    assert!(core.cancel_transaction(":1.100", "tx-multi"));
+    let entries = core.journal_entries();
+    let cancel_entry = entries.last().unwrap();
+    assert_eq!(cancel_entry.step_id, "step-2");
+    assert_eq!(cancel_entry.state, "cancelled");
+    assert!(!core.cancel_transaction(":1.100", "tx-multi"));
+
+    // Restart recovery must not append a new needs_recovery entry once step-2 is cancelled.
+    let count_before_restart = entries.len();
+    let restarted = AgentCore::new(journal, Arc::new(DenyAll)).unwrap();
+    let restarted_entries = restarted.journal_entries();
+    assert_eq!(restarted_entries.len(), count_before_restart);
+    assert_eq!(
+        restarted_entries
+            .iter()
+            .rfind(|e| e.step_id == "step-2")
+            .unwrap()
+            .state,
+        "cancelled"
+    );
+}
+
+#[test]
+fn cancel_transaction_cancels_active_step_even_when_other_step_rolled_back_last() {
+    let tmp = TempDir::new("cancel_after_rollback");
+    let journal = tmp.0.join("journal.jsonl");
+    let lines = [
+        serde_json::json!({
+            "transaction_id": "tx-rb",
+            "step_id": "step-2",
+            "operation_id": "op.second",
+            "state": "needs_recovery",
+            "updated_at_ms": 1_000,
+            "owner_sender": ":1.100"
+        }),
+        serde_json::json!({
+            "transaction_id": "tx-rb",
+            "step_id": "step-1",
+            "operation_id": "op.first",
+            "state": "rolled_back",
+            "updated_at_ms": 1_001,
+            "owner_sender": ":1.100"
+        }),
+    ];
+    let content = lines.iter().fold(String::new(), |mut acc, v| {
+        use std::fmt::Write as _;
+        let _ = writeln!(acc, "{v}");
+        acc
+    });
+    fs::write(&journal, content).unwrap();
+
+    let core = AgentCore::new(journal, Arc::new(DenyAll)).unwrap();
+    assert!(
+        core.cancel_transaction(":1.100", "tx-rb"),
+        "active step-2 must still be cancelled even when step-1 rolled_back last"
+    );
+    let entries = core.journal_entries();
+    assert_eq!(
+        entries
+            .iter()
+            .rfind(|e| e.step_id == "step-2")
+            .unwrap()
+            .state,
+        "cancelled"
+    );
+}

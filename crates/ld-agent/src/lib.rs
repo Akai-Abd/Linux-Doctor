@@ -599,7 +599,16 @@ impl AgentCore {
         };
 
         let tx_id = parse_transaction_id(&req.transaction_id)?;
-        self.verify_transaction_owner(bus_sender, &req.transaction_id, &req.operation_id)?;
+        let allow_unexecuted_readonly = op_registry.get(&req.operation_id).is_ok_and(|op| {
+            let meta = op.metadata();
+            meta.risk == RepairRisk::Informational && meta.supports_verification
+        });
+        self.verify_transaction_owner(
+            bus_sender,
+            &req.transaction_id,
+            &req.operation_id,
+            allow_unexecuted_readonly,
+        )?;
 
         let op = op_registry.get(&req.operation_id)?;
         if !op.metadata().supports_verification {
@@ -738,32 +747,64 @@ impl AgentCore {
         if owned.is_empty() {
             return false;
         }
-        let already_terminal = owned.iter().any(|e| {
-            matches!(
-                e.state.as_str(),
-                "cancelled" | "succeeded" | "failed" | "rolled_back"
-            )
-        });
-        if already_terminal {
+        let mut latest_by_step: Vec<JournalEntry> = Vec::new();
+        let mut step_idx: HashMap<&str, usize> = HashMap::new();
+        for entry in &owned {
+            if let Some(&idx) = step_idx.get(entry.step_id.as_str()) {
+                latest_by_step[idx] = (*entry).clone();
+            } else {
+                step_idx.insert(entry.step_id.as_str(), latest_by_step.len());
+                latest_by_step.push((*entry).clone());
+            }
+        }
+        let active_steps: Vec<JournalEntry> = latest_by_step
+            .into_iter()
+            .filter(|e| {
+                !matches!(
+                    e.state.as_str(),
+                    "cancelled" | "succeeded" | "failed" | "rolled_back"
+                )
+            })
+            .collect();
+        if active_steps.is_empty() {
             return false;
         }
-        let rec = JournalEntry {
-            transaction_id: tx_id.to_owned(),
-            step_id: "*".to_owned(),
-            operation_id: "transaction.cancel".to_owned(),
-            state: "cancelled".to_owned(),
-            updated_at_ms: now_unix_millis(),
-            owner_sender: bus_sender.to_owned(),
-        };
-        if append_journal_entry(&guard.journal_path, &rec).is_ok() {
-            guard.journal.push(rec);
-            push_audit(
-                &mut guard.audit,
-                make_audit_event(bus_sender, "transaction.cancelled", None, "allowed"),
-            );
-            return true;
+        let now = now_unix_millis();
+        let mut appended = Vec::with_capacity(active_steps.len());
+        let mut write_failed = false;
+        for active in active_steps {
+            let rec = JournalEntry {
+                transaction_id: tx_id.to_owned(),
+                step_id: active.step_id,
+                operation_id: "transaction.cancel".to_owned(),
+                state: "cancelled".to_owned(),
+                updated_at_ms: now,
+                owner_sender: bus_sender.to_owned(),
+            };
+            if append_journal_entry(&guard.journal_path, &rec).is_err() {
+                write_failed = true;
+                break;
+            }
+            appended.push(rec);
         }
-        false
+        if appended.is_empty() {
+            return false;
+        }
+        guard.journal.extend(appended);
+        push_audit(
+            &mut guard.audit,
+            make_audit_event(
+                bus_sender,
+                "transaction.cancelled",
+                None,
+                if write_failed {
+                    "partial_failure"
+                } else {
+                    "allowed"
+                },
+            ),
+        );
+        true
     }
 
     /// Returns a cursor-paginated slice of append-only audit events belonging to `bus_sender`.
@@ -932,6 +973,7 @@ impl AgentCore {
         bus_sender: &str,
         tx_id: &str,
         op_id: &str,
+        allow_unexecuted_readonly: bool,
     ) -> Result<(), AppError> {
         let mut guard = self.lock_state()?;
         let mut found_any = false;
@@ -964,7 +1006,7 @@ impl AgentCore {
                 "Caller does not own this transaction.",
             ));
         }
-        if !found_op {
+        if !found_op && !allow_unexecuted_readonly {
             return Err(agent_error(
                 ErrorCode::NotFound,
                 "Operation was not executed in this transaction.",

@@ -3,13 +3,15 @@
 //! Keeps [`crate::ScanRepository`] unchanged for merge compatibility with repair-engine branches.
 //! All queries use parameterized SQL against existing `migrations/0001_initial.sql` tables.
 
-use crate::{SqliteStorage, deserialize_enum, map_db_error, parse_uuid, storage_error, to_u32};
+use crate::{
+    SqliteStorage, deserialize_enum, load_findings_with_evidence, map_db_error, parse_uuid,
+    storage_error, to_u32,
+};
 use async_trait::async_trait;
 use ld_domain::{
-    AppError, BackupId, Confidence, ErrorCode, Evidence, EvidenceId, EvidenceSource, Finding,
-    FindingId, FindingStatus, NotificationId, RedactionLevel, RepairPlanId, RepairRisk,
-    RepairStepId, RepairStepResult, RepairStepState, RepairTransaction, RepairTransactionId,
-    RepairTransactionState, ResultStatus, ScanId, ScanStatus, ScanSummary, Severity, UnixMillis,
+    AppError, BackupId, ErrorCode, Evidence, EvidenceId, EvidenceSource, Finding, NotificationId,
+    RedactionLevel, RepairPlanId, RepairRisk, RepairStepId, RepairStepState, RepairTransactionId,
+    RepairTransactionState, ScanId, ScanStatus, ScanSummary, Severity, UnixMillis,
 };
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -104,11 +106,6 @@ pub trait AppReadRepository: Send + Sync {
     async fn list_evidence(&self, scan_id: ScanId) -> Result<Vec<Evidence>, AppError>;
     /// Lists most recent findings across scans up to `limit` (clamped to `500`).
     async fn list_all_findings(&self, limit: u32) -> Result<Vec<Finding>, AppError>;
-    /// Lists persisted repair transactions read-only up to `limit` (clamped to `500`).
-    async fn list_repair_transactions_readonly(
-        &self,
-        limit: u32,
-    ) -> Result<Vec<RepairTransaction>, AppError>;
     /// Lists persisted repair transaction summaries including `risk_level`, `playbook_id`,
     /// and per-step `operation_id` up to `limit` (clamped to `500`).
     async fn list_repair_transaction_summaries(
@@ -248,204 +245,16 @@ impl AppReadRepository for SqliteStorage {
     async fn list_all_findings(&self, limit: u32) -> Result<Vec<Finding>, AppError> {
         let bounded = i64::from(limit.min(MAX_LIST_LIMIT));
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, scan_id, rule_id, rule_version, title, summary, explanation,
-                        severity, confidence, status, result, remediation_ids_json,
-                        detected_at, updated_at, deduplication_key, limitations_json
-                 FROM diagnostic_findings
-                 ORDER BY detected_at DESC, id DESC
-                 LIMIT ?1",
-            )
-            .map_err(map_db_error)?;
-        let rows = stmt
-            .query_map(params![bounded], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, String>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, String>(11)?,
-                    row.get::<_, i64>(12)?,
-                    row.get::<_, i64>(13)?,
-                    row.get::<_, String>(14)?,
-                    row.get::<_, String>(15)?,
-                ))
-            })
-            .map_err(map_db_error)?;
-
-        let mut ev_stmt = conn
-            .prepare(
-                "SELECT evidence_id FROM finding_evidence WHERE finding_id = ?1 ORDER BY evidence_id ASC",
-            )
-            .map_err(map_db_error)?;
-
-        let mut findings = Vec::new();
-        for row in rows {
-            let (
-                raw_id,
-                raw_scan_id,
-                rule_id,
-                rule_version,
-                title,
-                summary,
-                explanation,
-                raw_severity,
-                raw_confidence,
-                raw_status,
-                raw_result,
-                raw_remediations,
-                detected_at,
-                updated_at,
-                deduplication_key,
-                raw_limitations,
-            ) = row.map_err(map_db_error)?;
-
-            let ev_rows = ev_stmt
-                .query_map(params![raw_id], |r| r.get::<_, String>(0))
-                .map_err(map_db_error)?;
-            let mut evidence_ids = Vec::new();
-            for ev_row in ev_rows {
-                evidence_ids.push(EvidenceId(parse_uuid(&ev_row.map_err(map_db_error)?)?));
-            }
-
-            findings.push(Finding {
-                id: FindingId(parse_uuid(&raw_id)?),
-                scan_id: ScanId(parse_uuid(&raw_scan_id)?),
-                rule_id,
-                rule_version,
-                title,
-                summary,
-                explanation,
-                severity: deserialize_enum::<Severity>(&raw_severity)?,
-                confidence: deserialize_enum::<Confidence>(&raw_confidence)?,
-                status: deserialize_enum::<FindingStatus>(&raw_status)?,
-                result: deserialize_enum::<ResultStatus>(&raw_result)?,
-                evidence_ids,
-                remediation_ids: serde_json::from_str(&raw_remediations).map_err(|_| {
-                    storage_error(
-                        ErrorCode::DatabaseUnavailable,
-                        "Stored remediation_ids JSON is corrupted.",
-                        false,
-                    )
-                })?,
-                detected_at: UnixMillis(detected_at),
-                updated_at: UnixMillis(updated_at),
-                deduplication_key,
-                limitations: serde_json::from_str(&raw_limitations).map_err(|_| {
-                    storage_error(
-                        ErrorCode::DatabaseUnavailable,
-                        "Stored limitations JSON is corrupted.",
-                        false,
-                    )
-                })?,
-            });
-        }
-        Ok(findings)
-    }
-
-    async fn list_repair_transactions_readonly(
-        &self,
-        limit: u32,
-    ) -> Result<Vec<RepairTransaction>, AppError> {
-        let bounded = i64::from(limit.min(MAX_LIST_LIMIT));
-        let conn = self.lock_conn()?;
-        let mut tx_stmt = conn
-            .prepare(
-                "SELECT id, plan_id, state, created_at, updated_at, audit_correlation_id
-                 FROM repair_transactions
-                 ORDER BY created_at DESC, id DESC
-                 LIMIT ?1",
-            )
-            .map_err(map_db_error)?;
-        let tx_rows = tx_stmt
-            .query_map(params![bounded], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, i64>(3)?,
-                    row.get::<_, i64>(4)?,
-                    row.get::<_, String>(5)?,
-                ))
-            })
-            .map_err(map_db_error)?;
-
-        let mut step_stmt = conn
-            .prepare(
-                "SELECT id, state, started_at, completed_at, output_summary,
-                        error_code, verification_passed, backup_id
-                 FROM repair_steps
-                 WHERE transaction_id = ?1
-                 ORDER BY ordinal ASC",
-            )
-            .map_err(map_db_error)?;
-
-        let mut transactions = Vec::new();
-        for row in tx_rows {
-            let (raw_id, raw_plan_id, raw_state, created_at, updated_at, audit_correlation_id) =
-                row.map_err(map_db_error)?;
-            let step_rows = step_stmt
-                .query_map(params![raw_id], |srow| {
-                    Ok((
-                        srow.get::<_, String>(0)?,
-                        srow.get::<_, String>(1)?,
-                        srow.get::<_, Option<i64>>(2)?,
-                        srow.get::<_, Option<i64>>(3)?,
-                        srow.get::<_, Option<String>>(4)?,
-                        srow.get::<_, Option<String>>(5)?,
-                        srow.get::<_, Option<i64>>(6)?,
-                        srow.get::<_, Option<String>>(7)?,
-                    ))
-                })
-                .map_err(map_db_error)?;
-
-            let mut steps = Vec::new();
-            for srow in step_rows {
-                let (
-                    raw_step_id,
-                    raw_step_state,
-                    started_at,
-                    completed_at,
-                    output_summary,
-                    error_code,
-                    verification_passed,
-                    raw_backup_id,
-                ) = srow.map_err(map_db_error)?;
-                let backup_id = match raw_backup_id {
-                    Some(raw) => Some(BackupId(parse_uuid(&raw)?)),
-                    None => None,
-                };
-                steps.push(RepairStepResult {
-                    step_id: RepairStepId(parse_uuid(&raw_step_id)?),
-                    state: deserialize_enum::<RepairStepState>(&raw_step_state)?,
-                    started_at: started_at.map(UnixMillis),
-                    completed_at: completed_at.map(UnixMillis),
-                    output_summary,
-                    error_code,
-                    verification_passed: verification_passed.map(|v| v != 0),
-                    backup_id,
-                });
-            }
-
-            transactions.push(RepairTransaction {
-                id: RepairTransactionId(parse_uuid(&raw_id)?),
-                plan_id: RepairPlanId(parse_uuid(&raw_plan_id)?),
-                state: deserialize_enum::<RepairTransactionState>(&raw_state)?,
-                created_at: UnixMillis(created_at),
-                updated_at: UnixMillis(updated_at),
-                steps,
-                audit_correlation_id,
-            });
-        }
-        Ok(transactions)
+        load_findings_with_evidence(
+            &conn,
+            "SELECT id, scan_id, rule_id, rule_version, title, summary, explanation,
+                    severity, confidence, status, result, remediation_ids_json,
+                    detected_at, updated_at, deduplication_key, limitations_json
+             FROM diagnostic_findings
+             ORDER BY detected_at DESC, id DESC
+             LIMIT ?1",
+            &[&bounded],
+        )
     }
 
     async fn list_repair_transaction_summaries(
@@ -746,12 +555,6 @@ mod tests {
             )
             .unwrap();
         }
-
-        let txs = storage.list_repair_transactions_readonly(10).await.unwrap();
-        assert_eq!(txs.len(), 2);
-        assert_eq!(txs[0].id, tx_id);
-        assert_eq!(txs[0].steps.len(), 1);
-        assert_eq!(txs[0].steps[0].verification_passed, None);
 
         let summaries = storage.list_repair_transaction_summaries(10).await.unwrap();
         assert_eq!(summaries.len(), 2);

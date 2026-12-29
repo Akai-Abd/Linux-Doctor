@@ -1,7 +1,7 @@
 //! Read-only critical system file inspector and safe config diff preview helper.
 
 use crate::probe::{
-    DEFAULT_MAX_PROBE_OUTPUT_BYTES, NoopProbeRunner, ProbeRequest, ProbeRunner, ProbeStatus,
+    LARGE_PROBE_OUTPUT_BYTES, NoopProbeRunner, ProbeRequest, ProbeRunner, ProbeStatus,
     SystemProbeRunner, emit_probe_evidence, resolve_allowlisted_binary,
 };
 use crate::system_collectors::run_bounded;
@@ -216,7 +216,7 @@ impl SystemFilesCollector {
                 program: ldconfig,
                 args: vec!["-p".to_owned()],
                 timeout: DEFAULT_PROBE_TIMEOUT,
-                max_output_bytes: DEFAULT_MAX_PROBE_OUTPUT_BYTES,
+                max_output_bytes: LARGE_PROBE_OUTPUT_BYTES,
                 capture_version_args: Some(&["--version"]),
             },
             started,

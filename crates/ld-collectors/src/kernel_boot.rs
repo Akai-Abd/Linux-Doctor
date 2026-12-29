@@ -163,8 +163,8 @@ impl Collector for KernelBootCollector {
         let scan_id = ctx.scan_id;
         let observed_at = now_unix_millis();
 
-        let snapshot = run_bounded_snapshot(ctx.timeout_ms, move || {
-            collect_fs_snapshot(&root, max_bytes)
+        let snapshot = crate::system_collectors::run_bounded(ctx.timeout_ms, move || {
+            Ok(collect_fs_snapshot(&root, max_bytes))
         })
         .await?;
 
@@ -331,47 +331,6 @@ struct FsSnapshot {
     firmware_mode: &'static str,
     secure_boot_var: EfivarOutcome,
     bootloader_fs: BootloaderFsState,
-}
-
-async fn run_bounded_snapshot<F>(timeout_ms: u64, task: F) -> Result<FsSnapshot, AppError>
-where
-    F: FnOnce() -> FsSnapshot + Send + 'static,
-{
-    if timeout_ms == 0 {
-        return Err(AppError {
-            code: ErrorCode::InvalidArgument,
-            message: "Collector timeout must be greater than zero milliseconds.".to_owned(),
-            retryable: false,
-            user_action: Some("Provide a positive collector timeout and retry.".to_owned()),
-            correlation_id: COLLECTOR_ID.to_owned(),
-            details: None,
-        });
-    }
-    let join = tokio::time::timeout(
-        Duration::from_millis(timeout_ms),
-        tokio::task::spawn_blocking(task),
-    )
-    .await;
-
-    match join {
-        Ok(Ok(snapshot)) => Ok(snapshot),
-        Ok(Err(_)) => Err(AppError {
-            code: ErrorCode::CollectorFailed,
-            message: "Collector worker task terminated unexpectedly.".to_owned(),
-            retryable: false,
-            user_action: Some("Retry the scan and inspect local diagnostics.".to_owned()),
-            correlation_id: COLLECTOR_ID.to_owned(),
-            details: None,
-        }),
-        Err(_) => Err(AppError {
-            code: ErrorCode::OperationTimeout,
-            message: "Collector execution exceeded its timeout budget.".to_owned(),
-            retryable: true,
-            user_action: Some("Retry with a longer scan timeout budget.".to_owned()),
-            correlation_id: COLLECTOR_ID.to_owned(),
-            details: None,
-        }),
-    }
 }
 
 fn collect_fs_snapshot(root: &Path, max_bytes: usize) -> FsSnapshot {
@@ -722,8 +681,10 @@ impl KernelBootCollector {
             source: EvidenceSource::Sysfs,
         };
 
-        self.probe_bootctl(probe_ctx, &mut state, records).await;
-        self.probe_efibootmgr(probe_ctx, &mut state, records).await;
+        if state.kind != "grub" {
+            self.probe_bootctl(probe_ctx, &mut state, records).await;
+            self.probe_efibootmgr(probe_ctx, &mut state, records).await;
+        }
 
         if state.status == "unavailable" && state.permission_denied {
             state.status = "permission_denied";

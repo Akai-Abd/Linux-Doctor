@@ -758,6 +758,7 @@ dependencies = [
  "cxx-qt-build",
  "cxx-qt-lib",
  "ld-app-service",
+ "libc",
  "serde",
  "serde_json",
  "tokio",
