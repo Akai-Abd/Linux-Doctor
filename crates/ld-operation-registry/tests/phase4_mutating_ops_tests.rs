@@ -1588,3 +1588,54 @@ async fn config_and_fstab_rollback_reject_cross_transaction_replay() {
     );
     assert_eq!(fs::read_to_string(&fstab_path).expect("read"), fstab_new);
 }
+
+#[tokio::test]
+async fn file_restore_config_backup_rollback_rejects_cross_transaction_backup() {
+    let reg = OperationRegistry::with_privileged_offline_operations(Arc::new(DirectHostExecutor));
+    let h = TestHarness::new("restore-config-cross-tx");
+    let resolved_path = h.write_file(
+        "etc/systemd/resolved.conf",
+        b"[Resolve]\nDNS=1.1.1.1\n",
+        0o644,
+    );
+    let backup_a = h
+        .store
+        .create_backup(
+            &h.cfg_root,
+            AllowlistedConfigId::ResolvedConf.relative_path(),
+            AllowlistedConfigId::ResolvedConf.as_str(),
+            h.ctx.transaction_id,
+            h.ctx.now,
+        )
+        .expect("create backup_a");
+
+    let current_bytes = b"[Resolve]\nDNS=9.9.9.9\n";
+    fs::write(&resolved_path, current_bytes).expect("overwrite resolved.conf");
+
+    let restore_op = reg
+        .get("file.restore_config_backup")
+        .expect("file.restore_config_backup op");
+    let mut ctx_tx_b = h.ctx.clone();
+    ctx_tx_b.transaction_id = RepairTransactionId::new();
+
+    let err = restore_op
+        .rollback(
+            &json!({
+                "pre_restore_backup_id": backup_a.id,
+                "config_id": "resolved_conf",
+            }),
+            &ctx_tx_b,
+        )
+        .await
+        .expect_err("cross-tx restore rollback must be rejected");
+    assert_eq!(err.code, ErrorCode::BackupFailed);
+    assert!(
+        err.message.contains("transaction"),
+        "unexpected error message: {}",
+        err.message
+    );
+    assert_eq!(
+        fs::read(&resolved_path).expect("read resolved.conf"),
+        current_bytes
+    );
+}

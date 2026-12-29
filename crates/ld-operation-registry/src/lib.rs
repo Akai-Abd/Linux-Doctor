@@ -1598,6 +1598,12 @@ impl RepairOperation for FileRestoreConfigBackupOp {
             )
         })?;
         let pre_restore = store.find_backup(parsed.pre_restore_backup_id)?;
+        if pre_restore.transaction_id != ctx.transaction_id {
+            return Err(op_error(
+                ErrorCode::BackupFailed,
+                "Pre-restore backup does not belong to this transaction.",
+            ));
+        }
         if pre_restore.resource_id != parsed.config_id.as_str() {
             return Err(op_error(
                 ErrorCode::BackupFailed,
