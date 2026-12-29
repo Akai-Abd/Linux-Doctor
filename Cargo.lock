@@ -829,6 +829,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ld-playbook-signer"
+version = "0.1.0"
+dependencies = [
+ "ed25519-dalek",
+ "ld-app-service",
+ "ld-domain",
+ "ld-playbooks",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+]
+
+[[package]]
 name = "ld-playbooks"
 version = "0.1.0"
 dependencies = [

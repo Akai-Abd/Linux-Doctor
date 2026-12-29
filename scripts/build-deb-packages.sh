@@ -335,6 +335,12 @@ cp -r apps/desktop/qml/. "${DESKTOP_STAGE}/usr/share/linux-doctor/qml/"
 normalize_tree_modes "${DESKTOP_STAGE}/usr/share/linux-doctor/qml"
 cp -r playbooks/catalog playbooks/schemas "${DESKTOP_STAGE}/usr/share/linux-doctor/playbooks/"
 normalize_tree_modes "${DESKTOP_STAGE}/usr/share/linux-doctor/playbooks"
+if [[ ! -f playbooks/trusted-keys.json ]]; then
+  echo "ERROR: Expected trust store file not found: playbooks/trusted-keys.json" >&2
+  exit 1
+fi
+install -m0644 playbooks/trusted-keys.json \
+  "${DESKTOP_STAGE}/usr/share/linux-doctor/trusted-keys.json"
 install -m0644 packaging/desktop/org.linuxdoctor.Desktop.desktop \
   "${DESKTOP_STAGE}/usr/share/applications/org.linuxdoctor.Desktop.desktop"
 install -m0644 packaging/icons/org.linuxdoctor.Desktop.svg \

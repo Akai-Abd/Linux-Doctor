@@ -1053,6 +1053,7 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         ".github/workflows/release.yml",
         "scripts/build-release-bundles.sh",
         "scripts/build-deb-packages.sh",
+        "playbooks/trusted-keys.json",
     ];
     for rel in required {
         assert!(root.join(rel).is_file(), "missing required file: {rel}");
@@ -1083,6 +1084,11 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
     assert!(deb_rules.contains("org.linuxdoctor.Desktop.svg"));
     assert!(deb_rules.contains("debian/linux-doctor-desktop/usr/bin/linux-doctor-desktop"));
     assert!(deb_rules.contains("debian/linux-doctor-desktop/usr/share/linux-doctor/qml"));
+    assert!(deb_rules.contains("install -Dm0644 playbooks/trusted-keys.json"));
+    assert!(
+        deb_rules.contains("debian/linux-doctor-desktop/usr/share/linux-doctor/trusted-keys.json")
+    );
+    assert!(!deb_rules.contains("ld-playbook-signer"));
 
     let rpm_spec = std::fs::read_to_string(root.join("packaging/distro/rpm/linux-doctor.spec"))
         .expect("read rpm spec");
@@ -1181,6 +1187,8 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "dpkg-deb -c",
         "/usr/share/applications/org.linuxdoctor.Desktop.desktop",
         "/usr/share/icons/hicolor/scalable/apps/org.linuxdoctor.Desktop.svg",
+        "/usr/share/linux-doctor/trusted-keys.json",
+        "cargo run --locked -p ld-playbook-signer -- verify --catalog playbooks/catalog --trusted-keys playbooks/trusted-keys.json",
         "deb-ubuntu-24.04-amd64",
     ] {
         assert!(
@@ -1246,6 +1254,49 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         !release_yml.contains("meta[\"resolve\"][\"nodes\"]"),
         "release.yml should delegate SBOM generation to scripts/build-release-bundles.sh"
     );
+    let build_qt_deb_job = release_yml
+        .split("  build-qt-deb:")
+        .nth(1)
+        .and_then(|rest| rest.split("  publish-draft-release:").next())
+        .expect("release.yml build-qt-deb job section");
+    for needle in [
+        "ld-playbook-signer -- verify --catalog playbooks/catalog --trusted-keys playbooks/trusted-keys.json",
+        "--require-signed",
+        "ALLOW_UNSIGNED",
+        "/usr/share/linux-doctor/trusted-keys.json",
+    ] {
+        assert!(
+            build_qt_deb_job.contains(needle),
+            "build-qt-deb job in release.yml missing required token: {needle}"
+        );
+    }
+    let verify_step = build_qt_deb_job
+        .split("- name: Verify playbook trust store and signatures")
+        .nth(1)
+        .and_then(|rest| rest.split("- name:").next())
+        .expect("build-qt-deb must define Verify playbook trust store and signatures step");
+    let after_if = verify_step
+        .split(
+            "if [ \"${GITHUB_EVENT_NAME}\" = \"workflow_dispatch\" ] && [ \"${ALLOW_UNSIGNED}\" = \"true\" ]; then",
+        )
+        .nth(1)
+        .expect("verify step must gate non-strict verify on workflow_dispatch + ALLOW_UNSIGNED=true");
+    let (then_branch, after_else) = after_if
+        .split_once("\n          else\n")
+        .expect("verify step must include else branch");
+    let else_branch = after_else
+        .split("\n          fi")
+        .next()
+        .expect("verify step must terminate if/else with fi");
+    let base_verify_cmd = "cargo run --locked -p ld-playbook-signer -- verify --catalog playbooks/catalog --trusted-keys playbooks/trusted-keys.json";
+    assert!(
+        then_branch.contains(base_verify_cmd) && !then_branch.contains("--require-signed"),
+        "workflow_dispatch allow_unsigned=true branch must run verify without --require-signed"
+    );
+    assert!(
+        else_branch.contains(&format!("{base_verify_cmd} --require-signed")),
+        "else branch must run verify with --require-signed"
+    );
 
     assert!(!bundle_script.contains("curl | sh"));
     assert!(!bundle_script.contains("chmod 777"));
@@ -1303,12 +1354,16 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "libstdc++.so.6",
         "org.linuxdoctor.Desktop.desktop",
         "org.linuxdoctor.Desktop.svg",
+        "playbooks/trusted-keys.json",
+        "install -m0644 playbooks/trusted-keys.json",
+        "/usr/share/linux-doctor/trusted-keys.json",
     ] {
         assert!(
             deb_script.contains(needle),
             "scripts/build-deb-packages.sh missing required token: {needle}"
         );
     }
+    assert!(!deb_script.contains("ld-playbook-signer"));
     assert!(
         !deb_script.contains("write_deb_control \"linux-doctor-agent\" \"${AGENT_STAGE}\" \"libc6"),
         "scripts/build-deb-packages.sh must resolve agent shlibs from ELF instead of hardcoding deps"

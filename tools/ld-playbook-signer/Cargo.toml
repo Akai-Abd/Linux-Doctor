@@ -1,0 +1,23 @@
+[package]
+name = "ld-playbook-signer"
+description = "Offline maintainer CLI for Ed25519 signing and verifying Linux Doctor playbooks."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+ld-domain.workspace = true
+ld-playbooks.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+
+[dev-dependencies]
+ld-app-service.workspace = true
+
+[lints]
+workspace = true
