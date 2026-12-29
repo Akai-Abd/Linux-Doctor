@@ -359,7 +359,7 @@ fn read_drm_sysfs(root: &Path, max_bytes: usize) -> Result<DrmSnapshot, AppError
                 CardDriverState::PermissionDenied => (None, "permission_denied"),
                 CardDriverState::Failed => (None, "failed"),
             };
-            let pci_dir = resolve_pci_attr_dir(&device_dir, root);
+            let pci_dir = resolve_pci_attr_dir(&device_dir, root, max_bytes);
             let vendor_id = pci_dir.as_deref().and_then(|dir| {
                 read_optional_trimmed(&dir.join("vendor"), max_bytes)
                     .ok()
@@ -435,11 +435,17 @@ fn read_drm_connector(name: &str, path: &Path, max_bytes: usize) -> (Value, bool
     )
 }
 
-fn has_pci_attr_files(dir: &Path) -> bool {
-    dir.join("vendor").is_file() && (dir.join("device").is_file() || dir.join("class").is_file())
+fn has_pci_display_attr_files(dir: &Path, max_bytes: usize) -> bool {
+    if !dir.join("vendor").is_file() {
+        return false;
+    }
+    read_optional_trimmed(&dir.join("class"), max_bytes)
+        .ok()
+        .flatten()
+        .is_some_and(|class| class.to_ascii_lowercase().starts_with("0x03"))
 }
 
-fn resolve_pci_attr_dir(device_dir: &Path, root: &Path) -> Option<PathBuf> {
+fn resolve_pci_attr_dir(device_dir: &Path, root: &Path, max_bytes: usize) -> Option<PathBuf> {
     let canonical_root = fs::canonicalize(root).ok()?;
     let canonical_device = fs::canonicalize(device_dir).ok()?;
     if !canonical_device.starts_with(&canonical_root) {
@@ -454,7 +460,7 @@ fn resolve_pci_attr_dir(device_dir: &Path, root: &Path) -> Option<PathBuf> {
         if !parent.starts_with(&canonical_root) {
             return None;
         }
-        if has_pci_attr_files(parent) {
+        if has_pci_display_attr_files(parent, max_bytes) {
             return Some(parent.to_path_buf());
         }
         current = parent;

@@ -730,6 +730,38 @@ async fn audio_collector_emits_pipewire_inactive_when_unit_explicitly_inactive()
     );
 }
 
+#[tokio::test]
+async fn audio_collector_omits_pipewire_active_when_unit_is_not_found() {
+    let root = TempRoot::new("audio-not-found");
+    seed_audio_fixture(&root);
+
+    let runner = Arc::new(MockProbeRunner::new(vec![(
+        "/usr/bin/systemctl --user is-active pipewire pipewire-pulse wireplumber".to_owned(),
+        ProbeOutput {
+            status: ProbeStatus::NonZeroExit,
+            exit_code: Some(4),
+            stdout: "not-found\ninactive\nnot-found\n".to_owned(),
+            stderr: String::new(),
+            truncated: false,
+            duration_ms: 2,
+            tool_version: None,
+            reason: None,
+        },
+    )]));
+
+    let evidence = AudioCollector::with_probe_runner(&root.0, 64 * 1024, runner)
+        .collect(&req(DiagnosticCategory::Audio), &ctx())
+        .await
+        .unwrap();
+
+    assert!(
+        !evidence
+            .iter()
+            .any(|ev| ev.key == "service.user.pipewire.active"),
+        "must not emit service.user.pipewire.active=false when pipewire unit is not-found"
+    );
+}
+
 fn seed_storage_fixture(root: &TempRoot) -> &'static str {
     let mounts = "\
 /dev/nvme0n1p2 / ext4 rw,relatime 0 0\n\

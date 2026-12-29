@@ -1180,6 +1180,22 @@ async fn gpu_collector_resolves_parent_pci_attributes_for_nested_drm_device() {
     )
     .unwrap();
 
+    // USB DisplayLink DRM adapter nested under a non-display PCI controller (xHCI 0x0c0330)
+    // must NOT inherit the USB controller's vendor/device/class.
+    root.write("sys/devices/pci0000:00/0000:00:14.0/vendor", "0x8086\n");
+    root.write("sys/devices/pci0000:00/0000:00:14.0/device", "0x51ed\n");
+    root.write("sys/devices/pci0000:00/0000:00:14.0/class", "0x0c0330\n");
+    root.write(
+        "sys/devices/pci0000:00/0000:00:14.0/usb3/3-1/uevent",
+        "DRIVER=udl\n",
+    );
+    root.mkdir("sys/class/drm/card2");
+    symlink(
+        "../../../devices/pci0000:00/0000:00:14.0/usb3/3-1",
+        root.0.join("sys/class/drm/card2/device"),
+    )
+    .unwrap();
+
     let evidence = GpuCollector::with_root(&root.0, 64 * 1024)
         .collect(&req(DiagnosticCategory::GpuDisplay, false), &ctx(false))
         .await
@@ -1200,6 +1216,13 @@ async fn gpu_collector_resolves_parent_pci_attributes_for_nested_drm_device() {
     assert!(card1["vendor_id"].is_null());
     assert!(card1["device_id"].is_null());
     assert!(card1["pci_class"].is_null());
+
+    let card2 = devices.iter().find(|d| d["card"] == "card2").unwrap();
+    assert_eq!(card2["driver"], "udl");
+    assert!(card2["vendor_id"].is_null());
+    assert!(card2["device_id"].is_null());
+    assert!(card2["pci_class"].is_null());
+    assert_eq!(find_evidence(&evidence, "gpu.hybrid_detected").value, false);
 }
 
 #[tokio::test]

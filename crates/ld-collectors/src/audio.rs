@@ -689,7 +689,7 @@ fn is_safe_audio_target(name: &str) -> bool {
 fn pipewire_active_from_user_services(user_service_states: &Value) -> Option<bool> {
     match user_service_states.as_object()?.get("pipewire")?.as_str()? {
         "active" => Some(true),
-        "inactive" | "failed" | "dead" | "deactivating" | "not-found" => Some(false),
+        "inactive" | "failed" | "dead" | "deactivating" => Some(false),
         _ => None,
     }
 }

@@ -828,9 +828,10 @@ fn map_audio_server_status(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDispla
             "active" => {
                 MetricDisplay::available("Active", None::<&str>, SamplingMode::Instantaneous)
             }
-            "inactive" | "failed" | "dead" | "deactivating" | "not-found" => {
+            "inactive" | "failed" | "dead" | "deactivating" => {
                 MetricDisplay::available("Inactive", None::<&str>, SamplingMode::Instantaneous)
             }
+            "not-found" => MetricDisplay::unavailable("PipeWire user service is not installed."),
             _ => MetricDisplay::unavailable("PipeWire user service state could not be determined."),
         };
     }
@@ -951,6 +952,14 @@ fn map_dns_status(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
                 "Active DNS probe skipped (offline default) and no nameservers found.",
             ),
         },
+        Some("skipped_disabled") => match ns_count {
+            Some(n) if n > 0 => MetricDisplay::available(
+                format!("{n} nameserver(s) configured (active probe disabled)"),
+                None::<&str>,
+                SamplingMode::Instantaneous,
+            ),
+            _ => MetricDisplay::unavailable("Active DNS probe disabled and no nameservers found."),
+        },
         Some("not_detected") => match ns_count {
             Some(n) if n > 0 => MetricDisplay::available(
                 format!("{n} nameserver(s) configured"),
@@ -1005,25 +1014,29 @@ fn map_broken_dependency_status(ev_by_key: &HashMap<&str, &Evidence>) -> MetricD
         return MetricDisplay::unavailable(reason);
     }
 
-    let has_broken = ev_public_value(ev_by_key, "package.broken_packages")
+    let broken_count = ev_public_value(ev_by_key, "package.broken_packages")
         .and_then(|v| v.as_array())
         .map(Vec::len);
-    let has_unmet = ev_public_value(ev_by_key, "package.unmet_dependencies")
+    let unmet_count = ev_public_value(ev_by_key, "package.unmet_dependencies")
         .and_then(|v| v.as_array())
         .map(Vec::len);
-    if has_broken.is_none() && has_unmet.is_none() {
+    if broken_count.is_none() && unmet_count.is_none() {
         return MetricDisplay::unavailable(NOT_COLLECTED_REASON);
     }
 
-    let broken = has_broken.unwrap_or(0);
-    let unmet = has_unmet.unwrap_or(0);
-    let interrupted =
-        ev_public_bool(ev_by_key, "package.interrupted_transactions").unwrap_or(false);
+    let broken = broken_count.unwrap_or(0);
+    let unmet = unmet_count.unwrap_or(0);
+    let interrupted_opt = ev_public_bool(ev_by_key, "package.interrupted_transactions");
+    let interrupted = interrupted_opt.unwrap_or(false);
+    let is_partial = !limitations.is_empty()
+        || broken_count.is_none()
+        || unmet_count.is_none()
+        || interrupted_opt.is_none();
     let text = if broken == 0 && unmet == 0 && !interrupted {
-        if limitations.is_empty() {
-            "None detected".to_owned()
-        } else {
+        if is_partial {
             "None detected (partial)".to_owned()
+        } else {
+            "None detected".to_owned()
         }
     } else if interrupted {
         format!("{broken} broken, {unmet} unmet (interrupted dpkg)")
@@ -2692,6 +2705,11 @@ mod tests {
             .display_text(),
             "Unavailable"
         );
+    }
+
+    #[test]
+    fn build_audio_metrics_map_canonical_fallback_and_blind_spots() {
+        use serde_json::json;
 
         assert_eq!(
             build_audio(&ev_map_from(&[mk_test_ev(
@@ -2712,6 +2730,16 @@ mod tests {
             .audio_server_status
             .display_text(),
             "Inactive"
+        );
+        assert_eq!(
+            build_audio(&ev_map_from(&[mk_test_ev(
+                "audio.user_service_states",
+                json!({"pipewire": "not-found"}),
+                RedactionLevel::Public,
+            )]))
+            .audio_server_status
+            .unavailable_reason(),
+            Some("PipeWire user service is not installed.")
         );
         for (raw, needle) in [
             ("permission_denied", "Permission denied"),
@@ -2844,6 +2872,39 @@ mod tests {
             .display_text(),
             "Unreachable"
         );
+    }
+
+    #[test]
+    fn build_network_dns_handles_skipped_disabled() {
+        use serde_json::json;
+
+        assert_eq!(
+            build_network(&ev_map_from(&[
+                mk_test_ev(
+                    "network.dns.status",
+                    json!("skipped_disabled"),
+                    RedactionLevel::Public
+                ),
+                mk_test_ev(
+                    "network.dns_nameserver_count",
+                    json!(2),
+                    RedactionLevel::Public
+                ),
+            ]))
+            .dns_status
+            .display_text(),
+            "2 nameserver(s) configured (active probe disabled)"
+        );
+        assert_eq!(
+            build_network(&ev_map_from(&[mk_test_ev(
+                "network.dns.status",
+                json!("skipped_disabled"),
+                RedactionLevel::Public
+            )]))
+            .dns_status
+            .display_text(),
+            "Unavailable"
+        );
         assert_eq!(
             build_network(&ev_map_from(&[mk_test_ev(
                 "network.ipv4_route_count",
@@ -2903,6 +2964,55 @@ mod tests {
                 mk_test_ev(
                     "package.limitations",
                     json!(["dpkg-query skipped"]),
+                    RedactionLevel::Public
+                ),
+            ]),
+            "None detected (partial)"
+        );
+    }
+
+    #[test]
+    fn build_packages_marks_missing_or_redacted_keys_partial() {
+        use serde_json::json;
+
+        let check = |evs: &[Evidence]| {
+            build_packages(None, &ev_map_from(evs))
+                .broken_dependency_status
+                .display_text()
+                .to_owned()
+        };
+        assert_eq!(
+            check(&[
+                mk_test_ev(
+                    "package.adapter_supported",
+                    json!(true),
+                    RedactionLevel::Public
+                ),
+                mk_test_ev("package.broken_packages", json!([]), RedactionLevel::Public),
+                mk_test_ev(
+                    "package.unmet_dependencies",
+                    json!([]),
+                    RedactionLevel::Public
+                ),
+            ]),
+            "None detected (partial)"
+        );
+        assert_eq!(
+            check(&[
+                mk_test_ev(
+                    "package.adapter_supported",
+                    json!(true),
+                    RedactionLevel::Public
+                ),
+                mk_test_ev("package.broken_packages", json!([]), RedactionLevel::Public),
+                mk_test_ev(
+                    "package.unmet_dependencies",
+                    json!(["hidden"]),
+                    RedactionLevel::LocalOnly
+                ),
+                mk_test_ev(
+                    "package.interrupted_transactions",
+                    json!(false),
                     RedactionLevel::Public
                 ),
             ]),
