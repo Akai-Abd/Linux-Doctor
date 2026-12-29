@@ -1350,6 +1350,11 @@ fn distro_packaging_and_release_workflow_meet_security_and_honesty_requirements(
         "linux-doctor-agent-${VERSION}-${TARGET}",
         "linux-doctor-desktop-${VERSION}-${TARGET}",
         "\"--filter-platform\", target",
+        "share/linux-doctor/playbooks",
+        "cp -r playbooks/catalog playbooks/schemas \"${DESKTOP_STAGE}/share/linux-doctor/playbooks/\"",
+        "playbooks/trusted-keys.json",
+        "install -m0644 playbooks/trusted-keys.json",
+        "\"${DESKTOP_STAGE}/share/linux-doctor/trusted-keys.json\"",
     ] {
         assert!(
             bundle_script.contains(needle),

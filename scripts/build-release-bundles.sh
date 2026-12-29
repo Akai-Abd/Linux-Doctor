@@ -102,13 +102,22 @@ DESKTOP_NAME="linux-doctor-desktop-${VERSION}-${TARGET}"
 DESKTOP_STAGE="${STAGE_ROOT}/${DESKTOP_NAME}"
 mkdir -p "${DESKTOP_STAGE}/bin" \
          "${DESKTOP_STAGE}/share/linux-doctor/qml" \
-         "${DESKTOP_STAGE}/share/linux-doctor/rules"
+         "${DESKTOP_STAGE}/share/linux-doctor/rules" \
+         "${DESKTOP_STAGE}/share/linux-doctor/playbooks"
 install -m0755 "${BIN_DIR}/linux-doctor-desktop" \
   "${DESKTOP_STAGE}/bin/linux-doctor-desktop"
 cp -r apps/desktop/qml/. "${DESKTOP_STAGE}/share/linux-doctor/qml/"
 normalize_tree_modes "${DESKTOP_STAGE}/share/linux-doctor/qml"
 cp -r rules/catalog rules/schemas "${DESKTOP_STAGE}/share/linux-doctor/rules/"
 normalize_tree_modes "${DESKTOP_STAGE}/share/linux-doctor/rules"
+cp -r playbooks/catalog playbooks/schemas "${DESKTOP_STAGE}/share/linux-doctor/playbooks/"
+normalize_tree_modes "${DESKTOP_STAGE}/share/linux-doctor/playbooks"
+if [[ ! -f playbooks/trusted-keys.json ]]; then
+  echo "ERROR: Expected trust store file not found: playbooks/trusted-keys.json" >&2
+  exit 1
+fi
+install -m0644 playbooks/trusted-keys.json \
+  "${DESKTOP_STAGE}/share/linux-doctor/trusted-keys.json"
 install -m0644 LICENSE README.md "${DESKTOP_STAGE}/"
 tar --sort=name --mtime="@${SOURCE_DATE_EPOCH}" --owner=0 --group=0 --numeric-owner \
   -C "${STAGE_ROOT}" -cf - "${DESKTOP_NAME}" \
