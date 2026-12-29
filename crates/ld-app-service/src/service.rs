@@ -2,8 +2,8 @@
 
 use crate::dto::{
     AppSnapshotDto, CorrelationReportVm, FindingDetailDto, KnowledgeSearchResponseVm,
-    RecommendationsReportVm, RepairApprovalDto, RepairProgressScreenDto, RepairReviewDto,
-    RepairTransactionDto, ReportPreviewDto, ScanRunDto, TrustedKeyDto,
+    RecommendationsReportVm, RepairApprovalDto, RepairPlaybookOptionDto, RepairProgressScreenDto,
+    RepairReviewDto, RepairTransactionDto, ReportPreviewDto, ScanRunDto, TrustedKeyDto,
 };
 use crate::recommendations::build_recommendations;
 use crate::screens::{
@@ -14,7 +14,7 @@ use crate::screens::{
 use crate::state::{
     ApprovalGateResult, AsyncActionState, CancellationHandle, SafeUiError, evaluate_repair_approval,
 };
-use crate::trust::{RepairPathsConfig, load_playbook_by_id, load_trusted_keys};
+use crate::trust::{RepairPathsConfig, load_all_playbooks, load_playbook_by_id, load_trusted_keys};
 use async_trait::async_trait;
 use ld_agent_client::{AgentClient, DbusAgentClient};
 use ld_collectors::network::{DisabledNetworkProbe, detect_proxy_env};
@@ -726,6 +726,37 @@ impl AppService {
                 "ld-app-service",
             ),
         }
+    }
+
+    /// Lists metadata for all declarative playbooks discovered in the configured catalog directory.
+    ///
+    /// Returns an empty vector when the catalog directory is absent so read-only views remain honest.
+    ///
+    /// # Errors
+    ///
+    /// Returns a safe [`SafeUiError`] only if the directory exists but contains invalid or duplicate playbooks.
+    pub fn list_available_playbooks(&self) -> Result<Vec<RepairPlaybookOptionDto>, SafeUiError> {
+        let playbooks = match load_all_playbooks(&self.repair_paths.playbooks_dir) {
+            Ok(items) => items,
+            Err(err) if err.code == ErrorCode::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let registry = build_app_operation_registry();
+        Ok(playbooks
+            .into_iter()
+            .map(|playbook| {
+                let (effective_risk, _, _) = inspect_playbook_risk(&playbook, &registry);
+                RepairPlaybookOptionDto {
+                    id: playbook.id,
+                    version: playbook.version,
+                    title: playbook.title,
+                    description: playbook.description,
+                    risk: crate::labels::risk_display(effective_risk),
+                    requires_reboot: playbook.requires_reboot,
+                    is_signed: playbook.signature.is_some(),
+                }
+            })
+            .collect())
     }
 
     /// Loads a playbook from the configured local catalog and returns a review DTO with honest
@@ -2716,5 +2747,73 @@ mod tests {
             }
             other => panic!("expected trimmed typed confirmation to succeed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn list_available_playbooks_returns_empty_for_missing_dir_and_sorted_metadata_when_present() {
+        let missing_root = ubuntu_fixture("pb-list-missing");
+        let missing_service = AppService::open_in_memory(missing_root.0.clone(), "x86_64")
+            .unwrap()
+            .with_repair_paths(RepairPathsConfig {
+                trust: crate::trust::TrustStoreConfig::default(),
+                playbooks_dir: missing_root.0.join("does-not-exist"),
+            });
+        assert!(
+            missing_service
+                .list_available_playbooks()
+                .unwrap()
+                .is_empty()
+        );
+
+        let present_root = ubuntu_fixture("pb-list-present");
+        let pb_dir = present_root.0.join("playbooks");
+        std::fs::create_dir_all(&pb_dir).unwrap();
+        let pb_b = build_test_playbook(
+            "z.second_playbook",
+            RepairRisk::Low,
+            vec!["ubuntu"],
+            vec![ld_playbooks::PlaybookStep {
+                id: "s1".to_owned(),
+                operation_id: "systemd.user_service.inspect".to_owned(),
+                arguments: json!({ "service_name": "pipewire" }),
+                timeout_seconds: 15,
+                preconditions: Vec::new(),
+                backup: BackupRequirement::None,
+                verify: None,
+                rollback: None,
+            }],
+            None,
+        );
+        let pb_a = build_test_playbook(
+            "a.first_playbook",
+            RepairRisk::Informational,
+            vec!["ubuntu"],
+            vec![ld_playbooks::PlaybookStep {
+                id: "s1".to_owned(),
+                operation_id: "file.backup_config".to_owned(),
+                arguments: json!({ "config_id": "resolved_conf" }),
+                timeout_seconds: 15,
+                preconditions: Vec::new(),
+                backup: BackupRequirement::None,
+                verify: None,
+                rollback: None,
+            }],
+            None,
+        );
+        std::fs::write(pb_dir.join("z.yaml"), pb_b).unwrap();
+        std::fs::write(pb_dir.join("a.yaml"), pb_a).unwrap();
+
+        let service = AppService::open_in_memory(present_root.0.clone(), "x86_64")
+            .unwrap()
+            .with_repair_paths(RepairPathsConfig {
+                trust: crate::trust::TrustStoreConfig::default(),
+                playbooks_dir: pb_dir,
+            });
+        let listed = service.list_available_playbooks().unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "a.first_playbook");
+        assert!(!listed[0].is_signed);
+        assert_eq!(listed[1].id, "z.second_playbook");
+        assert_eq!(listed[1].risk.label, "Low");
     }
 }

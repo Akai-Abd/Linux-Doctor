@@ -129,10 +129,29 @@ ScrollView {
                         border.width: 1
                         radius: page.theme ? page.theme.radiusMd : 8
                     }
-                    contentItem: Label {
-                        text: qsTr("%1 • Findings: %2 • Errors: %3").arg(modelData.status_label || "").arg(modelData.findings_total || 0).arg(modelData.errors_total || 0)
-                        font.pixelSize: 13
-                        color: page.theme ? page.theme.textPrimary : palette.windowText
+                    contentItem: ColumnLayout {
+                        spacing: 2
+                        Label {
+                            text: qsTr("%1 • Collectors: %2/%3 • Findings: %4 • Errors: %5")
+                                .arg(modelData.status_label || "")
+                                .arg(modelData.collectors_completed || 0)
+                                .arg(modelData.collectors_total || 0)
+                                .arg(modelData.findings_total || 0)
+                                .arg(modelData.errors_total || 0)
+                            font.pixelSize: 13
+                            font.bold: true
+                            color: page.theme ? page.theme.textPrimary : palette.windowText
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
+                        Label {
+                            visible: Boolean(modelData.started_at)
+                            text: qsTr("Started: %1").arg(modelData.started_at ? Qt.formatDateTime(new Date(modelData.started_at), "yyyy-MM-dd HH:mm:ss") : "")
+                            font.pixelSize: 12
+                            color: page.theme ? page.theme.textMuted : palette.windowText
+                            wrapMode: Text.WordWrap
+                            Layout.fillWidth: true
+                        }
                     }
                 }
             }

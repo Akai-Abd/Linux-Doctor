@@ -13,17 +13,17 @@ pub mod state;
 mod trust;
 
 pub use dto::{
-    AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CorrelationChainVm, CorrelationReportVm,
-    CorrelationRoleVm, CorrelationStepVm, CpuMemoryScreenDto, DeviceSummaryDto,
-    DiagnosticsScreenDto, EvidenceItemDto, FindingDetailDto, FindingListItemDto,
+    AppSnapshotDto, AudioScreenDto, BlockDeviceSummaryVm, BootKernelScreenDto, CorrelationChainVm,
+    CorrelationReportVm, CorrelationRoleVm, CorrelationStepVm, CpuMemoryScreenDto,
+    DeviceSummaryDto, DiagnosticsScreenDto, EvidenceItemDto, FindingDetailDto, FindingListItemDto,
     GpuDisplayScreenDto, HardwareScreenDto, InstalledKernelVm, KnowledgeSearchResponseVm,
     KnowledgeSearchResultVm, KnowledgeSourceKind, NetworkScreenDto, NotificationDto, OverviewDto,
     PackagesScreenDto, RecommendationBundleVm, RecommendationCompatibility,
     RecommendationTargetKind, RecommendationsReportVm, RecommendedArticleVm, RecommendedGuideVm,
     RecommendedPlaybookVm, RecoveryGuideVm, RepairApprovalDto, RepairHistoryScreenDto,
-    RepairProgressScreenDto, RepairReviewDto, RepairStepDisplayDto, RepairTransactionDto,
-    ReportPreviewDto, ReportsScreenDto, ScanHistoryItemDto, ScanRunDto, ScreenId,
-    SettingsScreenDto, StorageScreenDto, SystemFileCheckVm, TrustedKeyDto,
+    RepairPlaybookOptionDto, RepairProgressScreenDto, RepairReviewDto, RepairStepDisplayDto,
+    RepairTransactionDto, ReportPreviewDto, ReportsScreenDto, ScanHistoryItemDto, ScanRunDto,
+    ScreenId, SettingsScreenDto, StorageScreenDto, SystemFileCheckVm, TrustedKeyDto,
 };
 pub use labels::{
     MetricDisplay, REQUIRED_HIGH_RISK_PHRASE, RiskDisplay, SamplingMode, SeverityDisplay,

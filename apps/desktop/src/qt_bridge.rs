@@ -31,6 +31,86 @@ pub(crate) fn shell_from_snapshot(snapshot: &AppSnapshotDto) -> DesktopShellView
     shell
 }
 
+fn shell_from_snapshot_with_service(
+    service: &AppService,
+    snapshot: &AppSnapshotDto,
+) -> DesktopShellViewModel {
+    let mut shell = shell_from_snapshot(snapshot);
+    shell.available_playbooks = service.list_available_playbooks().unwrap_or_default();
+    shell
+}
+
+fn resolve_reports_dir() -> Result<PathBuf, String> {
+    let cfg = runtime_config()
+        .lock()
+        .map_err(|_| "Desktop bridge configuration lock poisoned.".to_owned())?
+        .clone();
+    let db_path = match cfg.db_path {
+        Some(path) => path,
+        None => default_db_path().map_err(|err| err.message)?,
+    };
+    let parent = db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    Ok(parent.join("reports"))
+}
+
+pub(crate) fn sanitize_report_filename(scan_id: &str) -> Result<String, String> {
+    let trimmed = scan_id.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("Report scan identifier is invalid for file export.".to_owned());
+    }
+    Ok(format!("linux-doctor-report-{trimmed}.json"))
+}
+
+pub(crate) fn write_report_file_atomic(
+    dir: &std::path::Path,
+    filename: &str,
+    payload: &str,
+) -> Result<PathBuf, String> {
+    use std::io::Write as _;
+    std::fs::create_dir_all(dir)
+        .map_err(|_| "Failed to create local reports directory.".to_owned())?;
+    let target = dir.join(filename);
+    let tmp = dir.join(format!(".{filename}.tmp.{}", std::process::id()));
+
+    #[cfg(unix)]
+    let file_result = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+    };
+    #[cfg(not(unix))]
+    let file_result = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp);
+
+    let mut file =
+        file_result.map_err(|_| "Failed to create temporary report export file.".to_owned())?;
+    if file.write_all(payload.as_bytes()).is_err() || file.sync_all().is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err("Failed to write redacted report export file.".to_owned());
+    }
+    drop(file);
+    std::fs::rename(&tmp, &target).map_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+        "Failed to finalize redacted report export file.".to_owned()
+    })?;
+    Ok(target)
+}
+
 #[cxx_qt::bridge]
 mod ffi {
     unsafe extern "C++" {
@@ -87,6 +167,12 @@ mod ffi {
 
         #[qinvokable]
         fn export_report_preview(self: Pin<&mut LinuxDoctorBridge>);
+
+        #[qinvokable]
+        fn save_report_preview(self: Pin<&mut LinuxDoctorBridge>);
+
+        #[qinvokable]
+        fn save_setting(self: Pin<&mut LinuxDoctorBridge>, key: &QString, value_json: &QString);
     }
 
     impl cxx_qt::Threading for LinuxDoctorBridge {}
@@ -740,7 +826,7 @@ async fn run_repair_background(
 
     let snapshot_result = match service.load_snapshot().await {
         Ok(snapshot) => {
-            let shell = shell_from_snapshot(&snapshot);
+            let shell = shell_from_snapshot_with_service(&service, &snapshot);
             serde_json::to_string(&shell)
                 .map(|json| (shell, json))
                 .map_err(|_| "Failed to serialize updated desktop snapshot.".to_owned())
@@ -781,7 +867,7 @@ impl ffi::LinuxDoctorBridge {
             };
             match service.load_snapshot().await {
                 Ok(snapshot) => {
-                    let shell = shell_from_snapshot(&snapshot);
+                    let shell = shell_from_snapshot_with_service(&service, &snapshot);
                     let Ok(json) = serde_json::to_string(&shell) else {
                         queue_error_if_latest(
                             &qt_thread,
@@ -981,7 +1067,7 @@ impl ffi::LinuxDoctorBridge {
             {
                 AsyncActionState::Success { data } => match service.load_snapshot().await {
                     Ok(snapshot) => {
-                        let shell = shell_from_snapshot(&snapshot);
+                        let shell = shell_from_snapshot_with_service(&service, &snapshot);
                         let Ok(json) = serde_json::to_string(&shell) else {
                             queue_scan_failure(
                                 &qt_thread,
@@ -1360,6 +1446,192 @@ impl ffi::LinuxDoctorBridge {
         });
         if !spawned {
             let msg = QString::from("Failed to dispatch report preview to background worker.");
+            self.as_mut().set_status_message(msg.clone());
+            self.as_mut().error_occurred(msg);
+        }
+    }
+
+    /// Generates and atomically saves a redacted report preview JSON file under the local reports directory.
+    pub fn save_report_preview(mut self: Pin<&mut Self>) {
+        let req_id = self.rust().requests.begin_report();
+        self.as_mut()
+            .set_status_message(QString::from("Saving redacted report preview…"));
+        let qt_thread = self.qt_thread();
+        let spawned = spawn_background(async move {
+            let service = match open_bridge_service() {
+                Ok(svc) => svc,
+                Err(msg) => {
+                    queue_error_if_latest(
+                        &qt_thread,
+                        req_id,
+                        RequestCounters::is_latest_report,
+                        msg,
+                    );
+                    return;
+                }
+            };
+            let reports_dir = match resolve_reports_dir() {
+                Ok(dir) => dir,
+                Err(msg) => {
+                    queue_error_if_latest(
+                        &qt_thread,
+                        req_id,
+                        RequestCounters::is_latest_report,
+                        msg,
+                    );
+                    return;
+                }
+            };
+            match service.build_report_preview(None).await {
+                Ok(preview) => {
+                    let filename = match sanitize_report_filename(&preview.scan_id) {
+                        Ok(name) => name,
+                        Err(msg) => {
+                            queue_error_if_latest(
+                                &qt_thread,
+                                req_id,
+                                RequestCounters::is_latest_report,
+                                msg,
+                            );
+                            return;
+                        }
+                    };
+                    let Ok(compact_json) = serde_json::to_string(&preview) else {
+                        queue_error_if_latest(
+                            &qt_thread,
+                            req_id,
+                            RequestCounters::is_latest_report,
+                            "Failed to serialize redacted report preview.".to_owned(),
+                        );
+                        return;
+                    };
+                    let Ok(pretty_json) = serde_json::to_string_pretty(&preview) else {
+                        queue_error_if_latest(
+                            &qt_thread,
+                            req_id,
+                            RequestCounters::is_latest_report,
+                            "Failed to format redacted report preview.".to_owned(),
+                        );
+                        return;
+                    };
+                    match write_report_file_atomic(&reports_dir, &filename, &pretty_json) {
+                        Ok(path) => {
+                            let saved_label = path.display().to_string();
+                            let _ = qt_thread.queue(move |mut qobject| {
+                                if !qobject.rust().requests.is_latest_report(req_id) {
+                                    return;
+                                }
+                                qobject
+                                    .as_mut()
+                                    .set_report_preview_json(QString::from(compact_json.as_str()));
+                                qobject.as_mut().set_status_message(QString::from(
+                                    format!("Saved redacted report to {saved_label}").as_str(),
+                                ));
+                            });
+                        }
+                        Err(msg) => queue_error_if_latest(
+                            &qt_thread,
+                            req_id,
+                            RequestCounters::is_latest_report,
+                            msg,
+                        ),
+                    }
+                }
+                Err(err) => queue_error_if_latest(
+                    &qt_thread,
+                    req_id,
+                    RequestCounters::is_latest_report,
+                    format_safe_error(&err),
+                ),
+            }
+        });
+        if !spawned {
+            let msg = QString::from("Failed to dispatch report save to background worker.");
+            self.as_mut().set_status_message(msg.clone());
+            self.as_mut().error_occurred(msg);
+        }
+    }
+
+    /// Validates and persists an application setting, then refreshes the snapshot on success.
+    pub fn save_setting(mut self: Pin<&mut Self>, key: &QString, value_json: &QString) {
+        if self.rust().is_repairing {
+            self.as_mut().set_status_message(QString::from(
+                "Cannot change settings while a repair is running.",
+            ));
+            return;
+        }
+        let key_str = key.to_string().trim().to_owned();
+        let raw_val = value_json.to_string();
+        let Ok(parsed_val) = serde_json::from_str::<serde_json::Value>(&raw_val) else {
+            let msg = QString::from("Invalid setting value format.");
+            self.as_mut().set_status_message(msg.clone());
+            self.as_mut().error_occurred(msg);
+            return;
+        };
+
+        let req_id = self.rust().requests.begin_snapshot();
+        self.as_mut()
+            .set_status_message(QString::from("Saving setting…"));
+        let qt_thread = self.qt_thread();
+        let spawned = spawn_background(async move {
+            let service = match open_bridge_service() {
+                Ok(svc) => svc,
+                Err(msg) => {
+                    queue_error_if_latest(
+                        &qt_thread,
+                        req_id,
+                        RequestCounters::is_latest_snapshot,
+                        msg,
+                    );
+                    return;
+                }
+            };
+            if let Err(err) = service.save_setting(&key_str, parsed_val).await {
+                queue_error_if_latest(
+                    &qt_thread,
+                    req_id,
+                    RequestCounters::is_latest_snapshot,
+                    format_safe_error(&err),
+                );
+                return;
+            }
+            match service.load_snapshot().await {
+                Ok(snapshot) => {
+                    let shell = shell_from_snapshot_with_service(&service, &snapshot);
+                    let Ok(json) = serde_json::to_string(&shell) else {
+                        queue_error_if_latest(
+                            &qt_thread,
+                            req_id,
+                            RequestCounters::is_latest_snapshot,
+                            "Setting saved, but failed to serialize refreshed snapshot.".to_owned(),
+                        );
+                        return;
+                    };
+                    let _ = qt_thread.queue(move |mut qobject| {
+                        if !qobject.rust().requests.is_latest_snapshot(req_id)
+                            || qobject.rust().is_repairing
+                        {
+                            return;
+                        }
+                        qobject.as_mut().rust_mut().cached_shell = Some(shell);
+                        qobject
+                            .as_mut()
+                            .set_shell_json(QString::from(json.as_str()));
+                        qobject
+                            .as_mut()
+                            .set_status_message(QString::from("Setting saved."));
+                    });
+                }
+                Err(err) => queue_error_if_latest(
+                    &qt_thread,
+                    req_id,
+                    RequestCounters::is_latest_snapshot,
+                    format_safe_error(&err),
+                ),
+            }
+        });
+        if !spawned {
+            let msg = QString::from("Failed to dispatch setting update to background worker.");
             self.as_mut().set_status_message(msg.clone());
             self.as_mut().error_occurred(msg);
         }
@@ -2068,5 +2340,35 @@ mod tests {
             update.error_message.as_deref(),
             Some("Snapshot unavailable")
         );
+    }
+
+    #[test]
+    fn sanitize_report_filename_and_atomic_write_are_safe() {
+        assert_eq!(
+            sanitize_report_filename("1de6527f-90d7-49bf-95cf-6ab445f49d09").unwrap(),
+            "linux-doctor-report-1de6527f-90d7-49bf-95cf-6ab445f49d09.json"
+        );
+        for bad in ["", "   ", "../evil", "a/b", "id with spaces", "id;rm"] {
+            assert!(
+                sanitize_report_filename(bad).is_err(),
+                "expected invalid scan_id '{bad}' to be rejected"
+            );
+        }
+
+        let dir = TempRoot::new();
+        let reports_dir = dir.0.join("reports");
+        let saved = write_report_file_atomic(
+            &reports_dir,
+            "linux-doctor-report-test-1.json",
+            "{\"ok\":true}",
+        )
+        .expect("atomic report write should succeed");
+        assert_eq!(fs::read_to_string(&saved).unwrap(), "{\"ok\":true}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&saved).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

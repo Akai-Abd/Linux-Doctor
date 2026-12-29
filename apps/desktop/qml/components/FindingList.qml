@@ -28,6 +28,7 @@ ColumnLayout {
             padding: 12
             activeFocusOnTab: true
             Keys.onReturnPressed: listRoot.findingClicked(modelData.id)
+            Keys.onSpacePressed: listRoot.findingClicked(modelData.id)
 
             background: Rectangle {
                 color: listRoot.theme ? listRoot.theme.bgCard : palette.base

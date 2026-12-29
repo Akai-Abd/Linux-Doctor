@@ -59,6 +59,7 @@ ScrollView {
         }
 
         Button {
+            id: scanBtn
             text: page.isScanning ? qsTr("Scan running…") : qsTr("Run diagnostic scan")
             enabled: !page.isScanning
             activeFocusOnTab: true
@@ -68,15 +69,17 @@ ScrollView {
             onClicked: page.runScanClicked()
             background: Rectangle {
                 radius: page.theme ? page.theme.radiusSm : 6
-                color: parent.enabled
-                    ? (parent.hovered ? (page.theme ? page.theme.accentHover : palette.highlight) : (page.theme ? page.theme.accent : palette.highlight))
+                color: scanBtn.enabled
+                    ? (scanBtn.hovered ? (page.theme ? page.theme.accentHover : palette.highlight) : (page.theme ? page.theme.accent : palette.highlight))
                     : (page.theme ? page.theme.bgSubtle : palette.mid)
+                border.color: scanBtn.visualFocus ? (page.theme ? page.theme.accentCyan : palette.highlight) : "transparent"
+                border.width: scanBtn.visualFocus ? 2 : 0
             }
             contentItem: Label {
-                text: parent.text
+                text: scanBtn.text
                 font.pixelSize: 13
                 font.weight: Font.DemiBold
-                color: parent.enabled
+                color: scanBtn.enabled
                     ? (page.theme ? page.theme.accentText : palette.highlightedText)
                     : (page.theme ? page.theme.textMuted : palette.windowText)
                 horizontalAlignment: Text.AlignHCenter

@@ -455,14 +455,11 @@ pub(crate) fn validate_playbook_id(playbook_id: &str) -> Result<&str, SafeUiErro
     Ok(playbook_id)
 }
 
-/// Scans `dir` for regular `.yaml` playbook files and returns the unique match for `playbook_id`.
+/// Scans `dir` for regular `.yaml` playbook files and returns all parsed playbooks sorted by ID.
 ///
-/// Symlinks are ignored and never followed. Missing directories or missing matches return
-/// [`ErrorCode::NotFound`]. Invalid IDs, duplicate IDs, oversized files, or malformed YAML return
-/// [`ErrorCode::PlaybookInvalid`].
-pub(crate) fn load_playbook_by_id(dir: &Path, playbook_id: &str) -> Result<Playbook, SafeUiError> {
-    let target_id = validate_playbook_id(playbook_id)?;
-
+/// Symlinks are ignored and never followed. Missing directories return [`ErrorCode::NotFound`].
+/// Duplicate IDs, oversized files, or malformed YAML return [`ErrorCode::PlaybookInvalid`].
+pub(crate) fn load_all_playbooks(dir: &Path) -> Result<Vec<Playbook>, SafeUiError> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
@@ -498,7 +495,7 @@ pub(crate) fn load_playbook_by_id(dir: &Path, playbook_id: &str) -> Result<Playb
     }
 
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-    let mut matched: Option<Playbook> = None;
+    let mut playbooks = Vec::new();
 
     for path in yaml_paths {
         let sym_meta = fs::symlink_metadata(&path)
@@ -516,20 +513,33 @@ pub(crate) fn load_playbook_by_id(dir: &Path, playbook_id: &str) -> Result<Playb
                 "Duplicate playbook identifier found in local catalog.",
             ));
         }
-        if playbook.id == target_id {
-            matched = Some(playbook);
-        }
+        playbooks.push(playbook);
     }
 
-    matched.ok_or_else(|| {
-        SafeUiError::new(
-            ErrorCode::NotFound,
-            "Requested playbook was not found in the local catalog.",
-            false,
-            None::<&str>,
-            CORRELATION_ID,
-        )
-    })
+    playbooks.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(playbooks)
+}
+
+/// Scans `dir` for regular `.yaml` playbook files and returns the unique match for `playbook_id`.
+///
+/// Symlinks are ignored and never followed. Missing directories or missing matches return
+/// [`ErrorCode::NotFound`]. Invalid IDs, duplicate IDs, oversized files, or malformed YAML return
+/// [`ErrorCode::PlaybookInvalid`].
+pub(crate) fn load_playbook_by_id(dir: &Path, playbook_id: &str) -> Result<Playbook, SafeUiError> {
+    let target_id = validate_playbook_id(playbook_id)?;
+    let playbooks = load_all_playbooks(dir)?;
+    playbooks
+        .into_iter()
+        .find(|playbook| playbook.id == target_id)
+        .ok_or_else(|| {
+            SafeUiError::new(
+                ErrorCode::NotFound,
+                "Requested playbook was not found in the local catalog.",
+                false,
+                None::<&str>,
+                CORRELATION_ID,
+            )
+        })
 }
 
 fn playbook_invalid(message: impl Into<String>) -> SafeUiError {

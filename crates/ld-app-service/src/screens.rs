@@ -1,9 +1,9 @@
 //! Screen DTO builders translating domain/storage records into presentation DTOs.
 
 use crate::dto::{
-    AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CorrelationChainVm, CorrelationReportVm,
-    CorrelationRoleVm, CorrelationStepVm, CpuMemoryScreenDto, DeviceSummaryDto,
-    DiagnosticsScreenDto, EvidenceItemDto, FindingDetailDto, FindingListItemDto,
+    AppSnapshotDto, AudioScreenDto, BlockDeviceSummaryVm, BootKernelScreenDto, CorrelationChainVm,
+    CorrelationReportVm, CorrelationRoleVm, CorrelationStepVm, CpuMemoryScreenDto,
+    DeviceSummaryDto, DiagnosticsScreenDto, EvidenceItemDto, FindingDetailDto, FindingListItemDto,
     GpuDisplayScreenDto, HardwareScreenDto, InstalledKernelVm, NetworkScreenDto, NotificationDto,
     OverviewDto, PackagesScreenDto, RecoveryGuideVm, RepairHistoryScreenDto,
     RepairProgressScreenDto, RepairReviewDto, RepairStepDisplayDto, RepairTransactionDto,
@@ -864,8 +864,80 @@ fn build_storage(ev_by_key: &HashMap<&str, &Evidence>) -> StorageScreenDto {
             "Filesystem capacity charting requires a dedicated statvfs collector.",
         ),
         smart_status: map_smart_status(ev_by_key),
+        block_devices: parse_block_devices(ev_by_key),
+        partitions: ev_string_vec(ev_by_key, "storage.partitions"),
+        complex_layouts_summary: format_complex_layouts(ev_by_key),
+        io_error_summary: format_io_error_indicators(ev_by_key),
         safety_notice: "Storage checks are read-only by default; destructive operations remain isolated behind explicit recovery workflows.".to_owned(),
     }
+}
+
+fn parse_block_devices(ev_by_key: &HashMap<&str, &Evidence>) -> Vec<BlockDeviceSummaryVm> {
+    let Some(items) =
+        ev_public_value(ev_by_key, "storage.block_devices").and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let name = item.get("name")?.as_str()?;
+            Some(BlockDeviceSummaryVm {
+                name: redact_text(name).0,
+                model: json_redacted_str(item, "model"),
+                size_bytes: item.get("size_bytes").and_then(serde_json::Value::as_u64),
+                removable: item
+                    .get("removable")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                rotational: item
+                    .get("rotational")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+                read_only: item
+                    .get("read_only")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+fn format_complex_layouts(ev_by_key: &HashMap<&str, &Evidence>) -> Option<String> {
+    let obj = ev_public_value(ev_by_key, "storage.complex_layouts")?.as_object()?;
+    let yes_no = |key: &str| -> &'static str {
+        match obj.get(key).and_then(serde_json::Value::as_bool) {
+            Some(true) => "Yes",
+            Some(false) => "No",
+            None => "Unknown",
+        }
+    };
+    Some(format!(
+        "LVM: {} • RAID: {} • Btrfs: {} • LUKS: {}",
+        yes_no("lvm_detected"),
+        yes_no("raid_detected"),
+        yes_no("btrfs_detected"),
+        yes_no("luks_detected"),
+    ))
+}
+
+fn format_io_error_indicators(ev_by_key: &HashMap<&str, &Evidence>) -> Option<String> {
+    let obj = ev_public_value(ev_by_key, "storage.io_error_indicators")?.as_object()?;
+    let io_errs = obj
+        .get("kernel_io_error_count")
+        .and_then(serde_json::Value::as_u64)
+        .map_or_else(|| "unavailable".to_owned(), |n| n.to_string());
+    let degraded = obj
+        .get("raid_degraded_arrays")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, Vec::len);
+    let ro_count = obj
+        .get("readonly_mount_count")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    Some(format!(
+        "Kernel I/O errors: {io_errs} • Degraded RAID arrays: {degraded} • Read-only mounts: {ro_count}"
+    ))
 }
 
 fn map_smart_status(ev_by_key: &HashMap<&str, &Evidence>) -> MetricDisplay {
@@ -3089,5 +3161,93 @@ mod tests {
             .display_text(),
             "Unavailable"
         );
+    }
+
+    #[test]
+    fn build_storage_projects_public_inventory_and_excludes_non_public_records() {
+        use serde_json::json;
+
+        let storage = build_storage(&ev_map_from(&[
+            mk_test_ev(
+                "storage.block_devices",
+                json!([{
+                    "name": "sda",
+                    "model": "SSD /home/alice",
+                    "size_bytes": 500_107_862_016_u64,
+                    "removable": false,
+                    "rotational": false,
+                    "read_only": false
+                }]),
+                RedactionLevel::Public,
+            ),
+            mk_test_ev(
+                "storage.partitions",
+                json!(["sda1", "sda2"]),
+                RedactionLevel::Public,
+            ),
+            mk_test_ev(
+                "storage.complex_layouts",
+                json!({
+                    "lvm_detected": true,
+                    "raid_detected": false,
+                    "btrfs_detected": false,
+                    "luks_detected": true
+                }),
+                RedactionLevel::Public,
+            ),
+            mk_test_ev(
+                "storage.io_error_indicators",
+                json!({
+                    "kernel_io_error_count": 2,
+                    "raid_degraded_arrays": ["md0"],
+                    "readonly_mount_count": 1
+                }),
+                RedactionLevel::Public,
+            ),
+        ]));
+        assert_eq!(storage.block_devices.len(), 1);
+        assert_eq!(storage.block_devices[0].name, "sda");
+        assert!(
+            storage.block_devices[0]
+                .model
+                .as_deref()
+                .is_some_and(|m| !m.contains("/home/alice"))
+        );
+        assert_eq!(storage.partitions, vec!["sda1", "sda2"]);
+        assert_eq!(
+            storage.complex_layouts_summary.as_deref(),
+            Some("LVM: Yes • RAID: No • Btrfs: No • LUKS: Yes")
+        );
+        assert_eq!(
+            storage.io_error_summary.as_deref(),
+            Some("Kernel I/O errors: 2 • Degraded RAID arrays: 1 • Read-only mounts: 1")
+        );
+
+        let hidden = build_storage(&ev_map_from(&[
+            mk_test_ev(
+                "storage.block_devices",
+                json!([{"name": "sdb"}]),
+                RedactionLevel::LocalOnly,
+            ),
+            mk_test_ev(
+                "storage.partitions",
+                json!(["sdb1"]),
+                RedactionLevel::Sensitive,
+            ),
+            mk_test_ev(
+                "storage.complex_layouts",
+                json!({"lvm_detected": true}),
+                RedactionLevel::LocalOnly,
+            ),
+            mk_test_ev(
+                "storage.io_error_indicators",
+                json!({"kernel_io_error_count": 9}),
+                RedactionLevel::Sensitive,
+            ),
+        ]));
+        assert!(hidden.block_devices.is_empty());
+        assert!(hidden.partitions.is_empty());
+        assert!(hidden.complex_layouts_summary.is_none());
+        assert!(hidden.io_error_summary.is_none());
     }
 }

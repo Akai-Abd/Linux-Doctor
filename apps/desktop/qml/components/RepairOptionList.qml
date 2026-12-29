@@ -54,6 +54,7 @@ ColumnLayout {
                         Layout.fillWidth: true
                     }
                     Button {
+                        id: reviewBtn
                         text: qsTr("Review repair plan")
                         activeFocusOnTab: true
                         leftPadding: 14
@@ -61,12 +62,14 @@ ColumnLayout {
                         onClicked: options.reviewRequested(String(modelData))
                         background: Rectangle {
                             radius: options.theme ? options.theme.radiusSm : 6
-                            color: parent.hovered
+                            color: reviewBtn.hovered
                                 ? (options.theme ? options.theme.accentHover : palette.highlight)
                                 : (options.theme ? options.theme.accent : palette.highlight)
+                            border.color: reviewBtn.visualFocus ? (options.theme ? options.theme.accentCyan : palette.highlight) : "transparent"
+                            border.width: reviewBtn.visualFocus ? 2 : 0
                         }
                         contentItem: Label {
-                            text: parent.text
+                            text: reviewBtn.text
                             font.pixelSize: 12
                             font.weight: Font.DemiBold
                             color: options.theme ? options.theme.accentText : palette.highlightedText

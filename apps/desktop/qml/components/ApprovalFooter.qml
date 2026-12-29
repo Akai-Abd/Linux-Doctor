@@ -13,6 +13,7 @@ Frame {
     property string requiredPhrase: ""
     property bool requiresSeparateStep: true
     property bool canExecute: false
+    property bool isRepairing: false
     property bool acknowledged: false
     property string typedPhrase: ""
     signal approvalSubmitted(bool acknowledged, string typedPhrase)
@@ -27,7 +28,7 @@ Frame {
 
     readonly property bool needsPhrase: requiresTypedConfirmation || requiredPhrase !== ""
     readonly property bool phraseSatisfied: !needsPhrase || (requiredPhrase !== "" && typedPhrase.trim() === requiredPhrase)
-    readonly property bool canApprove: canExecute && (!requiresSeparateStep || acknowledged) && phraseSatisfied
+    readonly property bool canApprove: canExecute && !isRepairing && (!requiresSeparateStep || acknowledged) && phraseSatisfied
 
     function resetConfirmation() {
         acknowledged = false
@@ -113,7 +114,7 @@ Frame {
         }
 
         Button {
-            text: qsTr("Submit plan for authorization")
+            text: footer.isRepairing ? qsTr("Repair running…") : qsTr("Submit plan for authorization")
             enabled: footer.canApprove
             activeFocusOnTab: true
             onClicked: footer.approvalSubmitted(footer.acknowledged, footer.typedPhrase)

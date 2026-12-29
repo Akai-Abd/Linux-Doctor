@@ -9,7 +9,9 @@ ScrollView {
     property var viewModel: ({})
     property var reportPreview: ({})
     readonly property bool hasPreview: Boolean(page.reportPreview && page.reportPreview.scan_id)
+    property string copyFeedback: ""
     signal exportClicked()
+    signal saveReportFileClicked()
 
     Accessible.role: Accessible.Pane
     Accessible.name: qsTr("Reports")
@@ -57,30 +59,46 @@ ScrollView {
         RowLayout {
             spacing: 12
             Button {
+                id: exportBtn
                 text: qsTr("Export redacted preview")
                 activeFocusOnTab: true
                 enabled: Boolean(page.viewModel.preview)
                 implicitHeight: 36
                 leftPadding: 16
                 rightPadding: 16
-                onClicked: page.exportClicked()
+                onClicked: {
+                    page.copyFeedback = ""
+                    page.exportClicked()
+                }
                 background: Rectangle {
                     radius: page.theme ? page.theme.radiusSm : 6
-                    color: parent.enabled
-                        ? (parent.hovered ? (page.theme ? page.theme.accentHover : palette.highlight) : (page.theme ? page.theme.accent : palette.highlight))
+                    color: exportBtn.enabled
+                        ? (exportBtn.hovered ? (page.theme ? page.theme.accentHover : palette.highlight) : (page.theme ? page.theme.accent : palette.highlight))
                         : (page.theme ? page.theme.bgSubtle : palette.mid)
+                    border.color: exportBtn.visualFocus ? (page.theme ? page.theme.accentCyan : palette.highlight) : "transparent"
+                    border.width: exportBtn.visualFocus ? 2 : 0
                 }
                 contentItem: Label {
-                    text: parent.text
+                    text: exportBtn.text
                     font.pixelSize: 13
                     font.weight: Font.DemiBold
-                    color: parent.enabled
+                    color: exportBtn.enabled
                         ? (page.theme ? page.theme.accentText : palette.highlightedText)
                         : (page.theme ? page.theme.textMuted : palette.windowText)
                     horizontalAlignment: Text.AlignHCenter
                     verticalAlignment: Text.AlignVCenter
                 }
                 Accessible.name: qsTr("Export redacted diagnostic report preview")
+            }
+            Button {
+                text: qsTr("Save JSON file")
+                activeFocusOnTab: true
+                enabled: Boolean(page.viewModel.preview)
+                implicitHeight: 36
+                leftPadding: 14
+                rightPadding: 14
+                onClicked: page.saveReportFileClicked()
+                Accessible.name: qsTr("Save redacted report preview to local JSON file")
             }
             Label {
                 visible: !Boolean(page.viewModel.preview)
@@ -133,16 +151,37 @@ ScrollView {
             contentItem: ColumnLayout {
                 spacing: 10
 
-                Label {
-                    text: qsTr("Scan %1 • Findings: %2 • Evidence: %3")
-                        .arg(page.reportPreview.scan_id || "")
-                        .arg((page.reportPreview.findings_json || []).length)
-                        .arg((page.reportPreview.evidence_json || []).length)
-                    wrapMode: Text.WordWrap
+                RowLayout {
                     Layout.fillWidth: true
-                    font.bold: true
-                    font.pixelSize: 13
-                    color: page.theme ? page.theme.textPrimary : palette.windowText
+                    spacing: 10
+                    Label {
+                        text: qsTr("Scan %1 • Findings: %2 • Evidence: %3")
+                            .arg(page.reportPreview.scan_id || "")
+                            .arg((page.reportPreview.findings_json || []).length)
+                            .arg((page.reportPreview.evidence_json || []).length)
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                        font.bold: true
+                        font.pixelSize: 13
+                        color: page.theme ? page.theme.textPrimary : palette.windowText
+                    }
+                    Label {
+                        visible: page.copyFeedback !== ""
+                        text: page.copyFeedback
+                        font.pixelSize: 12
+                        color: page.theme ? page.theme.successText : palette.windowText
+                    }
+                    Button {
+                        text: qsTr("Copy JSON")
+                        activeFocusOnTab: true
+                        onClicked: {
+                            previewTextArea.selectAll()
+                            previewTextArea.copy()
+                            previewTextArea.deselect()
+                            page.copyFeedback = qsTr("Copied to clipboard")
+                        }
+                        Accessible.name: qsTr("Copy redacted report JSON to clipboard")
+                    }
                 }
 
                 ScrollView {
@@ -152,6 +191,7 @@ ScrollView {
                     clip: true
 
                     TextArea {
+                        id: previewTextArea
                         readOnly: true
                         selectByMouse: true
                         padding: 10

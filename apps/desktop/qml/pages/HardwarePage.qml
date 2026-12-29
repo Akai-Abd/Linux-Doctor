@@ -64,11 +64,21 @@ ScrollView {
                 }
                 contentItem: ColumnLayout {
                     spacing: 10
-                    Label {
-                        text: modelData.class_label || qsTr("Device")
-                        font.bold: true
-                        font.pixelSize: 14
-                        color: page.theme ? page.theme.textPrimary : palette.windowText
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Label {
+                            text: modelData.class_label || qsTr("Device")
+                            font.bold: true
+                            font.pixelSize: 14
+                            color: page.theme ? page.theme.textPrimary : palette.windowText
+                            Layout.fillWidth: true
+                        }
+                        Label {
+                            visible: Boolean(modelData.source_freshness)
+                            text: modelData.source_freshness || ""
+                            font.pixelSize: 11
+                            color: page.theme ? page.theme.textMuted : palette.windowText
+                        }
                     }
                     GridLayout {
                         Layout.fillWidth: true

@@ -17,6 +17,7 @@ RowLayout {
     Accessible.description: qsTr("Start or cancel a read-only diagnostic scan")
 
     Button {
+        id: startBtn
         text: controls.isScanning ? qsTr("Scan running…") : qsTr("Run diagnostic scan")
         enabled: !controls.isScanning && controls.canStart
         activeFocusOnTab: true
@@ -26,15 +27,17 @@ RowLayout {
         onClicked: controls.startRequested()
         background: Rectangle {
             radius: controls.theme ? controls.theme.radiusSm : 6
-            color: parent.enabled
-                ? (parent.hovered ? (controls.theme ? controls.theme.accentHover : palette.highlight) : (controls.theme ? controls.theme.accent : palette.highlight))
+            color: startBtn.enabled
+                ? (startBtn.hovered ? (controls.theme ? controls.theme.accentHover : palette.highlight) : (controls.theme ? controls.theme.accent : palette.highlight))
                 : (controls.theme ? controls.theme.bgSubtle : palette.mid)
+            border.color: startBtn.visualFocus ? (controls.theme ? controls.theme.accentCyan : palette.highlight) : "transparent"
+            border.width: startBtn.visualFocus ? 2 : 0
         }
         contentItem: Label {
-            text: parent.text
+            text: startBtn.text
             font.pixelSize: 13
             font.weight: Font.DemiBold
-            color: parent.enabled
+            color: startBtn.enabled
                 ? (controls.theme ? controls.theme.accentText : palette.highlightedText)
                 : (controls.theme ? controls.theme.textMuted : palette.windowText)
             horizontalAlignment: Text.AlignHCenter

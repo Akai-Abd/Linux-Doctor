@@ -327,6 +327,42 @@ pub struct AudioScreenDto {
     pub test_guidance: String,
 }
 
+/// Summary view model for a discovered physical block device (`TDD §6.2`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockDeviceSummaryVm {
+    /// Kernel device name (for example, `"sda"` or `"nvme0n1"`).
+    pub name: String,
+    /// Redacted device model string, if exposed.
+    pub model: Option<String>,
+    /// Reported size in bytes, if exposed.
+    pub size_bytes: Option<u64>,
+    /// Whether the device is marked removable.
+    pub removable: bool,
+    /// Whether the device is rotational (HDD vs SSD/NVMe).
+    pub rotational: bool,
+    /// Whether the device is marked read-only.
+    pub read_only: bool,
+}
+
+/// Summary DTO for a locally discovered repair playbook selectable in `Repair review`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairPlaybookOptionDto {
+    /// Stable playbook identifier.
+    pub id: String,
+    /// Semantic version string.
+    pub version: String,
+    /// Human-readable playbook title.
+    pub title: String,
+    /// Concise playbook description.
+    pub description: String,
+    /// Non-color-only risk presentation metadata.
+    pub risk: RiskDisplay,
+    /// Whether reboot is required after verification.
+    pub requires_reboot: bool,
+    /// Whether the playbook carries a signature block.
+    pub is_signed: bool,
+}
+
 /// Storage screen DTO (`TDD §6.2`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageScreenDto {
@@ -338,6 +374,18 @@ pub struct StorageScreenDto {
     pub capacity_status: MetricDisplay,
     /// SMART health metric.
     pub smart_status: MetricDisplay,
+    /// Physical block devices discovered read-only from sysfs/lsblk.
+    #[serde(default)]
+    pub block_devices: Vec<BlockDeviceSummaryVm>,
+    /// Discovered partition device names.
+    #[serde(default)]
+    pub partitions: Vec<String>,
+    /// Summary of complex storage layouts (LVM, RAID, Btrfs, LUKS).
+    #[serde(default)]
+    pub complex_layouts_summary: Option<String>,
+    /// Summary of storage I/O error indicators.
+    #[serde(default)]
+    pub io_error_summary: Option<String>,
     /// Explicit safety notice for read-only default.
     pub safety_notice: String,
 }

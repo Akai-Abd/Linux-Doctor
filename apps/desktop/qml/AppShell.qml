@@ -25,6 +25,8 @@ FocusScope {
     signal runScanRequested(var categories)
     signal cancelScanRequested()
     signal exportReportRequested()
+    signal saveReportRequested()
+    signal saveSettingRequested(string key, string valueJson)
     signal dismissErrorRequested()
     signal clearSearchResultsRequested()
 
@@ -48,7 +50,13 @@ FocusScope {
     Accessible.name: qsTr("Application shell")
     Accessible.description: qsTr("Main navigation, header toolbar, and active diagnostic screen")
 
-    Keys.onEscapePressed: if (shell.isScanning) shell.cancelScanRequested()
+    Keys.onEscapePressed: {
+        if (shell.searchQuery.trim() !== "") {
+            shell.searchQuery = ""
+        } else if (shell.isScanning) {
+            shell.cancelScanRequested()
+        }
+    }
 
     function componentForId(pageId) {
         switch (pageId) {
@@ -179,7 +187,6 @@ FocusScope {
                         activeFocusOnTab: true
                         onClicked: {
                             shell.searchQuery = ""
-                            shell.clearSearchResultsRequested()
                         }
                         Accessible.name: qsTr("Clear search results")
                     }
@@ -220,15 +227,41 @@ FocusScope {
                             ColumnLayout {
                                 id: resultItem
                                 required property var modelData
+                                property bool expanded: false
                                 Layout.fillWidth: true
                                 spacing: 2
 
-                                Label {
-                                    text: resultItem.modelData.title || qsTr("Untitled entry")
-                                    font.bold: true
-                                    color: uiTheme.textPrimary
-                                    wrapMode: Text.WordWrap
+                                RowLayout {
                                     Layout.fillWidth: true
+                                    spacing: 8
+
+                                    Label {
+                                        text: resultItem.modelData.title || qsTr("Untitled entry")
+                                        font.bold: true
+                                        color: uiTheme.textPrimary
+                                        wrapMode: Text.WordWrap
+                                        Layout.fillWidth: true
+                                    }
+
+                                    Button {
+                                        visible: resultItem.modelData.source === "local_finding"
+                                        text: qsTr("Inspect")
+                                        activeFocusOnTab: true
+                                        onClicked: {
+                                            var fid = String(resultItem.modelData.id || "")
+                                            shell.searchQuery = ""
+                                            shell.findingSelected(fid)
+                                        }
+                                        Accessible.name: qsTr("Inspect finding %1").arg(resultItem.modelData.title || "")
+                                    }
+
+                                    Button {
+                                        visible: resultItem.modelData.source !== "local_finding" && Boolean(resultItem.modelData.body_or_steps)
+                                        text: resultItem.expanded ? qsTr("Hide details") : qsTr("Show details")
+                                        activeFocusOnTab: true
+                                        onClicked: resultItem.expanded = !resultItem.expanded
+                                        Accessible.name: resultItem.expanded ? qsTr("Hide details") : qsTr("Show details")
+                                    }
                                 }
 
                                 Label {
@@ -246,6 +279,24 @@ FocusScope {
                                     visible: Boolean(resultItem.modelData.summary)
                                     text: resultItem.modelData.summary || ""
                                     color: uiTheme.textPrimary
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+
+                                Label {
+                                    visible: resultItem.expanded && Boolean(resultItem.modelData.body_or_steps)
+                                    text: resultItem.modelData.body_or_steps || ""
+                                    font.pixelSize: 12
+                                    color: uiTheme.textPrimary
+                                    wrapMode: Text.WordWrap
+                                    Layout.fillWidth: true
+                                }
+
+                                Label {
+                                    visible: resultItem.expanded && Boolean(resultItem.modelData.distro_notes)
+                                    text: qsTr("Notes: %1").arg(resultItem.modelData.distro_notes || "")
+                                    font.pixelSize: 12
+                                    color: uiTheme.textMuted
                                     wrapMode: Text.WordWrap
                                     Layout.fillWidth: true
                                 }
@@ -389,7 +440,12 @@ FocusScope {
         FindingDetailPage {
             theme: uiTheme
             viewModel: shell.shellViewModel.finding_detail || ({})
+            allFindings: (shell.shellViewModel.overview && Array.isArray(shell.shellViewModel.overview.recent_findings)) ? shell.shellViewModel.overview.recent_findings : []
+            correlations: shell.shellViewModel.correlations || ({})
+            recommendations: shell.shellViewModel.recommendations || ({})
             onReviewRepairClicked: function(playbookId) { shell.reviewRepairRequested(playbookId) }
+            onFindingSelected: function(findingId) { shell.findingSelected(findingId) }
+            onBackToOverviewClicked: shell.navigateRequested("overview")
         }
     }
     Component {
@@ -429,7 +485,10 @@ FocusScope {
         RepairReviewPage {
             theme: uiTheme
             viewModel: shell.shellViewModel.repair_review || ({})
+            availablePlaybooks: shell.shellViewModel.available_playbooks || []
+            isRepairing: shell.isRepairing
             approvalMessage: shell.approvalMessage
+            onSelectPlaybookClicked: function(playbookId) { shell.reviewRepairRequested(playbookId) }
             onProceedToProgress: function(acknowledged, typedPhrase) { shell.repairApprovalSubmitted(acknowledged, typedPhrase) }
         }
     }
@@ -453,10 +512,15 @@ FocusScope {
             viewModel: shell.shellViewModel.reports || ({})
             reportPreview: shell.reportPreview
             onExportClicked: shell.exportReportRequested()
+            onSaveReportFileClicked: shell.saveReportRequested()
         }
     }
     Component {
         id: settingsPageComponent
-        SettingsPage { theme: uiTheme; viewModel: shell.shellViewModel.settings || ({}) }
+        SettingsPage {
+            theme: uiTheme
+            viewModel: shell.shellViewModel.settings || ({})
+            onSaveSettingRequested: function(key, valueJson) { shell.saveSettingRequested(key, valueJson) }
+        }
     }
 }

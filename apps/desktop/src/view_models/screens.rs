@@ -5,8 +5,8 @@ use ld_app_service::{
     AppSnapshotDto, AudioScreenDto, BootKernelScreenDto, CorrelationReportVm, CpuMemoryScreenDto,
     DiagnosticsScreenDto, FindingDetailDto, GpuDisplayScreenDto, HardwareScreenDto,
     NetworkScreenDto, PackagesScreenDto, RecommendationsReportVm, RepairHistoryScreenDto,
-    RepairProgressScreenDto, RepairReviewDto, ReportsScreenDto, ScreenId, SettingsScreenDto,
-    StorageScreenDto,
+    RepairPlaybookOptionDto, RepairProgressScreenDto, RepairReviewDto, ReportsScreenDto, ScreenId,
+    SettingsScreenDto, StorageScreenDto,
 };
 use serde::{Deserialize, Serialize};
 
@@ -91,6 +91,9 @@ pub struct DesktopShellViewModel {
     pub correlations: CorrelationReportVm,
     /// Deterministic offline evidence-based recommendations report (metadata attached to existing screens; does not add a 17th screen).
     pub recommendations: RecommendationsReportVm,
+    /// Available local repair playbooks selectable on the `Repair review` screen.
+    #[serde(default)]
+    pub available_playbooks: Vec<RepairPlaybookOptionDto>,
 }
 
 impl DesktopShellViewModel {
@@ -123,6 +126,7 @@ impl DesktopShellViewModel {
             settings: snapshot.settings.clone(),
             correlations: snapshot.correlations.clone(),
             recommendations: snapshot.recommendations.clone(),
+            available_playbooks: Vec::new(),
         }
     }
 }

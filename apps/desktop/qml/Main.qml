@@ -25,6 +25,14 @@ ApplicationWindow {
     }
 
     property string lastErrorMessage: ""
+    property string pendingSearchQuery: ""
+
+    Timer {
+        id: searchDebounce
+        interval: 220
+        repeat: false
+        onTriggered: bridge.search_knowledge(root.pendingSearchQuery)
+    }
 
     LinuxDoctorBridge {
         id: bridge
@@ -69,13 +77,38 @@ ApplicationWindow {
             bridge.submit_repair_approval(acknowledged, typedPhrase)
         }
         onRunScanRequested: function(categories) {
+            root.lastErrorMessage = ""
             var csv = Array.isArray(categories) ? categories.join(",") : ""
             bridge.run_scan(csv)
         }
         onCancelScanRequested: bridge.cancel_scan()
-        onExportReportRequested: bridge.export_report_preview()
-        onSearchQueryChanged: bridge.search_knowledge(searchQuery)
+        onExportReportRequested: {
+            root.lastErrorMessage = ""
+            bridge.export_report_preview()
+        }
+        onSaveReportRequested: {
+            root.lastErrorMessage = ""
+            bridge.save_report_preview()
+        }
+        onSaveSettingRequested: function(key, valueJson) {
+            root.lastErrorMessage = ""
+            bridge.save_setting(key, valueJson)
+        }
+        onSearchQueryChanged: {
+            var q = searchQuery || ""
+            root.pendingSearchQuery = q
+            if (q.trim() === "") {
+                searchDebounce.stop()
+                bridge.search_knowledge("")
+            } else {
+                searchDebounce.restart()
+            }
+        }
         onDismissErrorRequested: root.lastErrorMessage = ""
-        onClearSearchResultsRequested: bridge.search_knowledge("")
+        onClearSearchResultsRequested: {
+            searchDebounce.stop()
+            root.pendingSearchQuery = ""
+            bridge.search_knowledge("")
+        }
     }
 }

@@ -73,17 +73,40 @@ ScrollView {
                         font.bold: true
                         font.pixelSize: 13
                         color: page.theme ? page.theme.textPrimary : palette.windowText
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
+                    }
+                    Label {
+                        visible: Boolean(modelData.created_at)
+                        text: qsTr("Created: %1 • State: %2")
+                            .arg(modelData.created_at ? Qt.formatDateTime(new Date(modelData.created_at), "yyyy-MM-dd HH:mm:ss") : "")
+                            .arg(modelData.state || qsTr("unknown"))
+                        font.pixelSize: 12
+                        color: page.theme ? page.theme.textMuted : palette.windowText
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
                     }
                     Label {
                         text: modelData.rollback_status || ""
                         font.pixelSize: 12
                         color: page.theme ? page.theme.textMuted : palette.windowText
+                        wrapMode: Text.WordWrap
+                        Layout.fillWidth: true
                     }
                     Label {
                         text: qsTr("Correlation ID: %1").arg(modelData.audit_correlation_id || "")
                         font.pixelSize: 12
                         font.family: "monospace"
                         color: page.theme ? page.theme.textMuted : palette.windowText
+                        wrapMode: Text.WrapAnywhere
+                        Layout.fillWidth: true
+                    }
+                    RepairStepList {
+                        visible: Array.isArray(modelData.steps) && modelData.steps.length > 0
+                        Layout.fillWidth: true
+                        Layout.topMargin: 6
+                        theme: page.theme
+                        steps: modelData.steps || []
                     }
                 }
             }

@@ -5,7 +5,7 @@ TextField {
     id: searchField
     property var theme: null
     placeholderText: qsTr("Search offline knowledge and findings...")
-    placeholderTextColor: Qt.rgba(palette.text.r, palette.text.g, palette.text.b, 0.6)
+    placeholderTextColor: searchField.theme ? searchField.theme.textMuted : Qt.rgba(palette.text.r, palette.text.g, palette.text.b, 0.6)
     color: searchField.theme ? searchField.theme.textPrimary : palette.text
     font.pixelSize: 13
     implicitHeight: 34
