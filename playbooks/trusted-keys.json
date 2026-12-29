@@ -1,1 +1,9 @@
-[]
+[
+  {
+    "key_id": "release-2027-01",
+    "algorithm": "ed25519",
+    "public_key_hex": "43e6c3ab43c66823609b3f5797776b61a3ec13e4cb2ae48cd7d4a0f724d4ed18",
+    "revoked": false,
+    "expires_at": 1830072312858
+  }
+]

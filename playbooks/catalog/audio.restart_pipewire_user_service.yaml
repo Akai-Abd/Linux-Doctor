@@ -1,40 +1,57 @@
 id: audio.restart_pipewire_user_service
-version: "1.0.0"
-title: "Restart PipeWire user service"
-description: "Inspects and restarts the current user's PipeWire service, then re-inspects its state."
+version: 1.0.0
+title: Restart PipeWire user service
+description: Inspects and restarts the current user's PipeWire service, then re-inspects its state.
 platforms:
-  distro_ids: ["fedora", "ubuntu", "debian", "arch"]
-  architectures: ["x86_64", "aarch64"]
-  init_systems: ["systemd"]
+  distro_ids:
+  - fedora
+  - ubuntu
+  - debian
+  - arch
+  architectures:
+  - x86_64
+  - aarch64
+  init_systems:
+  - systemd
+  min_kernel: null
+  max_kernel: null
 risk: low
 requires_reboot: false
 review_status: verified
+deprecation: null
 evidence_requirements:
-  - key: service.user.pipewire.active
-    max_age_seconds: 30
+- key: service.user.pipewire.active
+  max_age_seconds: 30
 operations:
-  - id: check_service_state
+- id: check_service_state
+  operation_id: systemd.user_service.inspect
+  arguments:
+    service_name: pipewire
+  timeout_seconds: 15
+  preconditions:
+  - capability: systemd_user_session
+  backup: none
+  verify: null
+  rollback: null
+- id: restart_service
+  operation_id: systemd.user_service.restart
+  arguments:
+    service_name: pipewire
+  timeout_seconds: 30
+  preconditions:
+  - previous_step_succeeded: check_service_state
+  backup: none
+  verify:
     operation_id: systemd.user_service.inspect
     arguments:
       service_name: pipewire
-    timeout_seconds: 15
-    preconditions:
-      - capability: systemd_user_session
-    backup: none
-  - id: restart_service
+    expected_ok: true
+  rollback:
     operation_id: systemd.user_service.restart
     arguments:
       service_name: pipewire
-    timeout_seconds: 30
-    preconditions:
-      - previous_step_succeeded: check_service_state
-    backup: none
-    verify:
-      operation_id: systemd.user_service.inspect
-      arguments:
-        service_name: pipewire
-      expected_ok: true
-    rollback:
-      operation_id: systemd.user_service.restart
-      arguments:
-        service_name: pipewire
+signature:
+  key_id: release-2027-01
+  algorithm: ed25519
+  signature_hex: 08e27be479e5da8023659ceb2c2575aadfa91334d1a332999874aa7ef598f4f926995e3a83b68541919d4219d5060df30da3cd4bf12cbb34aa060591935ed404
+  signed_at: 1798536312986

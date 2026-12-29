@@ -1,23 +1,40 @@
 id: network.flush_dns_cache
-version: "1.0.0"
-title: "Flush systemd-resolved DNS cache"
-description: "Flushes the local DNS resolver cache via systemd-resolved."
+version: 1.0.0
+title: Flush systemd-resolved DNS cache
+description: Flushes the local DNS resolver cache via systemd-resolved.
 platforms:
-  distro_ids: ["fedora", "ubuntu", "debian", "arch"]
-  architectures: ["x86_64", "aarch64"]
-  init_systems: ["systemd"]
+  distro_ids:
+  - fedora
+  - ubuntu
+  - debian
+  - arch
+  architectures:
+  - x86_64
+  - aarch64
+  init_systems:
+  - systemd
+  min_kernel: null
+  max_kernel: null
 risk: low
 requires_reboot: false
 review_status: verified
+deprecation: null
 evidence_requirements:
-  - key: network.dns.status
-    max_age_seconds: 60
+- key: network.dns.status
+  max_age_seconds: 60
 operations:
-  - id: flush_cache
-    operation_id: network.dns.flush_cache
-    arguments:
-      backend_id: systemd-resolved
-    timeout_seconds: 20
-    preconditions:
-      - capability: systemd_resolved
-    backup: none
+- id: flush_cache
+  operation_id: network.dns.flush_cache
+  arguments:
+    backend_id: systemd-resolved
+  timeout_seconds: 20
+  preconditions:
+  - capability: systemd_resolved
+  backup: none
+  verify: null
+  rollback: null
+signature:
+  key_id: release-2027-01
+  algorithm: ed25519
+  signature_hex: 4415be846a53b8acb3977604d70cf78cad3c27f3a604b9030870dd65dc10146efc9d050b43673ca93d987c0fc542513a49f4065a8eb6ad03c5b8d49fe9106508
+  signed_at: 1798536312986
