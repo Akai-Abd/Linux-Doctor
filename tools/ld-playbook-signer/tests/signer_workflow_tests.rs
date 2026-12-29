@@ -523,6 +523,72 @@ fn verify_rejects_tampered_unknown_mismatched_key_id_expired_revoked_and_empty_s
 }
 
 #[test]
+fn verify_rejects_same_public_key_hex_key_id_aliasing() {
+    let dir = unique_temp_dir("verify-alias");
+    let key_path = dir.join("k1.key");
+    let trust_path = dir.join("trusted-keys.json");
+    let catalog_dir = dir.join("catalog");
+    let playbook_path = write_sample_playbook(
+        &catalog_dir,
+        "network.flush_dns_cache.yaml",
+        "network.flush_dns_cache",
+    );
+
+    keygen(
+        "release-k1",
+        &key_path,
+        &trust_path,
+        UnixMillis(EXPIRES_AT_MS),
+    )
+    .expect("keygen k1");
+    sign_playbooks(
+        "release-k1",
+        &key_path,
+        &trust_path,
+        std::slice::from_ref(&playbook_path),
+        UnixMillis(SIGNED_AT_MS),
+    )
+    .expect("sign k1");
+
+    let pub_hex = load_trust_file(&trust_path).expect("load trust")[0]
+        .public_key_hex
+        .clone();
+    let aliased_trust = dir.join("aliased-trusted-keys.json");
+    fs::write(
+        &aliased_trust,
+        format!(
+            r#"[
+                {{"key_id":"release-k1","algorithm":"ed25519","public_key_hex":"{pub_hex}","revoked":true,"expires_at":{EXPIRES_AT_MS}}},
+                {{"key_id":"release-alias","algorithm":"ed25519","public_key_hex":"{pub_hex}","revoked":false,"expires_at":{EXPIRES_AT_MS}}}
+            ]"#
+        ),
+    )
+    .expect("write aliased trust store");
+
+    let signed_yaml = fs::read_to_string(&playbook_path).expect("read signed");
+    fs::write(
+        &playbook_path,
+        signed_yaml.replace("key_id: release-k1", "key_id: release-alias"),
+    )
+    .expect("relabel signature key_id");
+
+    let err = verify_catalog(&catalog_dir, &aliased_trust, true, UnixMillis(SIGNED_AT_MS))
+        .expect_err("aliased trust store must fail strict verify");
+    assert!(!err.contains(&pub_hex), "error must not echo key hex");
+
+    let err = verify_catalog(
+        &catalog_dir,
+        &aliased_trust,
+        false,
+        UnixMillis(SIGNED_AT_MS),
+    )
+    .expect_err("aliased trust store must fail non-strict verify");
+    assert!(!err.contains(&pub_hex), "error must not echo key hex");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn verify_rejects_duplicate_symlink_and_oversized_yaml() {
     let dir = unique_temp_dir("verify-hygiene");
     let trust_path = dir.join("trusted-keys.json");

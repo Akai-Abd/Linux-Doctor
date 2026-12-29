@@ -63,8 +63,17 @@ pub fn load_trust_file(path: &Path) -> Result<Vec<TrustedKeyEntry>, String> {
     let entries: Vec<TrustedKeyEntry> = serde_json::from_str(&raw)
         .map_err(|_| "Trust store file contains malformed JSON or invalid schema.".to_owned())?;
 
+    validate_entries(&entries)?;
+
+    Ok(entries)
+}
+
+/// Validates schema, key identifiers, algorithm, hex encoding, and uniqueness of both `key_id`
+/// and `public_key_hex` across `entries`.
+fn validate_entries(entries: &[TrustedKeyEntry]) -> Result<(), String> {
     let mut seen_ids = BTreeSet::new();
-    for entry in &entries {
+    let mut seen_pubkeys = BTreeSet::new();
+    for entry in entries {
         validate_key_id(&entry.key_id)?;
         if entry.algorithm != "ed25519" {
             return Err("Trusted key algorithm must be \"ed25519\".".to_owned());
@@ -77,9 +86,14 @@ pub fn load_trust_file(path: &Path) -> Result<Vec<TrustedKeyEntry>, String> {
         if !seen_ids.insert(entry.key_id.as_str()) {
             return Err("Duplicate key_id found in trust store file.".to_owned());
         }
+        if !seen_pubkeys.insert(entry.public_key_hex.as_str()) {
+            return Err(
+                "Duplicate public_key_hex found across distinct key_id entries in trust store file."
+                    .to_owned(),
+            );
+        }
     }
-
-    Ok(entries)
+    Ok(())
 }
 
 /// Sorts `entries` by `key_id`, pretty-prints JSON with a trailing newline, and writes atomically
@@ -87,8 +101,10 @@ pub fn load_trust_file(path: &Path) -> Result<Vec<TrustedKeyEntry>, String> {
 ///
 /// # Errors
 ///
-/// Returns a static error message if serialization or atomic file writing fails.
+/// Returns a static error message if validation, serialization, or atomic file writing fails.
 pub fn save_trust_file(path: &Path, entries: &[TrustedKeyEntry]) -> Result<(), String> {
+    validate_entries(entries)?;
+
     let mut sorted = entries.to_vec();
     sorted.sort_by(|left, right| left.key_id.cmp(&right.key_id));
 
@@ -266,6 +282,48 @@ mod tests {
 
         // Conversion to ld_playbooks::TrustStore succeeds and preserves entries.
         let _store = to_playbooks_trust_store(&loaded);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_and_save_reject_duplicate_public_key_hex_across_distinct_key_ids() {
+        let dir = unique_temp_dir("dup-pubkey");
+        let aliased = vec![
+            TrustedKeyEntry {
+                key_id: "release-2027-01".to_owned(),
+                algorithm: "ed25519".to_owned(),
+                public_key_hex: KEY_HEX_A.to_owned(),
+                revoked: true,
+                expires_at: UnixMillis(4_102_444_800_000),
+            },
+            TrustedKeyEntry {
+                key_id: "release-2027-alias".to_owned(),
+                algorithm: "ed25519".to_owned(),
+                public_key_hex: KEY_HEX_A.to_owned(),
+                revoked: false,
+                expires_at: UnixMillis(4_102_444_800_000),
+            },
+        ];
+
+        let saved_path = dir.join("aliased-save.json");
+        let err = save_trust_file(&saved_path, &aliased).expect_err("save must reject alias");
+        assert!(!err.contains(KEY_HEX_A), "error must not echo key hex");
+        assert!(!saved_path.exists(), "rejected save must not write file");
+
+        let loaded_path = dir.join("aliased-load.json");
+        fs::write(
+            &loaded_path,
+            format!(
+                r#"[
+                    {{"key_id":"release-2027-01","algorithm":"ed25519","public_key_hex":"{KEY_HEX_A}","revoked":true,"expires_at":4102444800000}},
+                    {{"key_id":"release-2027-alias","algorithm":"ed25519","public_key_hex":"{KEY_HEX_A}","revoked":false,"expires_at":4102444800000}}
+                ]"#
+            ),
+        )
+        .expect("write aliased json");
+        let err = load_trust_file(&loaded_path).expect_err("load must reject alias");
+        assert!(!err.contains(KEY_HEX_A), "error must not echo key hex");
 
         let _ = fs::remove_dir_all(&dir);
     }
