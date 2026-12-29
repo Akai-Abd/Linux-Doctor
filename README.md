@@ -165,6 +165,31 @@ User intent → evidence collection → deterministic diagnosis → compatible r
 
 ---
 
+## Installation
+
+GitHub Releases provide **two split `.deb` packages** for Ubuntu/Debian (`amd64`) to keep root privileges isolated from the desktop UI:
+
+| Package | Runs as | Purpose |
+| :--- | :--- | :--- |
+| `linux-doctor-desktop_<version>_amd64.deb` | Regular user (unprivileged) | Qt 6/QML desktop GUI, CLI, signed playbooks, and public `trusted-keys.json` |
+| `linux-doctor-agent_<version>_amd64.deb` | `root` (on-demand via D-Bus/systemd) | Privileged helper (`org.linuxdoctor.Agent1`), systemd unit, Polkit policies, and diagnostic rules |
+
+- **Recommended — install both** (full diagnostics + approved repairs):
+
+  ```bash
+  sudo apt install ./linux-doctor-agent_<version>_amd64.deb ./linux-doctor-desktop_<version>_amd64.deb
+  ```
+
+- **Read-only mode only** (no root agent, repairs disabled):
+
+  ```bash
+  sudo apt install ./linux-doctor-desktop_<version>_amd64.deb
+  ```
+
+Verify release downloads against `SHA256SUMS` before installing (`sha256sum -c --ignore-missing SHA256SUMS`). Portable headless split tarballs (`x86_64` and `aarch64`) are also attached to each release.
+
+---
+
 ## Security &amp; Privacy
 
 - **Privilege boundary:** GUI process is unprivileged; mutating calls cross D-Bus (`org.linuxdoctor.Agent1` at `/org/linuxdoctor/Agent1`) and require Polkit authorization.

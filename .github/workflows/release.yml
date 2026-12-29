@@ -270,8 +270,31 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          DEB_VER="${GITHUB_REF_NAME#v}"
+          NOTES="$(cat <<EOF
+          Linux Doctor release artifacts (${GITHUB_REF_NAME}).
+
+          ## Which .deb files should I install? (Ubuntu 24.04, amd64)
+
+          Releases ship **two split \`.deb\` packages** to keep root privileges separate from the UI:
+          - **\`linux-doctor-desktop_${DEB_VER}_amd64.deb\`** — unprivileged Qt 6/QML GUI, CLI, signed playbooks, and public trust store (\`trusted-keys.json\`).
+          - **\`linux-doctor-agent_${DEB_VER}_amd64.deb\`** — privileged D-Bus helper (\`org.linuxdoctor.Agent1\`), systemd unit, Polkit policies, and diagnostic rules.
+
+          **Recommended (full diagnostics + approved repairs) — install both:**
+          \`\`\`bash
+          sudo apt install ./linux-doctor-agent_${DEB_VER}_amd64.deb ./linux-doctor-desktop_${DEB_VER}_amd64.deb
+          \`\`\`
+
+          **Read-only mode only (no root agent, repairs disabled):**
+          \`\`\`bash
+          sudo apt install ./linux-doctor-desktop_${DEB_VER}_amd64.deb
+          \`\`\`
+
+          Also attached: portable headless split tarballs (\`linux-doctor-agent\` and \`linux-doctor-desktop\` for \`x86_64-unknown-linux-gnu\` and \`aarch64-unknown-linux-gnu\`). Verify artifacts with \`SHA256SUMS\` (\`sha256sum -c --ignore-missing SHA256SUMS\`) and GitHub build provenance attestation.
+          EOF
+          )"
           gh release create "${GITHUB_REF_NAME}" \
             --draft \
             --generate-notes \
-            --notes "Linux Doctor release artifacts (${GITHUB_REF_NAME}): portable headless split tarballs (linux-doctor-agent and linux-doctor-desktop for x86_64-unknown-linux-gnu and aarch64-unknown-linux-gnu) and Ubuntu 24.04 amd64 Qt 6 split .deb packages (linux-doctor-agent and linux-doctor-desktop with native Qt 6/QML linking). Verify artifacts with SHA256SUMS and GitHub build provenance attestation." \
+            --notes "${NOTES}" \
             release-dist/*
