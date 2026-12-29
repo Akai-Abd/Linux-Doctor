@@ -1221,3 +1221,78 @@ async fn storage_collector_skips_floppy_and_optical_devices_for_smart_probing() 
     assert!(calls.iter().any(|(bin, args)| bin == "/usr/sbin/nvme"
         && args == &["smart-log", "/dev/nvme0n1", "-o", "json"]));
 }
+
+#[tokio::test]
+async fn storage_collector_classifies_smartctl_json_stdout_errors_and_wrapped_json() {
+    let root = TempRoot::new("storage-smart-json-stdout");
+    let _ = seed_storage_fixture(&root);
+    root.write("usr/sbin/smartctl", "");
+    root.write("usr/sbin/nvme", "");
+
+    let run_case = |smartctl_out: ProbeOutput| {
+        let root_path = root.0.clone();
+        async move {
+            let runner = Arc::new(MockProbeRunner::new(vec![
+                ("/usr/sbin/smartctl".to_owned(), smartctl_out),
+                (
+                    "/usr/sbin/nvme".to_owned(),
+                    probe_ok(r#"{"critical_warning":0}"#),
+                ),
+            ]));
+            let evidence = StorageCollector::with_probe_runner(&root_path, 64 * 1024, runner)
+                .collect(&req(DiagnosticCategory::Storage), &ctx())
+                .await
+                .unwrap();
+            find_ev(&evidence, "storage.smart_status").value.clone()
+        }
+    };
+
+    // Case A: NonZeroExit with empty stderr and Permission denied inside JSON smartctl.messages.
+    let status_a = run_case(ProbeOutput {
+        status: ProbeStatus::NonZeroExit,
+        exit_code: Some(2),
+        stdout: r#"{"smartctl":{"messages":[{"string":"Smartctl open device: /dev/sda failed: Permission denied","severity":"error"}],"exit_status":2}}"#.to_owned(),
+        stderr: String::new(),
+        truncated: false,
+        duration_ms: 3,
+        tool_version: None,
+        reason: Some("Probe exited with status 2.".to_owned()),
+    })
+    .await;
+    assert_eq!(status_a, "permission_denied");
+
+    // Case B: Ok with leading warning text before JSON payload.
+    let status_b = run_case(probe_ok(
+        "warning: unknown USB bridge\n{\"smart_status\":{\"passed\":true}}\n",
+    ))
+    .await;
+    assert_eq!(status_b, "available");
+
+    // Case C: NonZeroExit with leading warning text before failing SMART JSON payload.
+    let status_c = run_case(ProbeOutput {
+        status: ProbeStatus::NonZeroExit,
+        exit_code: Some(8),
+        stdout: "warning: checksum mismatch\n{\"smart_status\":{\"passed\":false}}\n".to_owned(),
+        stderr: String::new(),
+        truncated: false,
+        duration_ms: 3,
+        tool_version: None,
+        reason: Some("Probe exited with status 8.".to_owned()),
+    })
+    .await;
+    assert_eq!(status_c, "hardware_failure");
+
+    // Case D: NonZeroExit with non-permission JSON error message stays "failed".
+    let status_d = run_case(ProbeOutput {
+        status: ProbeStatus::NonZeroExit,
+        exit_code: Some(1),
+        stdout: r#"{"smartctl":{"messages":[{"string":"/dev/sda: Unable to detect device type","severity":"error"}],"exit_status":1}}"#.to_owned(),
+        stderr: String::new(),
+        truncated: false,
+        duration_ms: 2,
+        tool_version: None,
+        reason: Some("Probe exited with status 1.".to_owned()),
+    })
+    .await;
+    assert_eq!(status_d, "failed");
+}

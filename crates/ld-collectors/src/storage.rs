@@ -783,19 +783,53 @@ impl StorageCollector {
     }
 }
 
+fn parse_json_object(stdout: &str) -> Option<Value> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(stdout) {
+        return Some(parsed);
+    }
+    let start = stdout.find('{')?;
+    let end = stdout.rfind('}')?;
+    if start > end {
+        return None;
+    }
+    serde_json::from_str::<Value>(&stdout[start..=end]).ok()
+}
+
+fn is_permission_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("permission") || lower.contains("operation not permitted")
+}
+
+fn smartctl_json_indicates_permission_denied(parsed: &Value) -> bool {
+    parsed
+        .pointer("/smartctl/messages")
+        .and_then(Value::as_array)
+        .is_some_and(|messages| {
+            messages.iter().any(|msg| {
+                msg.get("string")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_permission_text)
+            })
+        })
+}
+
 fn classify_smart_output(output: &ProbeOutput, is_nvme: bool) -> &'static str {
-    if matches!(output.status, ProbeStatus::Ok | ProbeStatus::NonZeroExit)
-        && let Ok(parsed) = serde_json::from_str::<Value>(&output.stdout)
-    {
+    let parsed = if matches!(output.status, ProbeStatus::Ok | ProbeStatus::NonZeroExit) {
+        parse_json_object(&output.stdout)
+    } else {
+        None
+    };
+
+    if let Some(parsed_val) = &parsed {
         if is_nvme {
-            if let Some(warning) = parsed.get("critical_warning").and_then(Value::as_u64) {
+            if let Some(warning) = parsed_val.get("critical_warning").and_then(Value::as_u64) {
                 return if warning == 0 {
                     "available"
                 } else {
                     "hardware_failure"
                 };
             }
-        } else if let Some(passed) = parsed
+        } else if let Some(passed) = parsed_val
             .get("smart_status")
             .and_then(|section| section.get("passed"))
             .and_then(Value::as_bool)
@@ -813,8 +847,12 @@ fn classify_smart_output(output: &ProbeOutput, is_nvme: bool) -> &'static str {
         ProbeStatus::ToolMissing => "tool_missing",
         ProbeStatus::TimedOut => "timed_out",
         ProbeStatus::NonZeroExit => {
-            let lower = output.stderr.to_ascii_lowercase();
-            if lower.contains("permission") || lower.contains("operation not permitted") {
+            if is_permission_text(&output.stderr)
+                || (!is_nvme
+                    && parsed
+                        .as_ref()
+                        .is_some_and(smartctl_json_indicates_permission_denied))
+            {
                 "permission_denied"
             } else {
                 "failed"
