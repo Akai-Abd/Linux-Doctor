@@ -1,6 +1,10 @@
 //! Live private `dbus-daemon` wire, isolation, timeout, and signal tests for `ld-agent` and `ld-agent-client`.
 
-use ld_agent::{AgentCore, AgentDbusInterface, DenyAllAuthorizer, OperationSpec};
+use async_trait::async_trait;
+use ld_agent::{
+    AgentCore, AgentDbusInterface, AuthorizationDecision, Authorizer, DenyAllAuthorizer,
+    OperationSpec,
+};
 use ld_agent_client::{AgentClient, DbusAgentClient};
 use ld_agent_protocol::{
     AuthorizePlanRequest, BUS_NAME, CheckOperationRequest, ExecuteOperationRequest, INTERFACE_NAME,
@@ -18,6 +22,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::sync::{Notify, Semaphore};
 use zbus::export::futures_core::Stream;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -515,6 +520,162 @@ async fn all_three_signals_delivered_over_private_bus() {
             .as_str()
             .to_owned();
         assert_all_three_signals_received(&mut stream, &server_unique).await;
+    })
+    .await
+    .expect("test timed out");
+}
+
+struct BlockingAuthorizer {
+    entered: Arc<Notify>,
+    release: Arc<Semaphore>,
+    in_flight: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl Authorizer for BlockingAuthorizer {
+    async fn authorize(&self, _bus_sender: &str, _action_id: &str) -> AuthorizationDecision {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        self.entered.notify_waiters();
+        let _permit = self.release.acquire().await.expect("release semaphore");
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        AuthorizationDecision::Authorized
+    }
+}
+
+async fn connect_client(address: &str) -> DbusAgentClient {
+    let conn = zbus::connection::Builder::address(address)
+        .build()
+        .await
+        .expect("connect client");
+    DbusAgentClient::with_timeout(conn, Duration::from_secs(5))
+}
+
+async fn assert_general_lane_unblocked(client: &DbusAgentClient, plan_digest: &str) {
+    assert_eq!(
+        client
+            .get_agent_info()
+            .await
+            .expect("get_agent_info")
+            .protocol_version,
+        PROTOCOL_VERSION
+    );
+    let rollback_err = client
+        .rollback_operation(RollbackOperationRequest {
+            authorization_token: "missing-token".to_owned(),
+            plan_digest: plan_digest.to_owned(),
+            transaction_id: "tx-wire-auth-limit".to_owned(),
+            operation_id: "systemd.user_service.restart".to_owned(),
+            handle: json!({}),
+        })
+        .await
+        .expect_err("missing token should fail cleanly, not RateLimited");
+    assert_eq!(rollback_err.code, ErrorCode::AuthorizationExpired);
+}
+
+async fn spawn_blocked_auth(
+    client: &Arc<DbusAgentClient>,
+    plan_digest: &str,
+    entered: &Notify,
+) -> tokio::task::JoinHandle<Result<ld_agent_protocol::AuthorizePlanResponse, ld_domain::AppError>>
+{
+    let entered_next = entered.notified();
+    tokio::pin!(entered_next);
+    entered_next.as_mut().enable();
+    let client = Arc::clone(client);
+    let req = AuthorizePlanRequest {
+        plan_digest: plan_digest.to_owned(),
+        operation_ids: vec!["systemd.user_service.restart".to_owned()],
+    };
+    let handle = tokio::spawn(async move { client.authorize_plan(req).await });
+    entered_next.await;
+    handle
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn authorize_plan_cannot_starve_get_agent_info_or_spam_same_sender() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let bus = PrivateBus::start("auth_limits");
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Semaphore::new(0));
+        let in_flight = Arc::new(AtomicU64::new(0));
+        let authorizer = Arc::new(BlockingAuthorizer {
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+            in_flight: Arc::clone(&in_flight),
+        });
+
+        let core = AgentCore::with_operations(
+            bus.journal_path("auth-limits-journal.jsonl"),
+            authorizer,
+            vec![test_op_spec()],
+        )
+        .expect("build agent core");
+
+        let _server_conn = zbus::connection::Builder::address(bus.address())
+            .name(BUS_NAME)
+            .serve_at(OBJECT_PATH, core.into_dbus_interface())
+            .build()
+            .await
+            .expect("start server connection");
+
+        let mut clients = Vec::with_capacity(5);
+        for _ in 0..5 {
+            clients.push(Arc::new(connect_client(bus.address()).await));
+        }
+        let plan_digest = format!("sha256:{}", "c".repeat(64));
+        let auth_req = || AuthorizePlanRequest {
+            plan_digest: plan_digest.clone(),
+            operation_ids: vec!["systemd.user_service.restart".to_owned()],
+        };
+
+        // 1. Client A holds 1 AuthorizePlan; duplicate from A is rate-limited immediately.
+        let mut tasks = vec![spawn_blocked_auth(&clients[0], &plan_digest, &entered).await];
+        assert_eq!(in_flight.load(Ordering::SeqCst), 1);
+        let dup_err = clients[0]
+            .authorize_plan(auth_req())
+            .await
+            .expect_err("second concurrent AuthorizePlan from same sender must fail");
+        assert_eq!(dup_err.code, ErrorCode::RateLimited);
+
+        // 2. GetAgentInfo from client A and client B succeed immediately.
+        for client in &clients[..2] {
+            assert_eq!(
+                client
+                    .get_agent_info()
+                    .await
+                    .expect("get_agent_info")
+                    .protocol_version,
+                PROTOCOL_VERSION
+            );
+        }
+
+        // 3. Fill remaining 3 auth slots; 5th sender is rate-limited, general lane unblocked.
+        for client in &clients[1..4] {
+            tasks.push(spawn_blocked_auth(client, &plan_digest, &entered).await);
+        }
+        assert_eq!(in_flight.load(Ordering::SeqCst), 4);
+        let fifth_err = clients[4]
+            .authorize_plan(auth_req())
+            .await
+            .expect_err("5th concurrent AuthorizePlan must hit auth pool cap");
+        assert_eq!(fifth_err.code, ErrorCode::RateLimited);
+        assert_general_lane_unblocked(&clients[4], &plan_digest).await;
+
+        // 4. Release all blocked calls and confirm client A can authorize again after drop.
+        release.add_permits(4);
+        for task in tasks {
+            task.await
+                .expect("join client task")
+                .expect("authorize_plan");
+        }
+        assert_eq!(in_flight.load(Ordering::SeqCst), 0);
+
+        let retry_task = spawn_blocked_auth(&clients[0], &plan_digest, &entered).await;
+        release.add_permits(1);
+        retry_task
+            .await
+            .expect("join client A retry")
+            .expect("client A retry authorize_plan");
     })
     .await
     .expect("test timed out");

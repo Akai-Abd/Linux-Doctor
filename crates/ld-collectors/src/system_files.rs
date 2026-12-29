@@ -784,6 +784,24 @@ pub fn validate_nsswitch(content: &str) -> Vec<String> {
     issues
 }
 
+const ALLOWED_LD_SO_LIB_PREFIXES: &[&str] = &[
+    "/lib",
+    "/lib64",
+    "/usr/lib",
+    "/usr/lib64",
+    "/usr/local/lib",
+    "/usr/local/lib64",
+];
+
+const ALLOWED_LD_SO_INCLUDE_PREFIXES: &[&str] = &["/etc/ld.so.conf.d/", "/usr/lib/ld.so.conf.d/"];
+
+fn has_path_prefix(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// Validates `/etc/ld.so.conf` and `/etc/ld.so.conf.d/*.conf` directives.
 pub fn validate_ld_so_conf(content: &str) -> Vec<String> {
     let mut issues = Vec::new();
@@ -815,6 +833,14 @@ pub fn validate_ld_so_conf(content: &str) -> Vec<String> {
                 issues.push(format!(
                     "Line {line_no} include pattern contains path traversal ('..')."
                 ));
+            } else if !trimmed.split_whitespace().all(|pat| {
+                ALLOWED_LD_SO_INCLUDE_PREFIXES
+                    .iter()
+                    .any(|prefix| pat.starts_with(prefix))
+            }) {
+                issues.push(format!(
+                    "Line {line_no} include pattern is outside trusted ld.so.conf.d prefixes."
+                ));
             }
             continue;
         }
@@ -825,6 +851,13 @@ pub fn validate_ld_so_conf(content: &str) -> Vec<String> {
         } else if body.split('/').any(|seg| seg == "..") {
             issues.push(format!(
                 "Line {line_no} path contains path traversal ('..')."
+            ));
+        } else if !ALLOWED_LD_SO_LIB_PREFIXES
+            .iter()
+            .any(|prefix| has_path_prefix(body, prefix))
+        {
+            issues.push(format!(
+                "Line {line_no} library directory is outside trusted system library prefixes."
             ));
         }
     }

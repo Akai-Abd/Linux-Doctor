@@ -27,16 +27,26 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
 
-/// Monotonic capability token lifetime (`60 seconds`, in-memory only).
+/// Minimum/fallback capability token lifetime (`60 seconds`, in-memory only).
 const TOKEN_TTL: Duration = Duration::from_secs(60);
+/// Headroom added to planned operation timeouts to cover rollback/post-execution steps.
+const TOKEN_ROLLBACK_BUFFER: Duration = Duration::from_secs(60);
+/// Maximum capability token lifetime (`600 seconds`, in-memory only).
+const MAX_TOKEN_TTL: Duration = Duration::from_secs(600);
 /// Maximum concurrent active capability tokens (`DoS` cap).
 const MAX_ACTIVE_TOKENS: usize = 64;
 /// Maximum retained audit events in the ring buffer (`DoS` cap).
 const MAX_AUDIT_EVENTS: usize = 1_000;
 /// Maximum audit page size returned per D-Bus call.
 const MAX_AUDIT_PAGE_LIMIT: usize = 200;
-/// Maximum concurrent in-flight D-Bus calls handled by the agent.
+/// Maximum concurrent in-flight non-auth D-Bus calls handled by the agent.
 const MAX_CONCURRENT_REQUESTS: usize = 16;
+/// Maximum concurrent in-flight `AuthorizePlan` calls handled by the agent.
+const MAX_CONCURRENT_AUTHORIZATIONS: usize = 4;
+/// Maximum concurrent in-flight non-auth D-Bus calls per caller sender.
+const MAX_IN_FLIGHT_PER_SENDER: usize = 2;
+/// Maximum concurrent in-flight `AuthorizePlan` calls per caller sender.
+const MAX_IN_FLIGHT_AUTH_PER_SENDER: usize = 1;
 /// Server-side timeout for unauthenticated `CheckOperation` preflight calls.
 const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum journal file size read on startup (`16 MiB`).
@@ -45,6 +55,10 @@ const MAX_JOURNAL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_JOURNAL_LINE_BYTES: u64 = 16 * 1024;
 /// Maximum journal entries loaded into memory.
 const MAX_JOURNAL_ENTRIES: usize = 10_000;
+/// Entry count threshold at which completed journal entries are compacted.
+const JOURNAL_COMPACT_THRESHOLD_ENTRIES: usize = 2_000;
+/// Number of most recent entries from completed transactions retained during compaction.
+const JOURNAL_RETAIN_TERMINAL_ENTRIES: usize = 500;
 
 /// Static metadata describing a compiled, allowlisted privileged operation (`ADR-003`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,7 +213,7 @@ impl AgentCore {
         }
 
         ensure_private_journal(&journal_path)?;
-        let mut journal = load_journal(&journal_path)?;
+        let (mut journal, torn_tail_quarantined) = load_journal(&journal_path)?;
         let now = now_unix_millis();
 
         let mut latest_by_step: Vec<((String, String), JournalEntry)> = Vec::new();
@@ -228,6 +242,27 @@ impl AgentCore {
         }
         journal.extend(recovered);
 
+        if journal.len() >= JOURNAL_COMPACT_THRESHOLD_ENTRIES {
+            let compacted = compact_journal_entries(&journal, JOURNAL_RETAIN_TERMINAL_ENTRIES);
+            if compacted.len() < journal.len() {
+                rewrite_journal_atomic(&journal_path, &compacted)?;
+                journal = compacted;
+            }
+        }
+
+        let mut audit = VecDeque::with_capacity(MAX_AUDIT_EVENTS.min(128));
+        if torn_tail_quarantined {
+            push_audit(
+                &mut audit,
+                make_audit_event(
+                    "ld-agent",
+                    "journal.torn_tail_quarantined",
+                    None,
+                    "quarantined",
+                ),
+            );
+        }
+
         Ok(Self {
             authorizer,
             registry: Arc::new(registry),
@@ -238,7 +273,7 @@ impl AgentCore {
                 journal_path,
                 journal,
                 tokens: HashMap::new(),
-                audit: VecDeque::with_capacity(MAX_AUDIT_EVENTS.min(128)),
+                audit,
             })),
         })
     }
@@ -430,10 +465,11 @@ impl AgentCore {
         }
 
         let token = Uuid::new_v4().to_string();
+        let token_ttl = self.compute_plan_token_ttl(&op_counts);
         let now_instant = Instant::now();
-        let expires_at = now_instant + TOKEN_TTL;
+        let expires_at = now_instant + token_ttl;
         let expires_at_ms = now_unix_millis()
-            .saturating_add(i64::try_from(TOKEN_TTL.as_millis()).unwrap_or(60_000));
+            .saturating_add(i64::try_from(token_ttl.as_millis()).unwrap_or(60_000));
 
         let mut guard = self.lock_state()?;
         guard.tokens.retain(|_, v| v.expires_at > now_instant);
@@ -857,7 +893,7 @@ impl AgentCore {
     pub fn into_dbus_interface(self) -> AgentDbusInterface {
         AgentDbusInterface {
             core: self,
-            concurrency: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+            limiter: Arc::new(RequestLimiter::new()),
         }
     }
 
@@ -951,6 +987,22 @@ impl AgentCore {
             guard.tokens.remove(token);
         }
         Ok(())
+    }
+
+    fn compute_plan_token_ttl(&self, op_counts: &HashMap<String, usize>) -> Duration {
+        let Some(op_registry) = &self.op_registry else {
+            return TOKEN_TTL;
+        };
+        let total_op_secs = op_counts.iter().fold(0_u64, |acc, (op_id, &count)| {
+            let op_secs = op_registry
+                .get(op_id)
+                .map_or(0, |op| u64::from(op.metadata().timeout_seconds));
+            let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+            acc.saturating_add(op_secs.saturating_mul(count_u64))
+        });
+        Duration::from_secs(total_op_secs)
+            .saturating_add(TOKEN_ROLLBACK_BUFFER)
+            .clamp(TOKEN_TTL, MAX_TOKEN_TTL)
     }
 
     fn build_rollback_counts(&self, op_counts: &HashMap<String, usize>) -> HashMap<String, usize> {
@@ -1051,6 +1103,24 @@ impl AgentCore {
         }
         append_journal_entry(&guard.journal_path, &entry)?;
         guard.journal.push(entry);
+        if guard.journal.len() >= JOURNAL_COMPACT_THRESHOLD_ENTRIES {
+            let compacted =
+                compact_journal_entries(&guard.journal, JOURNAL_RETAIN_TERMINAL_ENTRIES);
+            if compacted.len() < guard.journal.len() {
+                match rewrite_journal_atomic(&guard.journal_path, &compacted) {
+                    Ok(()) => guard.journal = compacted,
+                    Err(_) => push_audit(
+                        &mut guard.audit,
+                        make_audit_event(
+                            "ld-agent",
+                            "journal.compaction_failed",
+                            Some(operation_id),
+                            "failed",
+                        ),
+                    ),
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1085,12 +1155,99 @@ impl AgentCore {
     }
 }
 
+struct ConcurrencyLane {
+    semaphore: Arc<Semaphore>,
+    per_sender: Arc<Mutex<HashMap<String, usize>>>,
+    max_per_sender: usize,
+}
+
+impl ConcurrencyLane {
+    fn new(max_total: usize, max_per_sender: usize) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(max_total)),
+            per_sender: Arc::new(Mutex::new(HashMap::new())),
+            max_per_sender,
+        }
+    }
+
+    fn try_acquire(&self, sender: &str) -> Option<PermitGuard> {
+        let permit = Arc::clone(&self.semaphore).try_acquire_owned().ok()?;
+        let tracked_sender = if sender.is_empty() {
+            None
+        } else {
+            let Ok(mut counts) = self.per_sender.lock() else {
+                return None;
+            };
+            let current = counts.get(sender).copied().unwrap_or(0);
+            if current >= self.max_per_sender {
+                return None;
+            }
+            counts.insert(sender.to_owned(), current + 1);
+            Some(sender.to_owned())
+        };
+        Some(PermitGuard {
+            _permit: permit,
+            per_sender: Arc::clone(&self.per_sender),
+            sender: tracked_sender,
+        })
+    }
+}
+
+struct PermitGuard {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    per_sender: Arc<Mutex<HashMap<String, usize>>>,
+    sender: Option<String>,
+}
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            let mut counts = self
+                .per_sender
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(count) = counts.get_mut(&sender) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    counts.remove(&sender);
+                }
+            }
+        }
+    }
+}
+
+/// Separate global and per-sender concurrency limits so `AuthorizePlan` cannot starve general RPCs.
+struct RequestLimiter {
+    general: ConcurrencyLane,
+    auth: ConcurrencyLane,
+}
+
+impl RequestLimiter {
+    fn new() -> Self {
+        Self {
+            general: ConcurrencyLane::new(MAX_CONCURRENT_REQUESTS, MAX_IN_FLIGHT_PER_SENDER),
+            auth: ConcurrencyLane::new(
+                MAX_CONCURRENT_AUTHORIZATIONS,
+                MAX_IN_FLIGHT_AUTH_PER_SENDER,
+            ),
+        }
+    }
+
+    fn try_acquire(&self, sender: &str) -> Option<PermitGuard> {
+        self.general.try_acquire(sender)
+    }
+
+    fn try_acquire_auth(&self, sender: &str) -> Option<PermitGuard> {
+        self.auth.try_acquire(sender)
+    }
+}
+
 #[allow(missing_docs, clippy::unused_async)]
 mod dbus_iface {
     use super::{
         AgentCore, Arc, AuditQueryRequest, AuthorizePlanRequest, CheckOperationRequest,
         CheckOperationResponse, ErrorCode, ExecuteOperationRequest, MAX_PAYLOAD_BYTES,
-        PREFLIGHT_TIMEOUT, RepairRisk, RollbackOperationRequest, Semaphore, SnapshotRequest,
+        PREFLIGHT_TIMEOUT, RepairRisk, RequestLimiter, RollbackOperationRequest, SnapshotRequest,
         TransactionIdRequest, VerifyOperationRequest, agent_error, decode_request, encode_err,
         encode_ok, header_sender, json,
     };
@@ -1098,19 +1255,13 @@ mod dbus_iface {
     /// `zbus` D-Bus object exposing the 10 canonical `ADR-011` methods and 3 signals.
     pub struct AgentDbusInterface {
         pub(super) core: AgentCore,
-        pub(super) concurrency: Arc<Semaphore>,
-    }
-
-    impl AgentDbusInterface {
-        fn try_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-            Arc::clone(&self.concurrency).try_acquire_owned().ok()
-        }
+        pub(super) limiter: Arc<RequestLimiter>,
     }
 
     #[zbus::interface(name = "org.linuxdoctor.Agent1")]
     impl AgentDbusInterface {
         async fn get_agent_info(&self, raw_request: String) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let Some(_permit) = self.limiter.try_acquire("") else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
             match decode_request::<serde_json::Value>(&raw_request, MAX_PAYLOAD_BYTES) {
@@ -1120,7 +1271,7 @@ mod dbus_iface {
         }
 
         async fn get_system_snapshot(&self, raw_request: String) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let Some(_permit) = self.limiter.try_acquire("") else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
             match decode_request::<SnapshotRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
@@ -1132,8 +1283,13 @@ mod dbus_iface {
             }
         }
 
-        async fn check_operation(&self, raw_request: String) -> String {
-            let Some(_permit) = self.try_permit() else {
+        async fn check_operation(
+            &self,
+            #[zbus(header)] header: zbus::message::Header<'_>,
+            raw_request: String,
+        ) -> String {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
             match decode_request::<CheckOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
@@ -1163,10 +1319,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire_auth(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<AuthorizePlanRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => match self.core.authorize_plan(&sender, &req.payload).await {
                     Ok(data) => encode_ok(req.request_id, data),
@@ -1181,10 +1337,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<ExecuteOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => match self.core.execute_operation(&sender, &req.payload).await {
                     Ok(data) => encode_ok(req.request_id, data),
@@ -1199,10 +1355,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<VerifyOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => match self.core.verify_operation(&sender, &req.payload).await {
                     Ok(passed) => encode_ok(req.request_id, passed),
@@ -1217,10 +1373,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<RollbackOperationRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => match self.core.rollback_operation(&sender, &req.payload).await {
                     Ok(()) => encode_ok(req.request_id, json!({ "rolled_back": true })),
@@ -1235,10 +1391,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<TransactionIdRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => match self
                     .core
@@ -1256,10 +1412,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<TransactionIdRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => encode_ok(
                     req.request_id,
@@ -1275,10 +1431,10 @@ mod dbus_iface {
             #[zbus(header)] header: zbus::message::Header<'_>,
             raw_request: String,
         ) -> String {
-            let Some(_permit) = self.try_permit() else {
+            let sender = header_sender(&header);
+            let Some(_permit) = self.limiter.try_acquire(&sender) else {
                 return encode_err(agent_error(ErrorCode::RateLimited, "Agent is busy."));
             };
-            let sender = header_sender(&header);
             match decode_request::<AuditQueryRequest>(&raw_request, MAX_PAYLOAD_BYTES) {
                 Ok(req) => encode_ok(
                     req.request_id,
@@ -1525,7 +1681,158 @@ fn verify_regular_file_fd(file: &File) -> Result<(), AppError> {
     Ok(())
 }
 
-fn load_journal(path: &Path) -> Result<Vec<JournalEntry>, AppError> {
+fn compact_journal_entries(entries: &[JournalEntry], retain_terminal: usize) -> Vec<JournalEntry> {
+    let mut latest_state_by_step: HashMap<(&str, &str), &str> = HashMap::new();
+    for entry in entries {
+        latest_state_by_step.insert(
+            (entry.transaction_id.as_str(), entry.step_id.as_str()),
+            entry.state.as_str(),
+        );
+    }
+
+    let active_txs: HashSet<&str> = latest_state_by_step
+        .into_iter()
+        .filter_map(|((tx_id, _), state)| {
+            matches!(state, "executing" | "needs_recovery").then_some(tx_id)
+        })
+        .collect();
+
+    let total_terminal = entries
+        .iter()
+        .filter(|entry| !active_txs.contains(entry.transaction_id.as_str()))
+        .count();
+    let mut terminal_to_skip = total_terminal.saturating_sub(retain_terminal);
+
+    entries
+        .iter()
+        .filter(|entry| {
+            if active_txs.contains(entry.transaction_id.as_str()) {
+                true
+            } else if terminal_to_skip > 0 {
+                terminal_to_skip -= 1;
+                false
+            } else {
+                true
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+fn write_journal_entries(file: &mut File, entries: &[JournalEntry]) -> Result<(), AppError> {
+    let mut total_bytes: u64 = 0;
+    for entry in entries {
+        let encoded = serde_json::to_string(entry).map_err(|_| {
+            agent_error(ErrorCode::InternalError, "Failed to encode journal entry.")
+        })?;
+        let line_bytes = u64::try_from(encoded.len().saturating_add(1)).unwrap_or(u64::MAX);
+        if line_bytes > MAX_JOURNAL_LINE_BYTES {
+            return Err(agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Agent journal line exceeded maximum safe length.",
+            ));
+        }
+        total_bytes = total_bytes.saturating_add(line_bytes);
+        if total_bytes > MAX_JOURNAL_BYTES {
+            return Err(agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Agent journal exceeded maximum safe size.",
+            ));
+        }
+        writeln!(file, "{encoded}").map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to write temporary agent journal.",
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn rewrite_journal_atomic(path: &Path, entries: &[JournalEntry]) -> Result<(), AppError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Journal path must include a parent directory.",
+            )
+        })?;
+    let mut tmp_name = path
+        .file_name()
+        .ok_or_else(|| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Journal path must include a file name.",
+            )
+        })?
+        .to_os_string();
+    tmp_name.push(format!(".tmp-{}", Uuid::new_v4()));
+    let tmp_path = parent.join(tmp_name);
+
+    let result = (|| -> Result<(), AppError> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp_path)
+            .map_err(|_| {
+                agent_error(
+                    ErrorCode::DatabaseUnavailable,
+                    "Failed to create temporary agent journal file.",
+                )
+            })?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|_| {
+                agent_error(
+                    ErrorCode::DatabaseUnavailable,
+                    "Failed to enforce 0600 on temporary journal file.",
+                )
+            })?;
+
+        write_journal_entries(&mut file, entries)?;
+        file.sync_data().map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to sync temporary agent journal.",
+            )
+        })?;
+        drop(file);
+
+        let dir_file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open(parent)
+            .map_err(|_| {
+                agent_error(
+                    ErrorCode::DatabaseUnavailable,
+                    "Journal directory failed O_NOFOLLOW safety check.",
+                )
+            })?;
+        fs::rename(&tmp_path, path).map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to atomically replace agent journal.",
+            )
+        })?;
+        dir_file.sync_all().map_err(|_| {
+            agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Failed to fsync agent journal directory.",
+            )
+        })?;
+        Ok(())
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result
+}
+
+fn load_journal(path: &Path) -> Result<(Vec<JournalEntry>, bool), AppError> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -1541,6 +1848,7 @@ fn load_journal(path: &Path) -> Result<Vec<JournalEntry>, AppError> {
     let mut reader = BufReader::new(file);
     let mut entries = Vec::new();
     let mut line_buf = String::new();
+    let mut pending_malformed = false;
     loop {
         line_buf.clear();
         let read = (&mut reader)
@@ -1565,21 +1873,29 @@ fn load_journal(path: &Path) -> Result<Vec<JournalEntry>, AppError> {
         if trimmed.is_empty() {
             continue;
         }
+        if pending_malformed {
+            return Err(agent_error(
+                ErrorCode::DatabaseUnavailable,
+                "Agent journal contains malformed entry; refusing to replay mutations.",
+            ));
+        }
         if entries.len() >= MAX_JOURNAL_ENTRIES {
             return Err(agent_error(
                 ErrorCode::DatabaseUnavailable,
                 "Agent journal exceeded maximum entry limit.",
             ));
         }
-        let parsed: JournalEntry = serde_json::from_str(trimmed).map_err(|_| {
-            agent_error(
-                ErrorCode::DatabaseUnavailable,
-                "Agent journal contains malformed entry; refusing to replay mutations.",
-            )
-        })?;
-        entries.push(parsed);
+        if let Ok(parsed) = serde_json::from_str::<JournalEntry>(trimmed) {
+            entries.push(parsed);
+        } else {
+            pending_malformed = true;
+        }
     }
-    Ok(entries)
+    if pending_malformed {
+        rewrite_journal_atomic(path, &entries)?;
+        return Ok((entries, true));
+    }
+    Ok((entries, false))
 }
 
 fn append_journal_entry(path: &Path, entry: &JournalEntry) -> Result<(), AppError> {
@@ -1629,5 +1945,217 @@ fn agent_error(code: ErrorCode, message: &str) -> AppError {
         user_action: None,
         correlation_id: "ld-agent".to_owned(),
         details: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_limiter_enforces_lane_and_per_sender_caps_and_cleans_up_on_drop() {
+        let limiter = RequestLimiter::new();
+
+        // General per-sender cap is 2; another sender still acquires cleanly.
+        let g1 = limiter.try_acquire(":1.1").expect("first general permit");
+        let g2 = limiter.try_acquire(":1.1").expect("second general permit");
+        assert!(limiter.try_acquire(":1.1").is_none());
+        let g_other = limiter.try_acquire(":1.2").expect("other sender permit");
+
+        // Auth lane is isolated and capped at 1 per sender.
+        let a1 = limiter.try_acquire_auth(":1.1").expect("first auth permit");
+        assert!(limiter.try_acquire_auth(":1.1").is_none());
+
+        // Dropping releases the slot and removes zero-count map entries.
+        drop(g1);
+        drop(g2);
+        drop(g_other);
+        assert!(limiter.general.per_sender.lock().unwrap().is_empty());
+
+        drop(a1);
+        assert!(limiter.auth.per_sender.lock().unwrap().is_empty());
+
+        // Empty sender uses only the semaphore and does not insert into per_sender.
+        let empty_guards: Vec<_> = (0..MAX_CONCURRENT_REQUESTS)
+            .map(|_| limiter.try_acquire("").expect("empty sender permit"))
+            .collect();
+        assert!(limiter.try_acquire("").is_none());
+        assert!(limiter.general.per_sender.lock().unwrap().is_empty());
+        drop(empty_guards);
+
+        // Filling the auth pool does not starve the general pool.
+        let auth_guards: Vec<_> = (0..MAX_CONCURRENT_AUTHORIZATIONS)
+            .map(|i| {
+                limiter
+                    .try_acquire_auth(&format!(":1.a{i}"))
+                    .expect("auth pool permit")
+            })
+            .collect();
+        assert!(limiter.try_acquire_auth(":1.extra").is_none());
+        assert!(limiter.try_acquire(":1.extra").is_some());
+        drop(auth_guards);
+        assert!(limiter.auth.per_sender.lock().unwrap().is_empty());
+
+        // Panic unwind drops PermitGuard cleanly and removes sender entry.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = limiter.try_acquire_auth(":1.panic").expect("panic permit");
+            panic!("simulated cancellation/panic");
+        }));
+        assert!(result.is_err());
+        assert!(limiter.auth.per_sender.lock().unwrap().is_empty());
+        assert!(limiter.try_acquire_auth(":1.panic").is_some());
+    }
+
+    #[test]
+    fn compact_journal_entries_keeps_active_history_and_recent_terminal_in_order() {
+        let mk = |tx: &str, step: &str, state: &str, ts: i64| JournalEntry {
+            transaction_id: tx.to_owned(),
+            step_id: step.to_owned(),
+            operation_id: "op.demo".to_owned(),
+            state: state.to_owned(),
+            updated_at_ms: ts,
+            owner_sender: ":1.5".to_owned(),
+        };
+
+        let entries = vec![
+            mk("tx-finished", "step-1", "executing", 1),
+            mk("tx-active", "step-1", "succeeded", 2),
+            mk("tx-old-done", "step-1", "succeeded", 3),
+            mk("tx-active", "step-2", "needs_recovery", 4),
+            mk("tx-finished", "step-1", "succeeded", 5),
+            mk("tx-latest-done", "step-1", "failed", 6),
+        ];
+
+        // Retain only the single most recent terminal entry; both entries for tx-active survive.
+        let compacted = compact_journal_entries(&entries, 1);
+        let summary: Vec<(&str, &str, &str)> = compacted
+            .iter()
+            .map(|e| {
+                (
+                    e.transaction_id.as_str(),
+                    e.step_id.as_str(),
+                    e.state.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("tx-active", "step-1", "succeeded"),
+                ("tx-active", "step-2", "needs_recovery"),
+                ("tx-latest-done", "step-1", "failed"),
+            ]
+        );
+
+        // Zero terminal retention still keeps all entries for active transactions.
+        let active_only = compact_journal_entries(&entries, 0);
+        assert_eq!(active_only.len(), 2);
+        assert!(active_only.iter().all(|e| e.transaction_id == "tx-active"));
+    }
+
+    #[test]
+    fn append_journal_compacts_at_threshold() {
+        let dir = std::env::temp_dir().join(format!(
+            "ld-agent-unit-compact-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = dir.join("agent-journal.jsonl");
+
+        let mut initial = String::new();
+        for idx in 0..(JOURNAL_COMPACT_THRESHOLD_ENTRIES - 1) {
+            let entry = JournalEntry {
+                transaction_id: format!("tx-{idx}"),
+                step_id: "step-1".to_owned(),
+                operation_id: "op.demo".to_owned(),
+                state: "succeeded".to_owned(),
+                updated_at_ms: i64::try_from(idx).unwrap_or(0),
+                owner_sender: ":1.1".to_owned(),
+            };
+            initial.push_str(&serde_json::to_string(&entry).unwrap());
+            initial.push('\n');
+        }
+        fs::write(&journal, initial).unwrap();
+
+        let core = AgentCore::new(journal.clone(), Arc::new(DenyAllAuthorizer)).unwrap();
+        assert_eq!(
+            core.journal_entries().len(),
+            JOURNAL_COMPACT_THRESHOLD_ENTRIES - 1
+        );
+
+        core.append_journal(":1.1", "tx-trigger", "step-1", "op.demo", "succeeded")
+            .unwrap();
+        assert_eq!(
+            core.journal_entries().len(),
+            JOURNAL_RETAIN_TERMINAL_ENTRIES
+        );
+        let on_disk_lines = fs::read_to_string(&journal).unwrap().lines().count();
+        assert_eq!(on_disk_lines, JOURNAL_RETAIN_TERMINAL_ENTRIES);
+        assert_eq!(
+            core.journal_entries().last().unwrap().transaction_id,
+            "tx-trigger"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn append_journal_succeeds_and_audits_when_compaction_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "ld-agent-unit-compact-fail-{}-{}",
+            std::process::id(),
+            Uuid::new_v4()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let journal = dir.join("agent-journal.jsonl");
+
+        let mut initial = String::new();
+        for idx in 0..(JOURNAL_COMPACT_THRESHOLD_ENTRIES - 1) {
+            let entry = JournalEntry {
+                transaction_id: format!("tx-{idx}"),
+                step_id: "step-1".to_owned(),
+                operation_id: "op.demo".to_owned(),
+                state: "succeeded".to_owned(),
+                updated_at_ms: i64::try_from(idx).unwrap_or(0),
+                owner_sender: ":1.1".to_owned(),
+            };
+            initial.push_str(&serde_json::to_string(&entry).unwrap());
+            initial.push('\n');
+        }
+        fs::write(&journal, initial).unwrap();
+
+        let core = AgentCore::new(journal.clone(), Arc::new(DenyAllAuthorizer)).unwrap();
+
+        // Make parent dir 0o500 so appending to the existing 0o600 journal succeeds
+        // while atomic compaction fails creating its sibling `.tmp-*` file.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let append_result =
+            core.append_journal(":1.1", "tx-trigger", "step-1", "op.demo", "succeeded");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        append_result.unwrap();
+        assert_eq!(
+            core.journal_entries().len(),
+            JOURNAL_COMPACT_THRESHOLD_ENTRIES
+        );
+        assert_eq!(
+            core.journal_entries().last().unwrap().transaction_id,
+            "tx-trigger"
+        );
+        let on_disk_lines = fs::read_to_string(&journal).unwrap().lines().count();
+        assert_eq!(on_disk_lines, JOURNAL_COMPACT_THRESHOLD_ENTRIES);
+
+        {
+            let guard = core.lock_state().unwrap();
+            assert!(guard.audit.iter().any(|ev| {
+                ev.actor == "ld-agent"
+                    && ev.event_type == "journal.compaction_failed"
+                    && ev.operation_id.as_deref() == Some("op.demo")
+                    && ev.outcome == "failed"
+            }));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

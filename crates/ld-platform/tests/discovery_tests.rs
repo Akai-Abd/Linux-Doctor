@@ -3,7 +3,7 @@
 use ld_domain::{ErrorCode, InitSystem, PackageManagerKind};
 use ld_platform::{
     LinuxPlatformProvider, PlatformProvider, detect_init_system, detect_package_managers,
-    parse_os_release, read_bounded_file,
+    parse_os_release, read_bounded_file, read_bounded_file_under_root,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -142,22 +142,23 @@ async fn falls_back_to_usr_lib_os_release() {
 #[test]
 fn read_bounded_file_rejects_fifo_without_blocking() {
     let root = TempRoot::new("fifo");
-    let fifo_path = root.0.join("pipe");
-    let status = std::process::Command::new("mkfifo")
-        .arg(&fifo_path)
-        .status()
-        .expect("run mkfifo");
+    let fifo = root.0.join("pipe");
+    let status = match std::process::Command::new("mkfifo").arg(&fifo).status() {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("mkfifo failed to spawn: {err}"),
+    };
     assert!(status.success(), "mkfifo failed");
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let res = read_bounded_file(&fifo_path, 1024);
+        let res = read_bounded_file(&fifo, 1024);
         let _ = tx.send(res);
     });
     let err = rx
         .recv_timeout(std::time::Duration::from_secs(2))
-        .expect("read_bounded_file must not block on FIFO")
-        .expect_err("FIFO must be rejected");
+        .expect("read_bounded_file blocked on FIFO instead of returning immediately")
+        .expect_err("read_bounded_file must reject FIFO");
     assert_eq!(err.code, ErrorCode::InvalidArgument);
 }
 
@@ -179,5 +180,44 @@ async fn fixture_root_rejects_symlink_escaping_root() {
         .os_info()
         .await
         .expect_err("symlink escaping fixture root must be rejected");
-    assert_eq!(err.code, ErrorCode::InvalidArgument);
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+}
+
+#[test]
+fn read_bounded_file_allows_in_root_symlink_and_rejects_escape() {
+    let root = TempRoot::new("containment");
+    let outside = TempRoot::new("outside");
+    outside.write("secret.txt", "TOP_SECRET\n");
+
+    root.write("usr/lib/os-release", "ID=ubuntu\nNAME=\"Ubuntu\"\n");
+    root.mkdir("etc");
+    std::os::unix::fs::symlink("../usr/lib/os-release", root.0.join("etc/os-release"))
+        .expect("create in-root symlink");
+    std::os::unix::fs::symlink(outside.0.join("secret.txt"), root.0.join("etc/escape"))
+        .expect("create escape symlink");
+
+    // Direct read_bounded_file still supports legitimate /etc/os-release symlink.
+    let direct = read_bounded_file(&root.0.join("etc/os-release"), 4096).unwrap();
+    assert!(direct.contains("ID=ubuntu"));
+
+    // Contained read allows in-root symlink.
+    let contained =
+        read_bounded_file_under_root(&root.0, std::path::Path::new("etc/os-release"), 4096)
+            .unwrap();
+    assert_eq!(contained, direct);
+
+    // Contained read rejects symlink escaping canonical root.
+    let err = read_bounded_file_under_root(&root.0, std::path::Path::new("etc/escape"), 4096)
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+    // Contained read rejects traversal and absolute paths.
+    let err =
+        read_bounded_file_under_root(&root.0, std::path::Path::new("../outside/secret.txt"), 4096)
+            .unwrap_err();
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+    let err =
+        read_bounded_file_under_root(&root.0, &outside.0.join("secret.txt"), 4096).unwrap_err();
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
 }

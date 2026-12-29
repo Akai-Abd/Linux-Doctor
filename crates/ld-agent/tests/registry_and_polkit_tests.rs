@@ -3,7 +3,7 @@
 
 use async_trait::async_trait;
 use ld_agent::polkit::{PolkitAuthorizer, PolkitFlags};
-use ld_agent::{AgentCore, AuthorizationDecision, Authorizer};
+use ld_agent::{AgentCore, AuthorizationDecision, Authorizer, OperationSpec};
 use ld_agent_client::{AgentClient, DbusAgentClient};
 use ld_agent_protocol::{
     AuthorizePlanRequest, BUS_NAME, CheckOperationRequest, ExecuteOperationRequest, OBJECT_PATH,
@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1407,6 +1407,105 @@ async fn assert_polkit_matrix_for_allowed_action(
         expected_calls.push((sender.to_owned(), expected_action.to_owned()));
     }
     assert_eq!(*calls.lock().expect("lock"), expected_calls);
+}
+
+fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn authorize_plan_scales_token_ttl_for_long_operations() {
+    let tmp = TempDir::new("scaled-token-ttl");
+    let (core, _cfg_root, _auth_calls) = setup_live_core(&tmp);
+    let digest = format!("sha256:{}", "b".repeat(64));
+
+    let before_long = current_unix_ms();
+    let long_resp = core
+        .authorize_plan(
+            ":1.40",
+            &AuthorizePlanRequest {
+                plan_digest: digest.clone(),
+                operation_ids: vec![
+                    "file.apply_fstab_edit".to_owned(),
+                    "boot.initramfs.rebuild".to_owned(),
+                ],
+            },
+        )
+        .await
+        .expect("authorize long plan");
+    let long_ttl_ms = long_resp.expires_at_ms - before_long;
+    assert!(
+        (200_000..=605_000).contains(&long_ttl_ms),
+        "expected ~210_000ms TTL for fstab + initramfs, got {long_ttl_ms}ms"
+    );
+
+    let before_short = current_unix_ms();
+    let short_resp = core
+        .authorize_plan(
+            ":1.40",
+            &AuthorizePlanRequest {
+                plan_digest: digest.clone(),
+                operation_ids: vec!["file.backup_config".to_owned()],
+            },
+        )
+        .await
+        .expect("authorize short plan");
+    let short_ttl_ms = short_resp.expires_at_ms - before_short;
+    assert!(
+        (60_000..=120_000).contains(&short_ttl_ms),
+        "expected 60_000..=120_000ms TTL for single backup op, got {short_ttl_ms}ms"
+    );
+
+    let before_capped = current_unix_ms();
+    let capped_resp = core
+        .authorize_plan(
+            ":1.40",
+            &AuthorizePlanRequest {
+                plan_digest: digest.clone(),
+                operation_ids: vec!["boot.initramfs.rebuild".to_owned(); 6],
+            },
+        )
+        .await
+        .expect("authorize capped huge plan");
+    let capped_ttl_ms = capped_resp.expires_at_ms - before_capped;
+    assert!(
+        (590_000..=605_000).contains(&capped_ttl_ms),
+        "expected TTL capped at 600_000ms, got {capped_ttl_ms}ms"
+    );
+
+    let no_reg_core = AgentCore::with_operations(
+        tmp.0.join("state/no-reg.jsonl"),
+        Arc::new(CountingAllowAuthorizer {
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        vec![OperationSpec {
+            id: "file.backup_config".to_owned(),
+            polkit_action_id: "org.linuxdoctor.agent.storage-recovery".to_owned(),
+            risk: RepairRisk::Informational,
+            requires_backup: false,
+        }],
+    )
+    .expect("build AgentCore without OperationRegistry");
+    let before_fallback = current_unix_ms();
+    let fallback_resp = no_reg_core
+        .authorize_plan(
+            ":1.41",
+            &AuthorizePlanRequest {
+                plan_digest: digest,
+                operation_ids: vec!["file.backup_config".to_owned()],
+            },
+        )
+        .await
+        .expect("authorize fallback plan");
+    let fallback_ttl_ms = fallback_resp.expires_at_ms - before_fallback;
+    assert!(
+        (55_000..=65_000).contains(&fallback_ttl_ms),
+        "expected ~60_000ms fallback TTL without registry, got {fallback_ttl_ms}ms"
+    );
 }
 
 #[tokio::test]

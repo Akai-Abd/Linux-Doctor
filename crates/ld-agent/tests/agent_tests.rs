@@ -420,3 +420,177 @@ fn cancel_transaction_cancels_active_step_even_when_other_step_rolled_back_last(
         "cancelled"
     );
 }
+
+#[test]
+fn journal_compacts_completed_transactions_and_keeps_active_recovery() {
+    let tmp = TempDir::new("journal_compact");
+    let journal = tmp.0.join("agent-journal.jsonl");
+    let mut contents = String::new();
+
+    // Place an active multi-step transaction at the very beginning so tail retention alone would drop it.
+    let active_step_1 = JournalEntry {
+        transaction_id: "tx_active".to_owned(),
+        step_id: "step-1".to_owned(),
+        operation_id: "systemd.user_service.restart".to_owned(),
+        state: "succeeded".to_owned(),
+        updated_at_ms: 100,
+        owner_sender: ":1.77".to_owned(),
+    };
+    let active_step_2 = JournalEntry {
+        transaction_id: "tx_active".to_owned(),
+        step_id: "step-2".to_owned(),
+        operation_id: "systemd.user_service.restart".to_owned(),
+        state: "executing".to_owned(),
+        updated_at_ms: 101,
+        owner_sender: ":1.77".to_owned(),
+    };
+    contents.push_str(&serde_json::to_string(&active_step_1).unwrap());
+    contents.push('\n');
+    contents.push_str(&serde_json::to_string(&active_step_2).unwrap());
+    contents.push('\n');
+
+    for idx in 0..2_100 {
+        let done = JournalEntry {
+            transaction_id: format!("tx-done-{idx}"),
+            step_id: "step-1".to_owned(),
+            operation_id: "systemd.user_service.restart".to_owned(),
+            state: "succeeded".to_owned(),
+            updated_at_ms: 1_000 + i64::from(idx),
+            owner_sender: ":1.10".to_owned(),
+        };
+        contents.push_str(&serde_json::to_string(&done).unwrap());
+        contents.push('\n');
+    }
+    fs::write(&journal, contents).unwrap();
+
+    let core = AgentCore::with_operations(journal.clone(), Arc::new(DenyAll), Vec::new()).unwrap();
+
+    let on_disk = fs::read_to_string(&journal).unwrap();
+    let lines: Vec<&str> = on_disk.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert!(
+        lines.len() <= 510,
+        "expected compacted journal <= 510 lines, got {}",
+        lines.len()
+    );
+    assert_eq!(lines.len(), 503);
+    assert_eq!(
+        fs::metadata(&journal).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let leftover_tmp = fs::read_dir(&tmp.0)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|e| e.file_name().to_string_lossy().contains(".tmp-"));
+    assert!(!leftover_tmp, "temporary journal file should not remain");
+
+    let active_entries: Vec<JournalEntry> = core
+        .journal_entries()
+        .into_iter()
+        .filter(|e| e.transaction_id == "tx_active")
+        .collect();
+    assert_eq!(active_entries.len(), 3);
+    assert!(active_entries.iter().all(|e| e.owner_sender == ":1.77"));
+    assert!(
+        active_entries
+            .iter()
+            .any(|e| e.step_id == "step-1" && e.state == "succeeded")
+    );
+    assert!(
+        active_entries
+            .iter()
+            .any(|e| e.step_id == "step-2" && e.state == "needs_recovery")
+    );
+}
+
+#[test]
+fn journal_quarantines_torn_final_line_but_rejects_mid_file_corruption() {
+    // Torn final line without trailing newline is quarantined and rewritten.
+    let tmp = TempDir::new("journal_torn_tail");
+    let journal = tmp.0.join("agent-journal.jsonl");
+    let valid = JournalEntry {
+        transaction_id: "tx-valid".to_owned(),
+        step_id: "step-1".to_owned(),
+        operation_id: "systemd.user_service.restart".to_owned(),
+        state: "succeeded".to_owned(),
+        updated_at_ms: 1_000,
+        owner_sender: ":1.5".to_owned(),
+    };
+    let valid_line = serde_json::to_string(&valid).unwrap();
+    fs::write(
+        &journal,
+        format!("{valid_line}\n{{\"transaction_id\":\"cut"),
+    )
+    .unwrap();
+
+    let core = AgentCore::with_operations(journal.clone(), Arc::new(DenyAll), Vec::new()).unwrap();
+    let entries = core.journal_entries();
+    assert_eq!(entries, vec![valid.clone()]);
+
+    let audit = core.get_audit_events("ld-agent", 0, 10);
+    assert!(
+        audit
+            .items
+            .iter()
+            .any(|ev| ev.event_type == "journal.torn_tail_quarantined"),
+        "expected journal.torn_tail_quarantined audit event, got {:?}",
+        audit.items
+    );
+
+    let rewritten = fs::read_to_string(&journal).unwrap();
+    assert_eq!(
+        rewritten.lines().collect::<Vec<_>>(),
+        vec![valid_line.as_str()]
+    );
+    assert_eq!(
+        fs::metadata(&journal).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Torn final line followed only by blank lines is still the last non-empty line.
+    let blank_tail_journal = tmp.0.join("blank-tail.jsonl");
+    fs::write(
+        &blank_tail_journal,
+        format!("{valid_line}\n{{\"transaction_id\":\"cut\n\n   \n"),
+    )
+    .unwrap();
+    let core_blank =
+        AgentCore::with_operations(blank_tail_journal.clone(), Arc::new(DenyAll), Vec::new())
+            .unwrap();
+    assert_eq!(core_blank.journal_entries(), vec![valid.clone()]);
+    assert!(
+        core_blank
+            .get_audit_events("ld-agent", 0, 10)
+            .items
+            .iter()
+            .any(|ev| ev.event_type == "journal.torn_tail_quarantined")
+    );
+    assert_eq!(
+        fs::read_to_string(&blank_tail_journal)
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        vec![valid_line.as_str()]
+    );
+
+    // Malformed line followed by another valid entry fails closed.
+    let mid_corrupt = tmp.0.join("mid-corrupt.jsonl");
+    fs::write(&mid_corrupt, format!("{{\"broken\":\n{valid_line}\n")).unwrap();
+    let Err(err) = AgentCore::with_operations(mid_corrupt, Arc::new(DenyAll), Vec::new()) else {
+        panic!("mid-file corruption must fail closed");
+    };
+    assert_eq!(err.code, ErrorCode::DatabaseUnavailable);
+
+    // Malformed line followed by blank line then valid entry also fails closed.
+    let mid_blank_corrupt = tmp.0.join("mid-blank-corrupt.jsonl");
+    fs::write(
+        &mid_blank_corrupt,
+        format!("{{\"broken\":\n\n{valid_line}\n"),
+    )
+    .unwrap();
+    let Err(err) = AgentCore::with_operations(mid_blank_corrupt, Arc::new(DenyAll), Vec::new())
+    else {
+        panic!("mid-file corruption separated by blank lines must fail closed");
+    };
+    assert_eq!(err.code, ErrorCode::DatabaseUnavailable);
+}
