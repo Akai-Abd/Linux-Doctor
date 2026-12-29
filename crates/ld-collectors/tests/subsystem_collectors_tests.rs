@@ -1142,3 +1142,97 @@ async fn gpu_collector_preserves_sibling_card_and_connectors_on_card_permission_
         1
     );
 }
+
+#[tokio::test]
+async fn gpu_collector_resolves_parent_pci_attributes_for_nested_drm_device() {
+    use std::os::unix::fs::symlink;
+
+    let root = TempRoot::new("gpu-nested-pci");
+    root.write(
+        "sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/vendor",
+        "0x10de\n",
+    );
+    root.write(
+        "sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/device",
+        "0x25a0\n",
+    );
+    root.write(
+        "sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/class",
+        "0x030000\n",
+    );
+    root.write(
+        "sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0/simple-framebuffer.0/uevent",
+        "DRIVER=simple-framebuffer\n",
+    );
+    root.mkdir("sys/class/drm/card0");
+    symlink(
+        "../../../devices/pci0000:00/0000:00:01.0/0000:01:00.0/simple-framebuffer.0",
+        root.0.join("sys/class/drm/card0/device"),
+    )
+    .unwrap();
+
+    // Virtual DRM device with no ancestor PCI files still collects cleanly with null IDs.
+    root.write(
+        "sys/devices/virtual/vgem/uevent",
+        "DRIVER=vgem\n",
+    );
+    root.mkdir("sys/class/drm/card1");
+    symlink(
+        "../../../devices/virtual/vgem",
+        root.0.join("sys/class/drm/card1/device"),
+    )
+    .unwrap();
+
+    let evidence = GpuCollector::with_root(&root.0, 64 * 1024)
+        .collect(&req(DiagnosticCategory::GpuDisplay, false), &ctx(false))
+        .await
+        .unwrap();
+
+    let devices = find_evidence(&evidence, "gpu.devices")
+        .value
+        .as_array()
+        .unwrap();
+    let card0 = devices.iter().find(|d| d["card"] == "card0").unwrap();
+    assert_eq!(card0["driver"], "simple-framebuffer");
+    assert_eq!(card0["vendor_id"], "0x10de");
+    assert_eq!(card0["device_id"], "0x25a0");
+    assert_eq!(card0["pci_class"], "0x030000");
+
+    let card1 = devices.iter().find(|d| d["card"] == "card1").unwrap();
+    assert_eq!(card1["driver"], "vgem");
+    assert!(card1["vendor_id"].is_null());
+    assert!(card1["device_id"].is_null());
+    assert!(card1["pci_class"].is_null());
+}
+
+#[tokio::test]
+async fn gpu_collector_parent_pci_lookup_never_escapes_fixture_root() {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempRoot::new("gpu-outside");
+    outside.write("pci/vendor", "0x8086\n");
+    outside.write("pci/device", "0x9a49\n");
+    outside.write("pci/class", "0x030000\n");
+    outside.write("pci/nested/uevent", "DRIVER=simple-framebuffer\n");
+
+    let root = TempRoot::new("gpu-contained");
+    root.mkdir("sys/class/drm/card0");
+    symlink(
+        outside.0.join("pci/nested"),
+        root.0.join("sys/class/drm/card0/device"),
+    )
+    .unwrap();
+
+    let evidence = GpuCollector::with_root(&root.0, 64 * 1024)
+        .collect(&req(DiagnosticCategory::GpuDisplay, false), &ctx(false))
+        .await
+        .unwrap();
+
+    let devices = find_evidence(&evidence, "gpu.devices")
+        .value
+        .as_array()
+        .unwrap();
+    assert!(devices[0]["vendor_id"].is_null());
+    assert!(devices[0]["device_id"].is_null());
+    assert!(devices[0]["pci_class"].is_null());
+}

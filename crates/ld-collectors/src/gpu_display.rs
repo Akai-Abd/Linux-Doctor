@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 const MIN_EDID_BYTES: u64 = 128;
 const MAX_CONNECTOR_MODES: usize = 16;
+const MAX_PCI_PARENT_DEPTH: usize = 4;
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Classifies the graphical session type purely from environment variables.
@@ -358,18 +359,19 @@ fn read_drm_sysfs(root: &Path, max_bytes: usize) -> Result<DrmSnapshot, AppError
                 CardDriverState::PermissionDenied => (None, "permission_denied"),
                 CardDriverState::Failed => (None, "failed"),
             };
-            let vendor_id = read_optional_trimmed(&device_dir.join("vendor"), max_bytes)
-                .ok()
-                .flatten();
+            let pci_dir = resolve_pci_attr_dir(&device_dir, root);
+            let vendor_id = pci_dir
+                .as_deref()
+                .and_then(|dir| read_optional_trimmed(&dir.join("vendor"), max_bytes).ok().flatten());
             if let Some(vendor) = &vendor_id {
                 vendors.insert(vendor.to_ascii_lowercase());
             }
-            let device_id = read_optional_trimmed(&device_dir.join("device"), max_bytes)
-                .ok()
-                .flatten();
-            let pci_class = read_optional_trimmed(&device_dir.join("class"), max_bytes)
-                .ok()
-                .flatten();
+            let device_id = pci_dir
+                .as_deref()
+                .and_then(|dir| read_optional_trimmed(&dir.join("device"), max_bytes).ok().flatten());
+            let pci_class = pci_dir
+                .as_deref()
+                .and_then(|dir| read_optional_trimmed(&dir.join("class"), max_bytes).ok().flatten());
             devices.push(json!({
                 "card": name,
                 "vendor_id": vendor_id,
@@ -425,6 +427,33 @@ fn read_drm_connector(name: &str, path: &Path, max_bytes: usize) -> (Value, bool
         }),
         has_edid,
     )
+}
+
+fn has_pci_attr_files(dir: &Path) -> bool {
+    dir.join("vendor").is_file() && (dir.join("device").is_file() || dir.join("class").is_file())
+}
+
+fn resolve_pci_attr_dir(device_dir: &Path, root: &Path) -> Option<PathBuf> {
+    let canonical_root = fs::canonicalize(root).ok()?;
+    let canonical_device = fs::canonicalize(device_dir).ok()?;
+    if !canonical_device.starts_with(&canonical_root) {
+        return None;
+    }
+    if canonical_device.join("vendor").is_file() {
+        return Some(canonical_device);
+    }
+    let mut current = canonical_device.as_path();
+    for _ in 0..MAX_PCI_PARENT_DEPTH {
+        let parent = current.parent()?;
+        if !parent.starts_with(&canonical_root) {
+            return None;
+        }
+        if has_pci_attr_files(parent) {
+            return Some(parent.to_path_buf());
+        }
+        current = parent;
+    }
+    None
 }
 
 enum CardDriverState {
